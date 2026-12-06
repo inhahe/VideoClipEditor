@@ -409,9 +409,10 @@ void PlaybackEngine::closeStream() {
         d_->clockFreq = 0;
         d_->status.open = false;
         d_->status.name.clear();
-        // The silent clock takes over from here afresh: its last tick, from before the
-        // device, would make up the whole time the device played at once.
-        d_->silentArmed = false;
+        // A device that played: the silent clock takes over from here afresh -- its last
+        // tick, from before the device, would make up the whole time it played at once.
+        // (Without one -- a retry while none will open -- the silent clock runs on.)
+        if (d_->client) d_->silentArmed = false;
     }
     if (d_->client) d_->client->Stop();
     d_->clock.Reset();

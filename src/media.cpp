@@ -204,7 +204,6 @@ static int uprightTurn(UINT32 mfRotation) {
 }
 
 static void readVideoType(IMFMediaType* t, Info& in) {
-    t->GetGUID(MF_MT_SUBTYPE, &in.videoSubtype);
     UINT32 w = 0, h = 0, n = 0, d = 0;
     MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h);
     // The visible part of a frame stored a little larger than shown (1080p H.264 is
@@ -345,29 +344,6 @@ Info probe(const std::wstring& path) {
              ? L"The file isn't there."
              : L"Windows can't play or show this file (unsupported format, or a codec that isn't installed).";
     return in;
-}
-
-bool decodable(const Info& in) {
-    if (!in.hasVideo) return false;
-    if (in.still) return true;   // read by WIC already, to probe it
-    // Formats the reader converts without a decoder.
-    static const GUID raw[] = { MFVideoFormat_RGB32, MFVideoFormat_ARGB32, MFVideoFormat_RGB24,
-                                MFVideoFormat_RGB555, MFVideoFormat_RGB565, MFVideoFormat_RGB8,
-                                MFVideoFormat_YUY2, MFVideoFormat_UYVY, MFVideoFormat_NV12,
-                                MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_YV12,
-                                MFVideoFormat_AYUV, MFVideoFormat_P010 };
-    for (const GUID& g : raw) if (in.videoSubtype == g) return true;
-    MFT_REGISTER_TYPE_INFO input{ MFMediaType_Video, in.videoSubtype };
-    IMFActivate** found = nullptr;
-    UINT32 count = 0;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
-                         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE |
-                             MFT_ENUM_FLAG_SORTANDFILTER,
-                         &input, nullptr, &found, &count)))
-        return true;   // can't tell: let the reader find out
-    for (UINT32 i = 0; i < count; ++i) found[i]->Release();
-    CoTaskMemFree(found);
-    return count > 0;
 }
 
 // A reader of `path`'s first video stream as stored -- no output type set, so its

@@ -31,8 +31,11 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <atomic>
 #include <map>
 #include <optional>
+#include <set>
+#include <thread>
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -1157,7 +1160,8 @@ struct App {
             if (xb <= xa || xb < visL || xa > visR) continue;
             const SourceMedia* m = mediaOf(s.sourceId);
             RECT sub = { xa, wr.top, xb, wr.bottom };
-            if (m && !m->soundError.empty()) {   // it has sound, but it can't be played: say why
+            const Source* so = sourceOf(s.sourceId);
+            if (m && so && so->hasAudio && !m->soundError.empty()) {   // it has sound, but it can't be played: say why
                 textOut(h, sub, L"Sound can't be read: " + m->soundError, col::warn, fSmall,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 continue;
@@ -1202,13 +1206,16 @@ struct App {
     void viewerRate(const ViewerTarget& v, int& num, int& den) const {
         num = den = 0;
         if (!v.timeline) {
-            if (const Clip* c = doc.project().findClip(v.clipId)) {
-                int64_t a, b;
-                if (clipFrameEdges(*c, std::min(v.t, std::max<int64_t>(0, c->frames() - 1)), a, b, &num, &den) &&
-                    num > 0 && den > 0)
+            // The nominal rate of the file the clip shows there -- past its last frame too,
+            // where its sound runs on: the header doesn't change its count mid-clip.
+            int i = 0; int64_t off = 0;
+            const Clip* c = doc.project().findClip(v.clipId);
+            if (c && segs::locate(c->segments, std::min(v.t, std::max<int64_t>(0, c->frames() - 1)), i, off))
+                if (const Source* so = sourceOf(c->segments[(size_t)i].sourceId);
+                    so && so->hasVideo && !so->still && so->hasFps()) {
+                    num = so->fpsNum; den = so->fpsDen;
                     return;
-                num = den = 0;
-            }
+                }
         }
         const VideoFormat f = doc.effectiveFormat();
         if (f.set()) { num = f.fpsNum; den = f.fpsDen; }
@@ -1392,8 +1399,12 @@ struct App {
         // edge can go (clipFrameEdges: the file's own frame times where known).
         for (int64_t f = ws, guard = 0; f < we && guard < 4000; ++guard) {
             int64_t a, b;
-            if (!clipFrameEdges(c, f, a, b) || b <= f) { f += kRate / 100; continue; }   // sound only here
-            if ((double)(b - a) / span * w < S(5)) break;
+            int num = 0, den = 0;
+            if (!clipFrameEdges(c, f, a, b, &num, &den) || b <= f) { f += kRate / 100; continue; }   // sound only here
+            // Too dense to tell apart, by the file's nominal frame length -- not by this
+            // frame's, which a segment's edge may have cut to a sliver.
+            const double frameLen = num > 0 && den > 0 ? (double)kRate * den / num : (double)(b - a);
+            if (frameLen / span * w < S(5)) break;
             if (a >= ws) drawVLine(h, fx(a), wv.bottom - S(8), wv.bottom, col::dim);
             f = b;
         }
@@ -2717,9 +2728,9 @@ struct App {
     // answered in time).
     bool refuseProjectFile(const std::wstring& path, const std::wstring& title) {
         const std::vector<Source>& sources = doc.sources();
-        std::vector<std::wstring> asked = { path, folders::scratchBeside(path, L"exporting") };
+        std::vector<std::wstring> asked = { path, mfio::exportScratch(path) };
         for (const Source& s : sources) asked.push_back(s.path);
-        const std::vector<launch::FileIdentity> ids = launch::fileIdentitiesWithin(asked, 3000);
+        const std::vector<launch::FileIdentity> ids = folders::fileIdentitiesWithin(asked, 3000);
         for (size_t i = 0; i < sources.size(); ++i) {
             const Source& s = sources[i];
             const launch::FileIdentity& si = ids[2 + i];
@@ -2760,18 +2771,12 @@ struct App {
                       bool withSound) const {
         return { sourcesOf(video, {}), withSound ? sourcesOf({}, audio) : std::vector<int>() };
     }
-    // Wait, with a window that says so, until what the export needs to know of its
-    // files is known: their sound read (it takes the sound from what has been read),
-    // and whether their pictures decode (SourceMedia::picturesChecked), so
-    // confirmUnreadable knows of a file it would come out black for. The pictures it
-    // decodes itself. False if the user gave up waiting.
-    bool waitForMedia(const ExportUses& uses) {
+    // Wait, with a window that says so, until the sound of the files whose sound the
+    // export plays (`uses.sound`) has been read: it takes the sound from what has been
+    // read. False if the user gave up waiting.
+    bool waitForSound(const ExportUses& uses) {
         auto pending = [&] {
             int n = 0;
-            for (int id : uses.pictures) {
-                const SourceMedia* m = mediaOf(id);
-                if (!m || !m->picturesChecked) ++n;
-            }
             for (int id : uses.sound) {
                 const SourceMedia* m = mediaOf(id);
                 if (!m || !m->audioDone) ++n;
@@ -2787,32 +2792,54 @@ struct App {
                       [&] { gaveUp = true; });
         return !gaveUp;
     }
-    // Before an export: name the files whose part it uses (`uses`) can't be read
-    // (missing, a codec that isn't installed), and ask whether to export anyway, with
-    // black or silence where they would be. Not asking would write a file that looks
-    // fine and isn't. Only the parts used count: a video whose pictures can't be
-    // decoded is no reason to refuse its sound. True to go ahead.
-    bool confirmUnreadable(const ExportUses& uses, const std::wstring& title) {
+    // The pictures `job` shows, each opened as the export will open it
+    // (vexport::unreadablePictures) on a thread of its own, with a window that says so:
+    // `bad` gets source id -> why, for each that can't be decoded. Exactly what the
+    // export would come out black for, said before it is written. False if given up.
+    bool checkPictures(const vexport::Job& job, std::map<int, std::wstring>& bad) {
+        std::atomic<bool> cancel{ false }, done{ false };
+        std::atomic<double> progress{ 0.0 };
+        std::thread worker([&] {
+            const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bad = vexport::unreadablePictures(job, &cancel, &progress);
+            if (SUCCEEDED(co)) CoUninitialize();
+            done = true;
+        });
+        dlg::progress(hwnd, L"Export", L"Opening the files the export shows…",
+                      [&] { return progress.load(); }, [&] { return done.load(); }, [&] { cancel = true; });
+        worker.join();
+        return !cancel.load();
+    }
+    // Before an export: name the files whose part it uses can't be read -- pictures in
+    // `badPictures` (checkPictures), sound that has none read though the file has sound --
+    // and ask whether to export anyway, with black or silence where they would be. Not
+    // asking would write a file that looks fine and isn't. Only the parts used count: a
+    // video whose pictures can't be decoded is no reason to refuse its sound. `named`
+    // gets the sources whose pictures were named. True to go ahead.
+    bool confirmUnreadable(const ExportUses& uses, const std::map<int, std::wstring>& badPictures,
+                           const std::wstring& title, std::set<int>& named) {
         std::wstring list;
         std::vector<int> ids = uses.pictures;
         for (int id : uses.sound) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
         for (int id : ids) {
             const SourceMedia* m = mediaOf(id);
             const Source* so = sourceOf(id);
-            if (!m || !so) continue;
+            if (!so) continue;
             const std::wstring name = PathFindFileNameW(so->path.c_str());
-            auto used = [&](const std::vector<int>& v) { return std::find(v.begin(), v.end(), id) != v.end(); };
-            const bool picturesBad = used(uses.pictures) && so->hasVideo && m->picturesFailed;
+            auto bp = badPictures.find(id);
+            const bool picturesBad = bp != badPictures.end();
             // It has sound, and none was read.
-            const bool soundBad = used(uses.sound) && so->hasAudio && m->audioDone && !m->audio;
+            const bool soundBad = std::find(uses.sound.begin(), uses.sound.end(), id) != uses.sound.end() &&
+                                  m && so->hasAudio && m->audioDone && !m->audio;
             // Sound none was read of and none said why: the file has lost its sound track
             // since it was added (replaced by another without one).
-            const std::wstring soundWhy = m->soundError.empty() ? std::wstring(L"it has no sound any more")
-                                                                : m->soundError;
-            if (picturesBad && soundBad && m->soundError == m->error)   // one cause: the file can't be read at all
-                list += L"• " + name + L": " + m->error + L"\n";
+            const std::wstring soundWhy = !m || m->soundError.empty() ? std::wstring(L"it has no sound any more")
+                                                                      : m->soundError;
+            if (picturesBad) named.insert(id);
+            if (picturesBad && soundBad && soundWhy == bp->second)   // one cause: the file can't be read at all
+                list += L"• " + name + L": " + bp->second + L"\n";
             else {
-                if (picturesBad) list += L"• " + name + L" (its pictures): " + m->error + L"\n";
+                if (picturesBad) list += L"• " + name + L" (its pictures): " + bp->second + L"\n";
                 if (soundBad) list += L"• " + name + L" (its sound): " + soundWhy + L"\n";
             }
         }
@@ -2821,11 +2848,22 @@ struct App {
                                   L"\nExport anyway? It comes out black, or silent, where they would be.").c_str(),
                            title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
     }
+    // What a video export makes sure of before writing: the sound it plays read, the
+    // pictures it shows opened, and what can't be asked about. `named` gets the sources
+    // whose pictures were named (and gone ahead with). True to go ahead.
+    bool readyToExport(const vexport::Job& job, const ExportUses& uses, const std::wstring& title,
+                       std::set<int>& named) {
+        if (!waitForSound(uses)) return false;
+        std::map<int, std::wstring> bad;
+        if (!job.video.empty() && !checkPictures(job, bad)) return false;
+        return confirmUnreadable(uses, bad, title, named);
+    }
 
     // Write `job` in the background, with a window showing how far it has got, then
-    // say how it went.
-    // `clipId` is the clip exported, or -1 for the timeline (for what clipping says).
-    void runExport(vexport::Job job, const std::wstring& title, int clipId) {
+    // say how it went. `clipId` is the clip exported, or -1 for the timeline (for what
+    // clipping says); `named`, the sources whose pictures the user was told couldn't be
+    // decoded before it (readyToExport).
+    void runExport(vexport::Job job, const std::wstring& title, int clipId, const std::set<int>& named) {
         stopAll();
         const std::wstring path = job.path;
         exporter.start(std::move(job));
@@ -2835,24 +2873,34 @@ struct App {
                       [&] { exporter.cancel(); });
         exporter.join();
         if (exporter.ok()) {
-            wchar_t shown[80] = {};
-            if (!PathCompactPathExW(shown, path.c_str(), 72, 0)) { wcsncpy(shown, path.c_str(), 79); shown[79] = 0; }
-            toast(std::wstring(L"Exported → ") + shown);
-            warnUndecoded(exporter.report().unreadable, title);
+            exported(path, exporter.report().keptAs, title);
+            warnUndecoded(exporter.report().unreadable, named, title);
             warnClipping(exporter.report().peak, clipId, title);
         } else if (!exporter.cancelled()) {
             MessageBoxW(hwnd, (L"The video couldn't be exported:\n" + exporter.error()).c_str(), title.c_str(),
                         MB_ICONWARNING);
         }
     }
-    // Sources whose pictures the export couldn't decode (`ids`, from its report) and
-    // nobody was told of before it -- a file that has a decoder, which failed all the
-    // same -- named after it: the file is black there.
-    void warnUndecoded(const std::vector<int>& ids, const std::wstring& title) {
+    // Say where an export to `path` went: there, or -- that file being open in another
+    // program -- beside it as `keptAs` (mfio::finishExport), which wants saying out loud.
+    void exported(const std::wstring& path, const std::wstring& keptAs, const std::wstring& title) {
+        const std::wstring& at = keptAs.empty() ? path : keptAs;
+        wchar_t shown[80] = {};
+        if (!PathCompactPathExW(shown, at.c_str(), 72, 0)) { wcsncpy(shown, at.c_str(), 79); shown[79] = 0; }
+        toast(std::wstring(L"Exported → ") + shown);
+        if (!keptAs.empty())
+            MessageBoxW(hwnd, (L"“" + std::wstring(PathFindFileNameW(path.c_str())) +
+                               L"” couldn't be replaced (is it open in another program?), so the export is "
+                               L"beside it, as “" + std::wstring(PathFindFileNameW(keptAs.c_str())) + L"”.").c_str(),
+                        title.c_str(), MB_ICONINFORMATION);
+    }
+    // Sources whose pictures the export couldn't decode (`ids`, from its report) that
+    // the user wasn't told of before it (`named`) -- a file moved or unplugged meanwhile,
+    // say -- named after it: the file is black there.
+    void warnUndecoded(const std::vector<int>& ids, const std::set<int>& named, const std::wstring& title) {
         std::wstring list;
         for (int id : ids) {
-            const SourceMedia* m = mediaOf(id);
-            if (m && m->picturesFailed) continue;   // named before the export, and gone ahead with
+            if (named.count(id)) continue;
             if (const Source* so = sourceOf(id)) list += L"• " + std::wstring(PathFindFileNameW(so->path.c_str())) + L"\n";
         }
         if (!list.empty())
@@ -2937,12 +2985,12 @@ struct App {
         job.path = ctx.path;
         job.video = plan::timelineVideo(doc.project(), doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::timelineAudio(doc.project(), doc.lookup());
-        const ExportUses uses = usesOf(job.video, audio, job.opts.audio);
-        if (!waitForMedia(uses) || !confirmUnreadable(uses, L"Export video")) return;
-        job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = len;
-        runExport(std::move(job), L"Export video", -1);
+        std::set<int> named;
+        if (!readyToExport(job, usesOf(job.video, audio, job.opts.audio), L"Export video", named)) return;
+        job.audio = segmentsFor(audio);   // the sound as read, now that it all has been
+        runExport(std::move(job), L"Export video", -1, named);
     }
     // A clip, or its selection, as a video file of its own, at the clip's volume.
     void exportClipVideo(int clipId, bool selectionOnly) {
@@ -2985,12 +3033,12 @@ struct App {
         job.path = ctx.path;
         job.video = plan::clipVideo(part, doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::clipAudio(part, doc.lookup(), part.gain);
-        const ExportUses uses = usesOf(job.video, audio, job.opts.audio);
-        if (!waitForMedia(uses) || !confirmUnreadable(uses, ctx.title)) return;
-        job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = part.frames();
-        runExport(std::move(job), ctx.title, clipId);
+        std::set<int> named;
+        if (!readyToExport(job, usesOf(job.video, audio, job.opts.audio), ctx.title, named)) return;
+        job.audio = segmentsFor(audio);   // the sound as read, now that it all has been
+        runExport(std::move(job), ctx.title, clipId, named);
     }
 
     // The sound of `spans` (lasting `length`), mixed as playback mixes it; `peak` gets
@@ -3033,8 +3081,8 @@ struct App {
             return;
         }
         const ExportUses uses = usesOf({}, spans, true);
-        if (!waitForMedia(uses) || !confirmUnreadable(uses, L"Export sound"))
-            return;
+        std::set<int> named;
+        if (!waitForSound(uses) || !confirmUnreadable(uses, {}, L"Export sound", named)) return;
         mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
         o.bitsPerSample = 24; o.bitrateKbps = 192;
         std::wstring outPath;
@@ -3046,11 +3094,11 @@ struct App {
         HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
         float peak = 0.0f;
         const AudioBufferPtr mix = renderSound(spans, len, peak);
-        std::wstring err;
-        const bool ok = mfio::encodeFile(outPath, *mix, o, &err);
+        std::wstring err, keptAs;
+        const bool ok = mfio::encodeFile(outPath, *mix, o, &err, &keptAs);
         SetCursor(old);
         if (!ok) { MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING); return; }
-        toast(L"Exported → " + std::wstring(PathFindFileNameW(outPath.c_str())));
+        exported(outPath, keptAs, L"Export sound");
         warnClipping(peak, clipId, L"Export sound");
     }
 

@@ -398,9 +398,10 @@ came back normal-sized.) The saved size and position always apply.
     at once by `play`/`resume`, which signal the loop's event), the loop moves the
     source on by the time that has passed — rendering it into a scratch buffer, so a
     source's own end is reached and reported as it would be — and `position()`, having
-    no device clock, answers the source's position. Closing a device's stream disarms
-    the silent clock, so when a device goes it starts afresh rather than making up the
-    whole time since it last ran. The pictures follow it as they
+    no device clock, answers the source's position. Closing a stream that had a device
+    disarms the silent clock, so when a device goes it starts afresh rather than making up
+    the whole time since it last ran; the retries made while none will open leave it
+    running. The pictures follow it as they
     follow a device, and the sound is heard from wherever playback has got to once a
     device opens. A stall of more than a second (the machine asleep) moves it on by a
     second, not by the whole gap. (The audio editor waited where it was instead; with
@@ -577,21 +578,6 @@ can't be read: …* where the waveform would be, rather than an empty strip and 
 playback with nothing said. Both lanes look into the file, so either may find it
 unreadable; each marks only its own part done, so the pictures failing (a video codec
 that isn't installed) leaves the sound still to come, and an export waits for it.
-
-**Pictures are checked before thumbnails.** The pictures lane takes every queued
-*check* (`checkPictures`) before any file's thumbnails, and between the steps of making
-them (`servePendingChecks`: each key frame, the frame times — inside their read, through
-its `keepGoing` — and each exact frame), so a check never waits behind another file's
-thumbnails. A check is cheap: a probe, and whether a decoder for the video's format is
-installed (`media::decodable`, Media Foundation's list of decoders; uncompressed formats
-need none, a still has been read by WIC to probe it) — milliseconds, so checking every
-file first holds up no one's filmstrip. It marks `picturesChecked`, and `picturesFailed`
-with the reason where there is no decoder. A video export waits for the checks of the
-files whose pictures it shows, so it knows of every file it would come out black for.
-A file that has a decoder and fails all the same is found by its thumbnails (`Failed`),
-and by the export itself: `render` reports the sources it couldn't open
-(`Report::unreadable`), and those nobody was told of before are named after it
-(`warnUndecoded`).
 
 **Thumbnails are key frames first.** One every half second, or 300 across the file if
 that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
@@ -797,17 +783,24 @@ the clip's own picture (a portrait clip exports portrait). The dialog
 (`dlg::videoExport`) offers the project's size and standard sizes **in the project's
 shape** (a portrait project gets portrait sizes), frame rates, and a quality step that
 fills in a bit rate (`suggestedKbps`: 0.07 / 0.12 / 0.2 bits per pixel per frame, in
-500 kbps steps) or one typed in. Before starting it waits for every file the export
-uses to be known (`waitForMedia`, a progress window the user can give up on): the
-sound of the files whose sound it plays read (the sound comes from what has been read),
-and the pictures of those whose pictures it shows checked. Which those are is the
-spans' (`ExportUses`, `usesOf`): pictures on a hidden track, or covered by a track in
-front, aren't shown; muted sound isn't played, and no sound is if the export writes
-none. Then, if any part used can't be read — pictures that failed the check, sound that
-has none read though the file has sound — it names them and asks before going on
-(`confirmUnreadable`, No the default): the export would come out black, or silent,
-where they are, and otherwise nothing would say so until someone watched the file. A
-video whose pictures can't be decoded is no reason to refuse its sound. The export runs on `Exporter`'s thread behind
+500 kbps steps) or one typed in.
+
+**Before writing** (`readyToExport`) it makes sure of the files it uses — which those
+are is the spans' (`ExportUses`, `usesOf`): pictures on a hidden track, or covered by a
+track in front, aren't shown; muted sound isn't played, and no sound is if the export
+writes none. It waits for the sound it plays to be read (`waitForSound`, a progress
+window the user can give up on), the sound coming from what has been read. It opens
+the pictures it shows exactly as the export will — at the export's size, enlarging — and
+closes them again (`vexport::unreadablePictures`, on a thread of its own behind a
+progress window: `checkPictures`): only that tells for certain whether a file decodes (a
+photo WIC can size but not decode, a decoder that fails on one file, an uncompressed
+format no decoder lists). Then, if any part used can't be read, it names them and asks
+before going on (`confirmUnreadable`, No the default): the export would come out black,
+or silent, where they are, and otherwise nothing would say so until someone watched the
+file. A video whose pictures can't be decoded is no reason to refuse its sound. What
+changes after — a file moved, a drive unplugged — the export itself reports
+(`Report::unreadable`), and those not named before are named after it
+(`warnUndecoded`). The export runs on `Exporter`'s thread behind
 `dlg::progress`, which polls it and keeps the window behind it disabled; Cancel stops
 it.
 
@@ -819,7 +812,10 @@ sound encoder tells the format by) and move the finished file into place
 scratch file. The scratch file is the export's own and overwritten, so what a crash left
 there is reclaimed by the next export; finished work is never left in it: where the
 destination can't be replaced (open in a player), `mfio::finishExport` moves it to a name
-of its own — "name (new)", numbered past any there — and the message names that. The WAV writer checks every write, so a full
+of its own — "name (new)", numbered past any there — and says so; the export is
+done all the same (its clipping and undecoded warnings follow). Only if that move fails
+too is the work left in the scratch file, and the message says to move it before
+exporting there again. The WAV writer checks every write, so a full
 disk fails rather than leaving a short file that would be moved into place.
 
 **An export never writes over the project's own files.** The default name for a
@@ -829,10 +825,12 @@ on, past any file already there), and a destination that is one of the project's
 sources — by path (`folders::samePath`: full paths, case aside), or by file identity,
 which catches a short name, a link, or another name for the same share — is refused,
 saying why, and the dialog asked again. So is one whose scratch file is a source, as the
-export overwrites that first. The identities are asked on a thread of their own with a
-time limit (`launch::fileIdentitiesWithin`, 3 s): a share whose server has gone away
-answers only when the network gives up, and the window would hang; what isn't answered
-in time is compared by path alone
+export overwrites that first (`mfio::exportScratch` names it, for the writers and this
+alike). The identities are asked with a time limit (`folders::fileIdentitiesWithin`,
+3 s), a drive or share at a time, each on a thread of its own (`folders::allWithin`): a
+share whose server has gone away answers only when the network gives up, and would hang
+the window, but holds up only its own paths; what isn't answered in time is compared by
+path alone
 (`askVideoExport`, and the same loop for sound). *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).
 

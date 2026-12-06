@@ -286,30 +286,38 @@ static bool writeMF(const std::wstring& path, const AudioBuffer& buf,
     return true;
 }
 
-bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* err) {
+std::wstring exportScratch(const std::wstring& path) { return folders::scratchBeside(path, L"exporting"); }
+
+bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* keptAs,
+                  std::wstring* err) {
+    if (keptAs) keptAs->clear();
     if (folders::moveIntoPlace(scratch, path)) return true;
     const size_t name = (size_t)(PathFindFileNameW(path.c_str()) - path.c_str());
     const size_t ext = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
     const std::wstring kept = uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L" (new)",
                                              path.substr(ext));
-    const bool moved = MoveFileExW(scratch.c_str(), kept.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (MoveFileExW(scratch.c_str(), kept.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (keptAs) *keptAs = kept;
+        return true;
+    }
     if (err)
-        *err = L"It was written, but “" + std::wstring(PathFindFileNameW(path.c_str())) +
-               L"” couldn't be replaced (is it open in another program?). It is in the same folder as “" +
-               std::wstring(PathFindFileNameW((moved ? kept : scratch).c_str())) + L"”.";
+        *err = L"It was written, but couldn't be put in place of “" +
+               std::wstring(PathFindFileNameW(path.c_str())) + L"”, nor beside it. It is in “" +
+               std::wstring(PathFindFileNameW(scratch.c_str())) +
+               L"”, in the same folder: move it elsewhere before exporting there again, which overwrites it.";
     return false;
 }
 
 bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
-                const ExportOptions& opts, std::wstring* err) {
+                const ExportOptions& opts, std::wstring* err, std::wstring* keptAs) {
     // Resample to the requested output rate first so the buffer's rate always
     // matches what the header / encoder is told (otherwise pitch/speed shifts).
     AudioBufferPtr rb = resampleTo(buf, opts.sampleRate);
-    const std::wstring scratch = folders::scratchBeside(path, L"exporting");
+    const std::wstring scratch = exportScratch(path);
     const bool ok = opts.format == ExportFormat::WAV ? writeWav(scratch, *rb, opts, err)
                                                      : writeMF(scratch, *rb, opts, err);
     if (!ok) { DeleteFileW(scratch.c_str()); return false; }
-    return finishExport(scratch, path, err);
+    return finishExport(scratch, path, keptAs, err);
 }
 
 } // namespace mfio

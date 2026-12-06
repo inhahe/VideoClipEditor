@@ -32,7 +32,6 @@ struct Info {
     int rotation = 0;              // degrees clockwise the stored frame turns to stand upright
     int width = 0, height = 0;     // the picture as shown: upright, square pixels
     int fpsNum = 0, fpsDen = 0;    // nominal frame rate; 0/0 when unknown or a still
-    GUID videoSubtype{};           // the video stream's format as stored (H.264, HEVC, ...)
     int64_t durationHns = 0;       // 0 for a still
     // What to subtract from Media Foundation's sample times to get the times the
     // file shows them at (its edit lists, which Media Foundation ignores: mp4.h).
@@ -40,14 +39,6 @@ struct Info {
     int64_t videoOffsetHns = 0, audioOffsetHns = 0;
 };
 Info probe(const std::wstring& path);
-// Whether the pictures `in` (a probe's) describes have a decoder on this machine, or
-// need none (uncompressed, or a still WIC has read): a moment's question, no decoder
-// opened. A file with one can still fail to decode; this tells the far commoner case,
-// a codec that isn't installed (HEVC without its extension, say).
-bool decodable(const Info& in);
-
-// A decoded picture: top-down rows of 32-bit pixels, 0xFFRRGGBB (what GDI's
-// BI_RGB DIBs take).
 struct Frame {
     int w = 0, h = 0;
     std::vector<uint32_t> px;

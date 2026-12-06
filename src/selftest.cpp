@@ -1053,12 +1053,13 @@ int runSelfTest() {
         DeleteFileW(kept.c_str());
         HANDLE held = CreateFileW(job.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         err.clear();
-        const bool movedOk = vexport::render(job, &stop, nullptr, &err);
+        vexport::Report keptRep;
+        const bool keptOk = vexport::render(job, &stop, nullptr, &err, &keptRep);
         if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
-        check(held != INVALID_HANDLE_VALUE && !movedOk && media::probe(kept).hasVideo &&
-              err.find(L"_selftest_export (new).mp4") != std::wstring::npos &&
-              GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
-              L"export: where the file can't be replaced, the work is kept under a name of its own", err);
+        check(held != INVALID_HANDLE_VALUE && keptOk && folders::samePath(keptRep.keptAs, kept) &&
+              media::probe(kept).hasVideo && GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: where the file can't be replaced, the export is kept under a name of its own, and says which",
+              err.empty() ? keptRep.keptAs : err);
         DeleteFileW(kept.c_str());
         DeleteFileW(job.path.c_str());
         const std::wstring wavOut = dir + L"\\_selftest_export.wav";
@@ -1078,6 +1079,20 @@ int runSelfTest() {
               L"export: the file is written beside its place under the same extension");
         check(vexport::suggestedKbps(1920, 1080, 30, 1, 1) == 7500 && vexport::suggestedKbps(320, 240, 30, 1, 0) == 1000,
               L"export: the suggested bit rates", std::to_wstring(vexport::suggestedKbps(1920, 1080, 30, 1, 1)));
+        // Before writing, the pictures a job shows are opened as the export opens them:
+        // one that can't be is named, with why. An export written regardless reports it
+        // (Report::unreadable) -- what can change after the check: a file moved meanwhile.
+        vexport::Job missing = job;
+        missing.paths[2] = dir + L"\\_selftest_not_there.png";
+        const std::map<int, std::wstring> bad = vexport::unreadablePictures(missing, nullptr, nullptr);
+        vexport::Report rep;
+        err.clear();
+        const bool wrote = vexport::render(missing, nullptr, nullptr, &err, &rep);
+        check(bad.size() == 1 && bad.count(2) && !bad.at(2).empty() && vexport::unreadablePictures(job, nullptr, nullptr).empty() &&
+              wrote && rep.unreadable == std::vector<int>{ 2 } && rep.keptAs.empty() && rep.peak > 0.0f && rep.peak <= 1.0f,
+              L"export: pictures that can't be decoded are named before writing, and reported by the export",
+              bad.count(2) ? bad.at(2) : err);
+        DeleteFileW(job.path.c_str());
     }
 
     // ---- the document: sources, clips, edits of segments, placements
@@ -1174,8 +1189,12 @@ int runSelfTest() {
         d.view().selClipId = c3; d.view().selStart = 100; d.view().selEnd = 900; d.view().playheadFrame = 12345;
         d.relinkSource(sb, [&] { Source m = s2; m.path = L"D:\\moved\\b.mp4"; return m; }());
         check(d.isModified(), L"document: finding a file elsewhere is something to save");
+        // What a save that never finished left beside the project (the power gone between
+        // its write and its move) is the next save's to replace.
+        if (FILE* fp = _wfopen((proj + L".saving").c_str(), L"wb")) { fputs("half a save", fp); fclose(fp); }
         const bool saved = d.saveProject(proj, true);
-        check(saved && !d.isModified(), L"project file: saved");
+        check(saved && !d.isModified() && GetFileAttributesW((proj + L".saving").c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"project file: saved (over what an unfinished save left beside it)");
         Document e; e.init();
         std::wstring why;
         const bool loaded = e.loadProject(proj, &why);
@@ -1341,52 +1360,6 @@ int runSelfTest() {
         }
         check(seen && soundFirst, L"loader: a file's sound doesn't wait for other files' pictures");
 
-        // Every file's pictures are checked before any file's thumbnails are made: an
-        // export waits only for that to know of a file it would come out black for.
-        // Behind eight videos, a missing one is known to be before the first video
-        // has its thumbnails.
-        store.clear();
-        for (int k = 0; k < 8; ++k) { Source v; v.id = 60 + k; v.path = gop; store.request(v); }
-        Source lost; lost.id = 68; lost.path = dir + L"\\_selftest_not_there.mp4";
-        store.request(lost);
-        bool known = false, firstThumbs = true;
-        const auto askedAt = std::chrono::steady_clock::now();
-        while (std::chrono::steady_clock::now() - askedAt < std::chrono::seconds(20)) {   // no Sleep: it could
-            store.drain();                                                              // oversleep the gap
-            const SourceMedia* lm = store.get(68), * first = store.get(60);
-            if (lm && lm->picturesChecked) { known = lm->picturesFailed; firstThumbs = first && first->thumbsDone; break; }
-            std::this_thread::yield();
-        }
-        check(known && !firstThumbs, L"loader: every file's pictures are checked before any thumbnails are made");
-
-        // A file asked for while another's thumbnails are being made is checked between
-        // their steps, not after them: here while the long-GOP video's exact pass runs
-        // (its key-frame pass done, its exact thumbnails not yet in).
-        store.clear();
-        Source g1; g1.id = 70; g1.path = gop;
-        store.request(g1);
-        const SourceMedia* gm1 = nullptr;
-        const auto spinFrom = std::chrono::steady_clock::now();
-        while (std::chrono::steady_clock::now() - spinFrom < std::chrono::seconds(20)) {   // no Sleep: it can
-            store.drain();                                                               // oversleep the pass
-            gm1 = store.get(70);
-            if (gm1 && gm1->thumbsDone) break;
-            std::this_thread::yield();
-        }
-        const size_t keyThumbs = gm1 ? gm1->thumbs.size() : 0;
-        Source lost2; lost2.id = 71; lost2.path = dir + L"\\_selftest_not_there.mp4";
-        store.request(lost2);
-        bool midPass = false, answered = false;
-        while (!answered && std::chrono::steady_clock::now() - spinFrom < std::chrono::seconds(40)) {
-            store.drain();
-            const SourceMedia* lm = store.get(71);
-            gm1 = store.get(70);
-            if (lm && lm->picturesChecked) { answered = true; midPass = gm1 && gm1->thumbs.size() == keyThumbs; }
-            else std::this_thread::yield();
-        }
-        check(answered && midPass && keyThumbs < 6,
-              L"loader: a file is checked between the steps of another's thumbnails, not after them",
-              std::to_wstring(keyThumbs) + L" key-frame thumbnails");
         store.clear();
         // What the worker was in the middle of is abandoned at its next frame, not at once.
         int idleMs = 0;
@@ -3233,11 +3206,19 @@ int runSelfTest() {
               L"folders: one path however written; a hard link is the same file",
               linked ? L"" : L"(no hard link on this drive)");
         // Identities asked with a time limit: answered in time here, and in order.
-        const std::vector<launch::FileIdentity> within = launch::fileIdentitiesWithin({ f1, f2, ln }, 3000);
+        const std::vector<launch::FileIdentity> within = folders::fileIdentitiesWithin({ f1, f2, ln }, 3000);
         check(within.size() == 3 && within[0].known && within[1].known &&
               launch::sameFile(f1, within[0], f1, i1) && !launch::sameFile(f1, within[0], f2, within[1]) &&
               (!linked || launch::sameFile(f1, within[0], ln, within[2])),
               L"folders: file identities asked with a time limit come back, in order");
+        // A share that doesn't answer holds up only its own paths: the local file beside
+        // it in the list is known, and the wait is the limit at most.
+        const auto askedAt = std::chrono::steady_clock::now();
+        const std::vector<launch::FileIdentity> mixed =
+            folders::fileIdentitiesWithin({ L"\\\\no-such-server.invalid\\share\\a.mp4", f1 }, 1500);
+        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - askedAt).count();
+        check(mixed.size() == 2 && !mixed[0].known && mixed[1].known && waited < 2.5,
+              L"folders: a share that doesn't answer holds up only its own paths", num(waited, 2) + L" s");
         DeleteFileW(ln.c_str()); DeleteFileW(f1.c_str()); DeleteFileW(f2.c_str());
     }
 

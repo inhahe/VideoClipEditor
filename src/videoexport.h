@@ -36,7 +36,7 @@ int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality);
 void fitEncoder(int& w, int& h);
 
 // The low level: frames and sound in, an MP4 out. Times are the caller's, in hns.
-// The file is written to its scratch file beside `path` (folders::scratchBeside) and
+// The file is written to its scratch file beside `path` (mfio::exportScratch) and
 // moved there by finish() (mfio::finishExport):
 // until then, whatever is at `path` -- an earlier export being replaced -- is left
 // alone, and a failed or cancelled export takes nothing with it.
@@ -51,8 +51,9 @@ public:
     bool writeVideo(const uint32_t* px, int64_t timeHns, int64_t durHns);
     // Interleaved stereo float at 48 kHz; clamped to full scale and written as 16-bit.
     bool writeAudio(const float* stereo, int frames, int64_t timeHns);
-    // Complete the file and put it at `path`.
-    bool finish(std::wstring* err);
+    // Complete the file and put it at `path` -- or, where that can't be replaced, beside
+    // it under `keptAs` (mfio::finishExport).
+    bool finish(std::wstring* err, std::wstring* keptAs = nullptr);
     // Drop what was written: a cancelled or failed export leaves nothing behind.
     void abandon();
 private:
@@ -81,9 +82,17 @@ struct Report {
     float peak = 0.0f;              // the sound's loudest sample before the clamp to full
                                     // scale: past 1, the file's sound is clipped there
     std::vector<int> unreadable;    // sources whose pictures couldn't be decoded: black there
+    std::wstring keptAs;            // where the file went, the path asked for being in use; empty if there
 };
 bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
             std::wstring* err, Report* report = nullptr);
+
+// The sources whose pictures `job` shows that can't be decoded, each opened as render
+// opens it -- at the export's size -- and closed again: source id -> why. What the
+// export would come out black for, to be told before it is written. `cancel` stops it
+// (what was found so far is returned); `progress` runs 0..1.
+std::map<int, std::wstring> unreadablePictures(const Job& job, const std::atomic<bool>* cancel,
+                                               std::atomic<double>* progress);
 
 // render() on a thread of its own, for the window to watch.
 class Exporter {

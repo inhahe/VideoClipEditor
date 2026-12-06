@@ -1,11 +1,14 @@
 #pragma once
 // The folders the project dialogs start in, and the one remembered between sessions;
 // and whether two paths are one file.
+#include "launch.h"
 #include <windows.h>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -71,6 +74,33 @@ inline std::wstring nearestExisting(std::wstring dir) {
     return std::wstring();
 }
 
+// Each of `jobs` run on a thread of its own, and at most `timeoutMs` waited for them
+// all: a file on a share whose server has gone away answers only when the network gives
+// up, seconds later, and these are asked while the window waits. A result not ready in
+// time comes back empty; its thread finishes on its own and the answer is dropped.
+template <class T>
+std::vector<std::optional<T>> allWithin(std::vector<std::function<T()>> jobs, unsigned timeoutMs) {
+    struct Shared {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<std::optional<T>> out;
+        size_t left = 0;
+    };
+    auto sh = std::make_shared<Shared>();   // outlives this call if a job does
+    sh->out.resize(jobs.size());
+    sh->left = jobs.size();
+    for (size_t i = 0; i < jobs.size(); ++i)
+        std::thread([sh, i, job = std::move(jobs[i])] {
+            T r = job();
+            std::lock_guard<std::mutex> lk(sh->m);
+            sh->out[i] = std::move(r);
+            if (--sh->left == 0) sh->cv.notify_one();
+        }).detach();
+    std::unique_lock<std::mutex> lk(sh->m);
+    sh->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return sh->left == 0; });
+    return sh->out;
+}
+
 // nearestExisting, given at most `timeoutMs` to answer; empty if it takes longer. A
 // folder on a network share whose server has gone away answers each probe only when
 // the network gives up on it, seconds later, and this is asked on the way to opening
@@ -78,24 +108,52 @@ inline std::wstring nearestExisting(std::wstring dir) {
 // its answer is dropped.
 inline std::wstring nearestExistingWithin(const std::wstring& dir, unsigned timeoutMs) {
     if (dir.empty()) return std::wstring();
-    struct Probe {
-        std::mutex m;
-        std::condition_variable cv;
-        bool done = false;
-        std::wstring result;
+    return allWithin<std::wstring>({ [dir] { return nearestExisting(dir); } }, timeoutMs)[0].value_or(L"");
+}
+
+// launch::fileIdentity of each of `paths`, with at most `timeoutMs` to answer (allWithin):
+// asked a drive or share at a time, each on a thread of its own, so a share whose
+// server has gone away holds up only its own paths. Those not answered in time come
+// back unknown.
+inline std::vector<launch::FileIdentity> fileIdentitiesWithin(const std::vector<std::wstring>& paths,
+                                                              unsigned timeoutMs) {
+    // "C:" or "\\server\share", case aside; "" for what is neither.
+    auto rootOf = [](const std::wstring& p) {
+        std::wstring r;
+        if (p.size() >= 2 && p[1] == L':') r = p.substr(0, 2);
+        else if (p.size() > 2 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/')) {
+            const size_t server = p.find_first_of(L"\\/", 2);
+            const size_t share = server == std::wstring::npos ? server : p.find_first_of(L"\\/", server + 1);
+            r = p.substr(0, share);
+        }
+        for (wchar_t& c : r) c = (wchar_t)towlower(c);
+        return r;
     };
-    auto probe = std::make_shared<Probe>();   // outlives this call if the probe does
-    std::thread([probe, dir] {
-        std::wstring r = nearestExisting(dir);
-        std::lock_guard<std::mutex> lk(probe->m);
-        probe->result = std::move(r);
-        probe->done = true;
-        probe->cv.notify_one();
-    }).detach();
-    std::unique_lock<std::mutex> lk(probe->m);
-    if (!probe->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return probe->done; }))
-        return std::wstring();
-    return probe->result;
+    std::vector<std::wstring> roots;
+    std::vector<std::vector<size_t>> members;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const std::wstring r = rootOf(paths[i]);
+        size_t k = 0;
+        while (k < roots.size() && roots[k] != r) ++k;
+        if (k == roots.size()) { roots.push_back(r); members.emplace_back(); }
+        members[k].push_back(i);
+    }
+    std::vector<std::function<std::vector<launch::FileIdentity>()>> jobs;
+    for (const std::vector<size_t>& m : members) {
+        std::vector<std::wstring> mine;
+        for (size_t i : m) mine.push_back(paths[i]);
+        jobs.push_back([mine] {
+            std::vector<launch::FileIdentity> ids;
+            for (const std::wstring& p : mine) ids.push_back(launch::fileIdentity(p));
+            return ids;
+        });
+    }
+    const auto answers = allWithin(std::move(jobs), timeoutMs);
+    std::vector<launch::FileIdentity> out(paths.size());
+    for (size_t k = 0; k < members.size(); ++k)
+        if (answers[k])
+            for (size_t j = 0; j < members[k].size(); ++j) out[members[k][j]] = (*answers[k])[j];
+    return out;
 }
 
 // The folder of the last project opened or saved, kept as `value` under

@@ -53,7 +53,6 @@ void MediaStore::stop() {
         quit_ = true;
         ++generation_;
         for (auto& j : jobs_) j.clear();
-        checks_.clear();
     }
     cv_.notify_all();
     for (auto& t : threads_) if (t.joinable()) t.join();
@@ -71,15 +70,11 @@ void MediaStore::request(const Source& s, bool reload) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         // A reload replaces any read of the same source still waiting.
-        auto unqueue = [&](std::deque<Job>& q) {
-            q.erase(std::remove_if(q.begin(), q.end(), [&](const Job& j) { return j.sourceId == s.id; }), q.end());
-        };
         for (auto& jobs : jobs_) {
-            unqueue(jobs);
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                                      [&](const Job& j) { return j.sourceId == s.id; }), jobs.end());
             jobs.push_back({ s.id, s.path, generation_, serial });
         }
-        unqueue(checks_);
-        checks_.push_back({ s.id, s.path, generation_, serial });
     }
     cv_.notify_all();
 }
@@ -89,7 +84,6 @@ void MediaStore::clear() {
         std::lock_guard<std::mutex> lk(mtx_);
         ++generation_;
         for (auto& j : jobs_) j.clear();
-        checks_.clear();
         done_.clear();
     }
     media_.clear();
@@ -99,7 +93,7 @@ void MediaStore::clear() {
 bool MediaStore::busy() const {
     std::lock_guard<std::mutex> lk(mtx_);
     for (int l = 0; l < kLanes; ++l) if (working_[l] || !jobs_[l].empty()) return true;
-    return !checks_.empty();
+    return false;
 }
 
 bool MediaStore::drain() {
@@ -125,8 +119,6 @@ bool MediaStore::drain() {
             m.state = SourceMedia::State::Failed;
             m.error = r.error;
         }
-        if (r.picturesChecked) m.picturesChecked = true;
-        if (r.picturesFailed) m.picturesFailed = true;
         if (r.soundDone) {
             m.audio = r.audio;
             m.peaks = r.peaks;
@@ -162,21 +154,16 @@ void MediaStore::run(Lane lane) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         Job job;
-        bool check = false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             working_[lane] = false;
-            const bool checks = lane == kPictures;
-            cv_.wait(lk, [&] { return quit_ || !jobs_[lane].empty() || (checks && !checks_.empty()); });
+            cv_.wait(lk, [&] { return quit_ || !jobs_[lane].empty(); });
             if (quit_) break;
-            check = checks && !checks_.empty();
-            std::deque<Job>& q = check ? checks_ : jobs_[lane];
-            job = q.front();
-            q.pop_front();
+            job = jobs_[lane].front();
+            jobs_[lane].pop_front();
             working_[lane] = true;
         }
         if (lane == kSound) readSound(job);
-        else if (check) checkPictures(job);
         else readPictures(job);
     }
     if (SUCCEEDED(co)) CoUninitialize();
@@ -210,38 +197,6 @@ void MediaStore::readSound(const Job& job) {
     post(std::move(r));
 }
 
-void MediaStore::checkPictures(const Job& job) {
-    Result r;
-    r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
-    r.picturesChecked = true;
-    // Cheap -- a probe, and whether a decoder is installed -- so that checking every
-    // file first holds up no one's thumbnails for long. A file that fails to decode
-    // all the same is found by its thumbnails, and by an export (Exporter::unreadable).
-    const media::Info info = media::probe(job.path);
-    if (cancelled(job.generation)) return;
-    if (!info.ok) {
-        r.failed = r.picturesFailed = true;
-        r.error = info.error;
-    } else if (info.hasVideo && !media::decodable(info)) {
-        r.failed = r.picturesFailed = true;
-        r.error = L"Windows has no decoder for its video format (is the codec installed?).";
-    }
-    post(std::move(r));
-}
-
-void MediaStore::servePendingChecks() {
-    for (;;) {
-        Job job;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (quit_ || checks_.empty()) return;
-            job = checks_.front();
-            checks_.pop_front();
-        }
-        checkPictures(job);
-    }
-}
-
 void MediaStore::readPictures(const Job& job) {
     auto result = [&] {
         Result r; r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
@@ -250,9 +205,9 @@ void MediaStore::readPictures(const Job& job) {
     const media::Info info = media::probe(job.path);
     if (!info.ok || !info.hasVideo) {
         Result r = result();
-        r.failed = r.picturesFailed = !info.ok;
+        r.failed = !info.ok;
         r.error = info.error;
-        r.thumbsDone = r.picturesChecked = true;
+        r.thumbsDone = true;
         post(std::move(r));
         return;
     }
@@ -261,9 +216,9 @@ void MediaStore::readPictures(const Job& job) {
     std::wstring err;
     if (!rd.open(job.path, kThumbW, kThumbH, &err)) {
         Result r = result();
-        r.failed = r.picturesFailed = true;
+        r.failed = true;
         r.error = err;
-        r.thumbsDone = r.picturesChecked = true;
+        r.thumbsDone = true;
         post(std::move(r));
         return;
     }
@@ -295,7 +250,6 @@ void MediaStore::readPictures(const Job& job) {
     int64_t lastKey = INT64_MIN;
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
-        servePendingChecks();
         ++targets;
         if (probing) {
             const int64_t key = probe.landsOn(t);
@@ -327,9 +281,8 @@ void MediaStore::readPictures(const Job& job) {
     post(std::move(batch));
 
     // Where every frame really starts, from the file's index (no decoding).
-    servePendingChecks();
-    ServingChecks wanted{ this, job.generation };
-    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns, ServingChecks::ask, &wanted);
+    StillWanted wanted{ this, job.generation };
+    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns, StillWanted::ask, &wanted);
     if (cancelled(job.generation)) return;
     {
         Result r = result();
@@ -358,7 +311,6 @@ void MediaStore::readPictures(const Job& job) {
     const auto started = std::chrono::steady_clock::now();
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
-        servePendingChecks();
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() > kBudgetMs)
             return;
         media::FramePtr f = exact.frameAt(t);   // decoding forward: one pass through the file

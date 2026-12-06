@@ -34,20 +34,26 @@ std::wstring safeFileName(const std::wstring& s, const std::wstring& fallback = 
 std::wstring uniqueFilePath(const std::wstring& dir, const std::wstring& baseName,
                             const std::wstring& ext);
 
-// An export is written to its scratch file (folders::scratchBeside(path, L"exporting"))
-// and moved into place when complete, so a cancelled or failed one leaves whatever was
-// at `path` -- an earlier export being replaced, say -- as it was.
+// An export is written to its scratch file and moved into place when complete, so a
+// cancelled or failed one leaves whatever was at `path` -- an earlier export being
+// replaced, say -- as it was.
 //
+// The scratch file of an export to `path` (folders::scratchBeside: "name.exporting.ext").
+// The writers write there, and an export is refused where it would overwrite a file
+// the project uses.
+std::wstring exportScratch(const std::wstring& path);
 // Put the finished export `scratch` at `path`. Where `path` can't be replaced (open in
 // another program, say), the work is kept under a name of its own beside it -- "name
-// (new).ext", numbered past any file there -- rather than left in the scratch file the
-// next export overwrites, and false returned with a message naming it.
-bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* err);
+// (new).ext", numbered past any file there, given in `keptAs` -- rather than left in the
+// scratch file the next export overwrites. False, with why, only if it couldn't be moved
+// at all: it is then in the scratch file, which the message names.
+bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* keptAs,
+                  std::wstring* err);
 
 // Encode a canonical stereo-float buffer to disk with the given options
-// (downmixing to mono / re-encoding as needed), by way of its scratch file. Returns
-// false + message on error.
+// (downmixing to mono / re-encoding as needed), by way of its scratch file
+// (finishExport; `keptAs` as there). Returns false + message on error.
 bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
-                const ExportOptions& opts, std::wstring* err = nullptr);
+                const ExportOptions& opts, std::wstring* err = nullptr, std::wstring* keptAs = nullptr);
 
 } // namespace mfio

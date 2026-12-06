@@ -1,14 +1,9 @@
 #pragma once
 #include <windows.h>
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
-#include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 // What the app was asked to open when it started: projects given on the command
@@ -115,34 +110,6 @@ inline bool sameFile(const std::wstring& a, const FileIdentity& ia,
 }
 inline bool sameFile(const std::wstring& a, const std::wstring& b) {
     return sameFile(a, fileIdentity(a), b, fileIdentity(b));
-}
-
-// fileIdentity of each of `paths`, asked on a thread of its own and given `ms` to
-// answer: a file on a share whose server has gone away answers only when the network
-// gives up, seconds later, and this is asked while the window waits. Those not answered
-// in time come back unknown; the thread finishes on its own, its late answers dropped.
-inline std::vector<FileIdentity> fileIdentitiesWithin(const std::vector<std::wstring>& paths, unsigned ms) {
-    struct Asked {
-        std::mutex m;
-        std::condition_variable cv;
-        std::vector<FileIdentity> ids;
-        bool done = false;
-    };
-    auto asked = std::make_shared<Asked>();   // outlives this call if the asking does
-    asked->ids.resize(paths.size());
-    std::thread([asked, paths] {
-        for (size_t i = 0; i < paths.size(); ++i) {
-            const FileIdentity id = fileIdentity(paths[i]);
-            std::lock_guard<std::mutex> lk(asked->m);
-            asked->ids[i] = id;
-        }
-        std::lock_guard<std::mutex> lk(asked->m);
-        asked->done = true;
-        asked->cv.notify_one();
-    }).detach();
-    std::unique_lock<std::mutex> lk(asked->m);
-    asked->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return asked->done; });
-    return asked->ids;
 }
 
 // Whether a command-line argument names a file. Switches ("--...") are the developer

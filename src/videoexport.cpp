@@ -1,6 +1,5 @@
 #include "videoexport.h"
 #include "encoder.h"
-#include "folders.h"
 #include "timebase.h"
 #include <mfapi.h>
 #include <mfidl.h>
@@ -136,7 +135,7 @@ bool VideoWriter::open(const std::wstring& path, const Options& o, std::wstring*
     d_->o.height = std::max(2, o.height & ~1);
     if (d_->o.fpsNum <= 0 || d_->o.fpsDen <= 0) { d_->o.fpsNum = 30; d_->o.fpsDen = 1; }
     d_->path = path;
-    d_->tmp = folders::scratchBeside(path, L"exporting");
+    d_->tmp = mfio::exportScratch(path);
     // The graphics card's encoder first; then, if it won't have this, Windows' own --
     // with the High profile, then without (an encoder that refuses a profile has
     // refused only that).
@@ -190,7 +189,7 @@ bool VideoWriter::writeAudio(const float* stereo, int frames, int64_t timeHns) {
     return SUCCEEDED(d_->w->WriteSample(d_->as, s.Get()));
 }
 
-bool VideoWriter::finish(std::wstring* err) {
+bool VideoWriter::finish(std::wstring* err, std::wstring* keptAs) {
     if (!d_->w) return false;
     const HRESULT hr = d_->w->Finalize();
     d_->w.Reset();
@@ -199,7 +198,7 @@ bool VideoWriter::finish(std::wstring* err) {
         DeleteFileW(d_->tmp.c_str());
         return false;
     }
-    return mfio::finishExport(d_->tmp, d_->path, err);
+    return mfio::finishExport(d_->tmp, d_->path, keptAs, err);
 }
 
 void VideoWriter::abandon() {
@@ -209,13 +208,37 @@ void VideoWriter::abandon() {
 }
 
 // ---------------------------------------------------------------- render
+// The picture size an export writes: even, as the encoder works in 2x2 blocks.
+static void frameSize(const Options& o, int& W, int& H) { W = std::max(2, o.width & ~1); H = std::max(2, o.height & ~1); }
+
+std::map<int, std::wstring> unreadablePictures(const Job& job, const std::atomic<bool>* cancel,
+                                               std::atomic<double>* progress) {
+    int W, H;
+    frameSize(job.opts, W, H);
+    std::vector<int> ids;
+    for (const plan::VideoSpan& s : job.video)
+        if (std::find(ids.begin(), ids.end(), s.sourceId) == ids.end()) ids.push_back(s.sourceId);
+    std::map<int, std::wstring> out;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (cancel && cancel->load()) break;
+        auto p = job.paths.find(ids[i]);
+        media::Reader rd;
+        std::wstring why;
+        if (p == job.paths.end()) out[ids[i]] = L"Its file isn't known.";
+        else if (!rd.open(p->second, W, H, &why, true)) out[ids[i]] = why.empty() ? L"It can't be decoded." : why;
+        if (progress) progress->store((double)(i + 1) / (double)ids.size());
+    }
+    return out;
+}
+
 bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
             std::wstring* err, Report* report) {
     const Options& o = job.opts;
     if (job.length <= 0) { if (err) *err = L"There is nothing to export."; return false; }
     VideoWriter vw;
     if (!vw.open(job.path, o, err)) return false;
-    const int W = std::max(2, o.width & ~1), H = std::max(2, o.height & ~1);
+    int W, H;
+    frameSize(o, W, H);
     const int num = o.fpsNum > 0 ? o.fpsNum : 30, den = o.fpsDen > 0 ? o.fpsDen : 1;
 
     // Files opened as they are needed, the least recently used closed past a few.
@@ -283,7 +306,7 @@ bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>
         if (progress) progress->store((double)(n + 1) / (double)frames);
     }
     if (report) report->peak = mix.peak();
-    return vw.finish(err);
+    return vw.finish(err, report ? &report->keptAs : nullptr);
 }
 
 // ---------------------------------------------------------------- Exporter

@@ -27,10 +27,6 @@ struct SourceMedia {
     PeakCachePtr peaks;
     bool audioDone = false;          // the sound has been read (or there is none, or it failed)
     std::wstring soundError;         // why its sound couldn't be read (the file not at all, or its sound)
-    // Whether the pictures can be decoded is known (the pictures lane checks every
-    // file before, and between, thumbnails), and whether they can't (then `error` says
-    // why: no decoder, or -- found making thumbnails -- one that failed).
-    bool picturesChecked = false, picturesFailed = false;
 
     // Pictures for filmstrips, in time order, each with the time it shows at (pts,
     // source hns). Key frames first, which are as dense as the file's key frames
@@ -59,10 +55,6 @@ struct SourceMedia {
 // one reads the sound, the other the pictures (thumbnails, frame times). Playback
 // and export need the sound of every file they use, and a lane of its own keeps it
 // from waiting behind other files' thumbnails, which on long 4K footage take a while.
-// The pictures lane checks every file it has been given -- is there a decoder for its
-// pictures -- before making any file's thumbnails, and between the steps of making
-// them, so an export knows of a file it would come out black for without waiting for
-// anything else.
 class MediaStore {
 public:
     MediaStore();
@@ -105,8 +97,6 @@ private:
         AudioBufferPtr audio;             // there is none), or why it couldn't be
         PeakCachePtr peaks;
         std::wstring soundError;
-        bool picturesChecked = false;     // carries whether the pictures decode
-        bool picturesFailed = false;      // ...and they don't (with `failed`)
         std::vector<media::FramePtr> thumbs;   // more thumbnails, appended...
         bool replaceThumbs = false;            // ...or all of them, in place of what there was
         bool thumbsDone = false;
@@ -115,11 +105,6 @@ private:
     };
     void run(Lane lane);
     void readSound(const Job& job);
-    void checkPictures(const Job& job);
-    // Run the checks queued meanwhile (pictures lane only): called between the steps of
-    // a file's thumbnails, so that a check -- what an export waits for -- never waits
-    // for another file's thumbnails.
-    void servePendingChecks();
     void readPictures(const Job& job);
     void post(Result&& r);
     bool cancelled(uint64_t generation) const;
@@ -132,16 +117,6 @@ private:
             return !w->store->cancelled(w->generation);
         }
     };
-    // StillWanted for the pictures lane's long reads, serving pending checks as it asks.
-    struct ServingChecks {
-        MediaStore* store; uint64_t generation;
-        static bool ask(void* self) {
-            auto* w = (ServingChecks*)self;
-            w->store->servePendingChecks();
-            return !w->store->cancelled(w->generation);
-        }
-    };
-
     HWND notify_ = nullptr;
     UINT msg_ = 0;
     std::map<int, SourceMedia> media_;   // UI thread only
@@ -151,7 +126,6 @@ private:
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     std::deque<Job> jobs_[kLanes];
-    std::deque<Job> checks_;             // the pictures lane's checks, taken before its jobs
     std::deque<Result> done_;
     uint64_t generation_ = 1;            // bumped by clear(): older work is dropped
     bool quit_ = false;
