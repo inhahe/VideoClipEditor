@@ -719,6 +719,42 @@ int64_t Reader::shownUntil() const {
     return d.cur->pts + std::max<int64_t>(1, d.cur->dur);
 }
 int Reader::decodedCount() const { return d_->decoded; }
+
+// ------------------------------------------------------------ KeyProbe
+struct KeyProbe::Impl {
+    ComPtr<IMFSourceReader> rd;
+    int64_t offset = 0;
+};
+KeyProbe::KeyProbe() : d_(std::make_unique<Impl>()) {}
+KeyProbe::~KeyProbe() = default;
+
+bool KeyProbe::open(const std::wstring& path, int64_t videoOffsetHns) {
+    d_->rd.Reset();
+    d_->offset = videoOffsetHns;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &d_->rd))) return false;
+    d_->rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(d_->rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
+        d_->rd.Reset();
+        return false;
+    }
+    return true;   // no output type set: samples come as stored, nothing decoded
+}
+
+int64_t KeyProbe::landsOn(int64_t hns) {
+    if (!d_->rd) return INT64_MIN;
+    PROPVARIANT v; PropVariantInit(&v);
+    v.vt = VT_I8; v.hVal.QuadPart = std::max<int64_t>(0, hns + d_->offset);   // as Reader::seek
+    if (FAILED(d_->rd->SetCurrentPosition(GUID_NULL, v))) return INT64_MIN;
+    for (int i = 0; i < 8; ++i) {   // a gap in the stream may come first
+        DWORD flags = 0; LONGLONG ts = 0;
+        ComPtr<IMFSample> s;
+        if (FAILED(d_->rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &s)) ||
+            (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)))
+            return INT64_MIN;
+        if (s) return ts;
+    }
+    return INT64_MIN;
+}
 int Reader::seekCount() const { return d_->seeks; }
 bool Reader::onGpu() const { return d_->gpu; }
 

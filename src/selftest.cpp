@@ -603,6 +603,25 @@ int runSelfTest() {
             even = std::llabs(ft[k] - (int64_t)std::llround(k * 1e7 / 30)) <= 2;
         check(even, L"frame times: one per frame, read from the file without decoding",
               std::to_wstring(ft.size()) + L" times");
+        // Which key frame a seek lands on, without decoding: a key frame every second, so
+        // 0, 0.4 and 0.9 s land on the first, 1.1 and 1.9 s on the next, a second on.
+        {
+            const std::wstring keys = dir + L"\\_selftest_keys.mp4";
+            std::vector<int64_t> at30;
+            for (int k = 0; k < 60; ++k) at30.push_back((int64_t)std::llround(k * 1e7 / 30));
+            std::wstring kerr;
+            if (writeFramesAt(keys, VW, VH, at30, 30, &kerr)) {
+                media::KeyProbe kp;
+                const bool opened = kp.open(keys, media::probe(keys).videoOffsetHns);
+                const int64_t k0 = kp.landsOn(0), k4 = kp.landsOn(4000000), k9 = kp.landsOn(9000000),
+                              k11 = kp.landsOn(11000000), k19 = kp.landsOn(19000000);
+                check(opened && k0 != INT64_MIN && k0 == k4 && k4 == k9 && k11 == k19 &&
+                      std::llabs((k11 - k0) - 10000000) <= 2,
+                      L"key frames: where a seek lands, found without decoding",
+                      num((k11 - k0) / 1e7, 3) + L" s between the first two");
+            } else check(false, L"key frames: a test video with a key frame every second", kerr);
+            DeleteFileW(keys.c_str());
+        }
         // A variable frame rate -- ten frames 40 ms apart, then twenty 20 ms apart, as a
         // phone's can be: the test video's first 30 frames, re-timed without re-encoding.
         std::vector<int64_t> starts;

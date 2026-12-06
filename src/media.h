@@ -118,4 +118,28 @@ private:
     std::unique_ptr<Impl> d_;
 };
 
+// Which key frame a seek lands on, found without decoding: a seek, and the stored time
+// of the first compressed sample read after it. The thumbnail pass seeks to a time
+// every half second; where key frames are further apart than that, several times land
+// on one key frame, and decoding it again for each (a 4K frame: ~15 ms) only to find
+// the same picture is what this saves.
+class KeyProbe {
+public:
+    KeyProbe();
+    ~KeyProbe();
+    KeyProbe(const KeyProbe&) = delete;
+    KeyProbe& operator=(const KeyProbe&) = delete;
+    // `videoOffsetHns` as the Reader's (Info::videoOffsetHns): the probe seeks where a
+    // Reader would, so it lands where the Reader's seek does. False if the file can't
+    // be read this way (landsOn then says nothing).
+    bool open(const std::wstring& path, int64_t videoOffsetHns);
+    // The stored time of the key frame a seek to `hns` (source time) lands on: equal
+    // for two times, the Reader's keyFrameAt gives one picture for both. INT64_MIN when
+    // it can't be told.
+    int64_t landsOn(int64_t hns);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
+
 } // namespace media

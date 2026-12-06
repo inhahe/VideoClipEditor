@@ -232,7 +232,8 @@ void MediaStore::readPictures(const Job& job) {
     }
     // A thumbnail every half second, or 300 across the whole file if that is
     // sparser -- each is a seek to the key frame before it (Reader::keyFrameAt), so a
-    // file whose key frames are further apart gets fewer, distinct ones.
+    // file whose key frames are further apart gets fewer, distinct ones. A time that
+    // lands on the key frame the last one did isn't decoded again (KeyProbe).
     const int64_t dur = std::max<int64_t>(1, info.durationHns);
     const int64_t step = std::max<int64_t>(5000000, dur / 300);
     int targets = 0, distinct = 0;
@@ -240,9 +241,17 @@ void MediaStore::readPictures(const Job& job) {
     const auto started = std::chrono::steady_clock::now();
     auto last = started;
     int64_t lastPts = INT64_MIN;
+    media::KeyProbe probe;
+    const bool probing = probe.open(job.path, info.videoOffsetHns);
+    int64_t lastKey = INT64_MIN;
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
         ++targets;
+        if (probing) {
+            const int64_t key = probe.landsOn(t);
+            if (key != INT64_MIN && key == lastKey) continue;
+            lastKey = key;
+        }
         media::FramePtr f = rd.keyFrameAt(t);
         if (!f) continue;
         if (f->pts > lastPts) {

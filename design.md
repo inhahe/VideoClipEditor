@@ -567,7 +567,11 @@ that isn't installed) leaves the sound still to come, and an export waits for it
 
 **Thumbnails are key frames first.** One every half second, or 300 across the file if
 that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
-than the last). That pass is quick whatever the file (on 4K footage an exact decode of
+than the last). Where key frames are further apart than the step, several times land on
+one; a `media::KeyProbe` finds where each would land without decoding (a seek and the
+stored time of the first compressed sample read after it, from a reader with no
+decoder), and a time landing where the last did isn't decoded again — on a 2-minute 4K
+screen recording with key frames 10 s apart, 12 decodes instead of 240. That pass is quick whatever the file (on 4K footage an exact decode of
 every target would take longer than the footage lasts), and the source is *Ready* once
 it is done. A file whose key frames are far apart gets few distinct ones that way; where
 fewer than 70% of the targets came out distinct, and decoding the whole file is
