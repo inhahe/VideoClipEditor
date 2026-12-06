@@ -553,8 +553,9 @@ plain (`Document::canonical`, wherever a clip's segments are set): start 0, unmu
 neighbouring pieces of one still joined, since every frame is the one picture and there
 is no sound. Deleting the middle of a still's selection so leaves one shorter still,
 which keeps its *Picture length…* (`isStillClip` wants one segment), and muting it
-changes nothing (no history step); the menu's *Mute sound in selection* is greyed where
-the selection has no sound.
+changes nothing (no history step). *Mute sound in selection* — the clip's menu and the
+editor's button — is greyed where the selection has no sound, and whether it is already
+muted is judged only where it has (`selectionHasSound`, `selectionAllMuted`).
 
 
 ## Reading files in the background (`mediastore.{h,cpp}`)

@@ -577,7 +577,9 @@ struct App {
         case EB_PLAYSEL: if (hasSel() && selClipId == editClipId) togglePreview(editClipId, true, true); break;
         case EB_FINE: editFineToggle = !editFineToggle; break;
         case EB_CROP: if (hasSel() && selClipId == editClipId) cropSelection(); break;
-        case EB_MUTE: muteSelection(editClipId, !selectionAllMuted(editClipId)); break;
+        case EB_MUTE:
+            if (selectionHasSound(editClipId)) muteSelection(editClipId, !selectionAllMuted(editClipId));
+            break;
         case EB_DELSEL: deleteSelection(editClipId); break;
         case EB_SAVE: if (hasSel() && selClipId == editClipId) saveSelectionAsClip(); break;
         case EB_CLEAR: {
@@ -1314,9 +1316,10 @@ struct App {
                fineOn ? col::accentDk : col::btn, col::text, edHot == EB_FINE, fNorm);
         button(h, edBtn[EB_CROP],  L"Crop to selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_CROP, fNorm);
-        const bool allMuted = sel && selectionAllMuted(editClipId);
+        const bool sound = sel && selectionHasSound(editClipId);
+        const bool allMuted = sound && selectionAllMuted(editClipId);
         button(h, edBtn[EB_MUTE], allMuted ? L"Unmute sound in selection" : L"Mute sound in selection", col::btn,
-               sel ? col::text : col::dim, edHot == EB_MUTE, fNorm);
+               sound ? col::text : col::dim, edHot == EB_MUTE, fNorm);
         button(h, edBtn[EB_DELSEL], L"Delete selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_DELSEL, fNorm);
         button(h, edBtn[EB_SAVE],  L"New clip from selection", col::btn,
@@ -2257,12 +2260,24 @@ struct App {
             afterEdit();
         }
     }
-    // Whether the selection's sound is already muted all the way through.
+    // Whether the selection holds any sound to mute: a still, or a video without a
+    // sound track, has none.
+    bool selectionHasSound(int clipId) const {
+        if (!selectionCovers(clipId)) return false;
+        const Clip* c = doc.project().findClip(clipId);
+        if (!c) return false;
+        for (const Segment& s : segs::slice(c->segments, selStart, selEnd))
+            if (const Source* so = sourceOf(s.sourceId); so && so->hasAudio) return true;
+        return false;
+    }
+    // Whether the selection's sound is already muted all the way through -- where it
+    // has sound: a still beside it has none to mute, and stays unmuted.
     bool selectionAllMuted(int clipId) const {
         if (!selectionCovers(clipId)) return false;
         const Clip* c = doc.project().findClip(clipId);
         if (!c) return false;
-        for (const Segment& s : segs::slice(c->segments, selStart, selEnd)) if (!s.muted) return false;
+        for (const Segment& s : segs::slice(c->segments, selStart, selEnd))
+            if (const Source* so = sourceOf(s.sourceId); so && so->hasAudio && !s.muted) return false;
         return true;
     }
     // Silence the selection's sound, or bring it back, keeping its length and its
@@ -2716,9 +2731,11 @@ struct App {
     }
     // A name for an export's file in `dir`, from `base`, that no file there has yet
     // with extension `ext` -- "name (2)" and on -- so the default neither replaces an
-    // earlier export nor, beside a clip's file, the file itself.
+    // earlier export nor, beside a clip's file, the file itself. With no folder (a
+    // project never saved: the dialog opens where it last was, which isn't known
+    // here), `base` itself, and the dialog's own overwrite prompt guards it.
     static std::wstring freshName(const std::wstring& dir, const std::wstring& base, const wchar_t* ext) {
-        return stemOf(mfio::uniqueFilePath(dir, base, ext));
+        return dir.empty() ? base : stemOf(mfio::uniqueFilePath(dir, base, ext));
     }
     // A path's file name without its extension.
     static std::wstring stemOf(const std::wstring& path) {
@@ -3280,9 +3297,16 @@ struct App {
         } else if (const Clip* c = doc.project().findClip(v.clipId)) {
             // On: to where the next frame starts. Back: to the start of the frame before
             // -- or of this one, if the cursor is part way into it.
+            // Not out of the segment the frame is in: one that ends part way through a
+            // frame of its file ends the step there, where the next segment's frames begin.
+            const int64_t at = dir > 0 ? t : std::max<int64_t>(0, t - 1);
             int64_t a, b;
-            if (clipFrameEdges(*c, dir > 0 ? t : std::max<int64_t>(0, t - 1), a, b)) t = dir > 0 ? b : a;
-            else {
+            if (clipFrameEdges(*c, at, a, b)) {
+                int i = 0; int64_t off = 0;
+                segs::locate(c->segments, at, i, off);
+                const int64_t segStart = at - off, segEnd = segStart + c->segments[(size_t)i].length;
+                t = dir > 0 ? std::min(b, segEnd) : std::max(a, segStart);
+            } else {
                 const VideoFormat f = doc.effectiveFormat();
                 t += dir * (f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30);
             }
@@ -4241,11 +4265,8 @@ struct App {
         // The sound of the selection silenced, keeping its length and its pictures --
         // or brought back, where it was silenced before.
         // Not where the selection has no sound to mute (a still, a silent video).
-        const bool allMuted = sel && selectionAllMuted(clipId);
-        bool soundInSel = false;
-        if (sel)
-            for (const Segment& s : segs::slice(self->segments, selStart, selEnd))
-                if (const Source* so = sourceOf(s.sourceId)) soundInSel = soundInSel || so->hasAudio;
+        const bool soundInSel = selectionHasSound(clipId);
+        const bool allMuted = soundInSel && selectionAllMuted(clipId);
         AppendMenuW(m, MF_STRING | (soundInSel && !allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
                     L"Mute sound in selection (keep pictures)");
         bool anyMuted = false;

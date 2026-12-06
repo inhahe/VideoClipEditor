@@ -195,10 +195,9 @@ void MediaStore::readSound(const Job& job) {
     }
     if (info.hasAudio) {
         // Stopped part-way for another project: a long file's sound takes seconds.
-        struct Ctx { MediaStore* s; uint64_t g; } ctx{ this, job.generation };
+        StillWanted wanted{ this, job.generation };
         std::wstring err;
-        r.audio = mfio::decodeFile(job.path, kRate, &err, info.audioOffsetHns,
-            [](void* c) { auto* x = (Ctx*)c; return !x->s->cancelled(x->g); }, &ctx);
+        r.audio = mfio::decodeFile(job.path, kRate, &err, info.audioOffsetHns, StillWanted::ask, &wanted);
         if (cancelled(job.generation)) return;
         if (r.audio) {
             auto pc = std::make_shared<PeakCache>();
@@ -308,9 +307,8 @@ void MediaStore::readPictures(const Job& job) {
     post(std::move(batch));
 
     // Where every frame really starts, from the file's index (no decoding).
-    struct Ctx { MediaStore* s; uint64_t g; } ctx{ this, job.generation };
-    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns,
-        [](void* c) { auto* x = (Ctx*)c; return !x->s->cancelled(x->g); }, &ctx);
+    StillWanted wanted{ this, job.generation };
+    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns, StillWanted::ask, &wanted);
     if (cancelled(job.generation)) return;
     {
         Result r = result();

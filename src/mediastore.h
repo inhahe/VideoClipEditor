@@ -117,6 +117,15 @@ private:
     void readPictures(const Job& job);
     void post(Result&& r);
     bool cancelled(uint64_t generation) const;
+    // The `keepGoing` callback long reads take (decodeFile, frameTimes): whether the
+    // work of `generation` is still wanted.
+    struct StillWanted {
+        const MediaStore* store; uint64_t generation;
+        static bool ask(void* self) {
+            auto* w = (StillWanted*)self;
+            return !w->store->cancelled(w->generation);
+        }
+    };
 
     HWND notify_ = nullptr;
     UINT msg_ = 0;
