@@ -49,9 +49,11 @@ public:
     // files, so the window only changes it once a resize has settled.
     void setBox(int w, int h);
 
-    // The frame to draw at time `t` of what is being shown: the one decoded for it,
-    // or while that is still coming, the last one drawn. Null for black (nothing
-    // there, or nothing decoded yet). `exact` says whether it is the frame for `t`.
+    // The frame to draw at time `t` of what is being shown: the one decoded for it, or
+    // while that is still coming, the newest one there is whose time has passed (which
+    // may never have been returned before: frames go by unseen when the decoder is
+    // behind). Null for black (nothing there, or nothing decoded yet). `exact` says
+    // whether it is the frame for `t`.
     media::FramePtr frameFor(int64_t t, bool* exact = nullptr);
 
     // Why source `sourceId` at `path` couldn't be opened for pictures, if it couldn't:
@@ -66,9 +68,11 @@ public:
     // another project, whose source ids are its own. Nothing shows until show().
     void forgetAll();
 
-    // For the selftest: every frame decoded while playing takes at least `ms` more, as
-    // footage does that the machine decodes slower than it plays (4K60 in software) --
-    // which the selftest's small video otherwise is not, on a fast machine, reliably.
+    // For the selftest: each frame the worker produces while playing takes `ms` more
+    // (Sleep's: up to a 15.6 ms tick longer), so the clock has moved on before it is
+    // out -- which the selftest's small video does not otherwise do reliably. It slows
+    // each picture, not each frame decoded: the frames decoded forward through on the
+    // way to one cost nothing extra (see known-issues.md). 0 or less: no slowing.
     void slowDecodingForTest(int ms) { slowMs_ = ms; }
 
 private:
@@ -100,6 +104,9 @@ private:
     int boxW_ = 1280, boxH_ = 720;
     uint64_t boxGen_ = 0;
     std::deque<Out> queue_;          // decoded, in time order, for what is shown now
+    // What frameFor returns when the queue has nothing for the time asked: the newest
+    // frame whose time has passed -- the one it returned last, or a newer one that went
+    // by unseen (passed while queued, or out after its time). Null: black.
     media::FramePtr lastShown_;
     struct Problem { std::wstring path, why; };
     std::map<int, Problem> problems_;   // by source id: the path that wouldn't open, and why

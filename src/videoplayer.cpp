@@ -67,8 +67,9 @@ media::FramePtr VideoPlayer::frameFor(int64_t t, bool* exact) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (playing_ && t != target_) { target_ = t; wake = true; }
     // Frames whose time has passed make room for more. The last of them is still the
-    // newest picture there is, so it shows until the next is out: a decoder slower
-    // than the video drops frames rather than freezing on the one shown before.
+    // newest picture there is, so it shows until the next is out: a decoder slower than
+    // the video drops frames rather than freezing on the one shown before. (Paused, the
+    // one frame queued is for the time asked for last, and stays until the next is out.)
     while (queue_.size() > 1 && queue_[1].start <= t) { queue_.pop_front(); wake = true; }
     if (!queue_.empty() && queue_.front().end <= t && playing_) {
         lastShown_ = queue_.front().frame;
@@ -235,16 +236,10 @@ void VideoPlayer::run() {
             if (quit_) break;
             forgotten = forgetAll_ || !forget_.empty();
             pic = pic_; t = target_; playing = playing_; req = request_;
+            // Nothing queued has passed: frameFor drops what has as the clock moves, and a
+            // frame out after its time is never queued (below). So this follows the queue,
+            // or with nothing queued starts at the clock.
             cursor = queue_.empty() ? t : queue_.back().end;
-            // Fallen behind the sound: skip to where it is. What is queued is passed over,
-            // but the newest of it is still the newest picture there is, so it shows until
-            // the next is out, as in frameFor. Not dropped with the rest: a decoder slower
-            // than the video is behind again by the time each frame is out, and comes back
-            // here before frameFor has had a chance to show it -- the picture froze.
-            if (playing && cursor < t) {
-                if (!queue_.empty()) lastShown_ = queue_.back().frame;
-                queue_.clear(); cursor = t;
-            }
         }
         // Files let go of at once, not when next something is shown: another project
         // may show nothing, and the old one's files would stay open.
@@ -277,20 +272,29 @@ void VideoPlayer::run() {
             continue;
         }
         Out o = produce(*pic, cursor, false);
-        if (const int ms = slowMs_) Sleep(ms);
+        if (const int ms = slowMs_; ms > 0) Sleep((DWORD)ms);
         o.start = cursor;                          // the queue stays contiguous
         if (o.end <= cursor) o.end = cursor + 1;
-        bool first;
+        bool tell;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (request_ != req) continue;         // something else is shown now
-            // Decoded for an empty queue, it is queued even if the clock passed it
-            // meanwhile: it is the newest picture there is (frameFor shows it).
-            first = queue_.empty();
-            if (!first && cursor != queue_.back().end) continue;   // the queue moved on without it
-            queue_.push_back(o);
+            if (o.end <= target_) {
+                // Out after its time: the clock passed it during the decode, and what is
+                // queued before it with it. It is still the newest picture there is, so
+                // it shows until the next is out, and the next is decoded for where the
+                // clock is now: a decoder slower than the video drops frames rather than
+                // freezing on the one shown before.
+                queue_.clear();
+                lastShown_ = o.frame;
+                tell = true;
+            } else {
+                tell = queue_.empty();
+                if (!tell && cursor != queue_.back().end) continue;   // the queue moved on without it
+                queue_.push_back(o);
+            }
         }
-        if (first && notify_) PostMessageW(notify_, msg_, 0, 0);
+        if (tell && notify_) PostMessageW(notify_, msg_, 0, 0);
     }
     readers_.clear();
     if (SUCCEEDED(co)) CoUninitialize();
