@@ -1,5 +1,6 @@
 #pragma once
-// The folders the project dialogs start in, and the one remembered between sessions.
+// The folders the project dialogs start in, and the one remembered between sessions;
+// and whether two paths are one file.
 #include <windows.h>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +26,28 @@ inline std::wstring parentOf(const std::wstring& path) {
     }
     if (s > 0 && path[s - 1] == L':') return path.substr(0, s + 1);
     return path.substr(0, s);
+}
+
+// Whether `a` and `b` name the same file: the same full path (case aside), or --
+// where both exist -- the same file under another name (a short name, a link).
+inline bool sameFile(const std::wstring& a, const std::wstring& b) {
+    auto full = [](const std::wstring& p) {
+        wchar_t buf[2048];
+        const DWORD n = GetFullPathNameW(p.c_str(), 2048, buf, nullptr);
+        return n > 0 && n < 2048 ? std::wstring(buf, n) : p;
+    };
+    if (CompareStringOrdinal(full(a).c_str(), -1, full(b).c_str(), -1, TRUE) == CSTR_EQUAL) return true;
+    auto id = [](const std::wstring& p, BY_HANDLE_FILE_INFORMATION& fi) {
+        HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const bool ok = GetFileInformationByHandle(h, &fi) != FALSE;
+        CloseHandle(h);
+        return ok;
+    };
+    BY_HANDLE_FILE_INFORMATION fa{}, fb{};
+    return id(a, fa) && id(b, fb) && fa.dwVolumeSerialNumber == fb.dwVolumeSerialNumber &&
+           fa.nFileIndexHigh == fb.nFileIndexHigh && fa.nFileIndexLow == fb.nFileIndexLow;
 }
 
 // `dir` if it is a folder that exists, else the nearest folder above it that does --

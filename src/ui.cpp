@@ -2677,16 +2677,38 @@ struct App {
         }
         return d;
     }
-    std::wstring projectName() const {
-        if (projectPath.empty()) return L"Untitled";
-        std::wstring n = PathFindFileNameW(projectPath.c_str());
-        const size_t dot = n.find_last_of(L'.');
-        return dot != std::wstring::npos && dot > 0 ? n.substr(0, dot) : n;
-    }
+    std::wstring projectName() const { return projectPath.empty() ? L"Untitled" : stemOf(projectPath); }
     std::map<int, std::wstring> sourcePaths() const {
         std::map<int, std::wstring> m;
         for (const Source& s : doc.sources()) m[s.id] = s.path;
         return m;
+    }
+
+    // An export asked to write over a file this project uses -- the default name of a
+    // clip's export is its file's, in its folder -- is refused, saying why: it would
+    // replace the footage the clips are cut from. True if refused (the caller asks again).
+    bool refuseProjectFile(const std::wstring& path, const std::wstring& title) {
+        for (const Source& s : doc.sources()) {
+            if (!folders::sameFile(path, s.path)) continue;
+            MessageBoxW(hwnd, (L"“" + std::wstring(PathFindFileNameW(path.c_str())) +
+                               L"” is a file this project uses: writing over it would replace what its "
+                               L"clips are cut from.\n\nChoose another name.").c_str(),
+                        title.c_str(), MB_ICONWARNING);
+            return true;
+        }
+        return false;
+    }
+    // A name for an export's file in `dir`, from `base`, that no file there has yet
+    // with extension `ext` -- "name (2)" and on -- so the default neither replaces an
+    // earlier export nor, beside a clip's file, the file itself.
+    static std::wstring freshName(const std::wstring& dir, const std::wstring& base, const wchar_t* ext) {
+        return stemOf(mfio::uniqueFilePath(dir, base, ext));
+    }
+    // A path's file name without its extension.
+    static std::wstring stemOf(const std::wstring& path) {
+        std::wstring n = PathFindFileNameW(path.c_str());
+        const size_t dot = n.find_last_of(L'.');
+        return dot != std::wstring::npos && dot > 0 ? n.substr(0, dot) : n;
     }
 
     // Wait, with a window that says so, until the sound of every file `ids` names has
@@ -2768,6 +2790,16 @@ struct App {
         return ids;
     }
 
+    // The export dialog, asked again for as long as the file chosen is one the project
+    // uses. False if cancelled.
+    bool askVideoExport(dlg::VideoExportContext& ctx) {
+        for (;;) {
+            if (!dlg::videoExport(hwnd, ctx)) return false;
+            if (!refuseProjectFile(ctx.path, ctx.title)) return true;
+            ctx.startDir = folders::parentOf(ctx.path);
+            ctx.suggestedName = freshName(ctx.startDir, stemOf(ctx.path), L".mp4");
+        }
+    }
     // File > Export Video: the whole timeline, as Play All shows and plays it.
     void exportTimeline() {
         const int64_t len = doc.project().timelineLengthFrames();
@@ -2779,11 +2811,11 @@ struct App {
         dlg::VideoExportContext ctx;
         ctx.title = L"Export video";
         ctx.scopeLabel = L"the timeline (" + fmtTime((double)len / kRate) + L")";
-        ctx.suggestedName = projectName();
         ctx.startDir = folders::parentOf(projectPath);
+        ctx.suggestedName = freshName(ctx.startDir, projectName(), L".mp4");
         ctx.project = doc.effectiveFormat();
         ctx.opts = exportDefaults(ctx.project);
-        if (!dlg::videoExport(hwnd, ctx)) return;
+        if (!askVideoExport(ctx)) return;
         vexport::Job job;
         job.opts = ctx.opts;
         job.path = ctx.path;
@@ -2826,11 +2858,12 @@ struct App {
         dlg::VideoExportContext ctx;
         ctx.title = selectionOnly ? L"Export selection" : L"Export clip";
         ctx.scopeLabel = selectionOnly ? selectionScopeLabel(clipId) : L"'" + part.name + L"'";
-        ctx.suggestedName = mfio::safeFileName(part.name) + (selectionOnly ? L" (selection)" : L"");
         ctx.startDir = defaultExportDir(&part);
+        ctx.suggestedName = freshName(ctx.startDir, mfio::safeFileName(part.name) + (selectionOnly ? L" (selection)" : L""),
+                                      L".mp4");
         ctx.project = f;
         ctx.opts = exportDefaults(f);
-        if (!dlg::videoExport(hwnd, ctx)) return;
+        if (!askVideoExport(ctx)) return;
         vexport::Job job;
         job.opts = ctx.opts;
         job.path = ctx.path;
@@ -2885,7 +2918,11 @@ struct App {
         mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
         o.bitsPerSample = 24; o.bitrateKbps = 192;
         std::wstring outPath;
-        if (!dlg::exportOptions(hwnd, o, outPath, name)) return;
+        for (;;) {   // asked again for as long as the file chosen is one the project uses
+            if (!dlg::exportOptions(hwnd, o, outPath, name)) return;
+            if (!refuseProjectFile(outPath, L"Export sound")) break;
+            name = freshName(folders::parentOf(outPath), stemOf(outPath), PathFindExtensionW(outPath.c_str()));
+        }
         HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
         const AudioBufferPtr mix = renderSound(spans, len);
         std::wstring err;

@@ -1,4 +1,5 @@
 #include "videoexport.h"
+#include "encoder.h"
 #include "timebase.h"
 #include <mfapi.h>
 #include <mfidl.h>
@@ -29,7 +30,8 @@ struct VideoWriter::Impl {
     ComPtr<IMFSinkWriter> w;
     DWORD vs = 0, as = 0;
     Options o;
-    std::wstring path;
+    std::wstring path;               // where the file goes
+    std::wstring tmp;                // where it is written until finished (mfio::tempBeside)
     std::vector<int16_t> pcm;
 
     bool tryOpen(bool hardware, bool profile, std::wstring* err) {
@@ -38,7 +40,7 @@ struct VideoWriter::Impl {
         MFCreateAttributes(&a, 3);
         a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware ? TRUE : FALSE);
         a->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
-        HRESULT hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, a.Get(), &w);
+        HRESULT hr = MFCreateSinkWriterFromURL(tmp.c_str(), nullptr, a.Get(), &w);
         if (FAILED(hr)) {
             if (err) *err = L"The file can't be created there (is the folder writable, or the file open elsewhere?).";
             return false;
@@ -119,6 +121,8 @@ bool VideoWriter::open(const std::wstring& path, const Options& o, std::wstring*
     d_->o.height = std::max(2, o.height & ~1);
     if (d_->o.fpsNum <= 0 || d_->o.fpsDen <= 0) { d_->o.fpsNum = 30; d_->o.fpsDen = 1; }
     d_->path = path;
+    d_->tmp = mfio::tempBeside(path);
+    DeleteFileW(d_->tmp.c_str());   // left by an export that never finished
     // The graphics card's encoder first; then, if it won't have this, Windows' own --
     // with the High profile, then without (an encoder that refuses a profile has
     // refused only that).
@@ -126,7 +130,7 @@ bool VideoWriter::open(const std::wstring& path, const Options& o, std::wstring*
     if (d_->tryOpen(true, true, &e) || d_->tryOpen(false, true, &e) || d_->tryOpen(false, false, &e))
         return true;
     d_->w.Reset();
-    DeleteFileW(path.c_str());
+    DeleteFileW(d_->tmp.c_str());
     if (err) *err = e;
     return false;
 }
@@ -178,16 +182,16 @@ bool VideoWriter::finish(std::wstring* err) {
     d_->w.Reset();
     if (FAILED(hr)) {
         if (err) *err = L"The file couldn't be finished (is the disk full?).";
-        DeleteFileW(d_->path.c_str());
+        DeleteFileW(d_->tmp.c_str());
         return false;
     }
-    return true;
+    return mfio::moveIntoPlace(d_->tmp, d_->path, err);
 }
 
 void VideoWriter::abandon() {
     if (!d_->w) return;
     d_->w.Reset();   // the sink writer closes its file when released
-    DeleteFileW(d_->path.c_str());
+    DeleteFileW(d_->tmp.c_str());
 }
 
 // ---------------------------------------------------------------- render

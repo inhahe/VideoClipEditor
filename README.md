@@ -90,7 +90,9 @@ same way, with pictures.
   **frame rate**, the **quality** (smaller file / standard / high, or a bit rate of your
   own) and whether to include sound. A picture of another shape is fitted in with black
   around it. Exports run in the background with a progress window and a **Cancel**
-  button; a cancelled export leaves no file behind. The graphics card's encoder is used
+  button. A file is written beside its place and moved there only once complete, so a
+  cancelled or failed export leaves the folder as it was — an earlier file of the same
+  name included — and an export won't write over a file the project uses. The graphics card's encoder is used
   when there is one.
 - **Export sound.** *File ▸ Export Sound…* writes the timeline's mixed sound (or, from
   a clip's menu, a clip's) as WAV, MP3, AAC or WMA.

@@ -742,7 +742,24 @@ and asks before going on (`confirmUnreadable`, No the default): the export would
 out black, or silent, where they are, and otherwise nothing would say so until someone
 watched the file. The export runs on `Exporter`'s thread behind
 `dlg::progress`, which polls it and keeps the window behind it disabled; Cancel stops
-it and the half-written file is deleted. *Export Sound* writes the timeline's or a
+it.
+
+**Files are replaced only when the new one is complete.** `VideoWriter` and
+`mfio::encodeFile` write beside the destination (`mfio::tempBeside`: the name with
+`.exporting` before the extension, which the sound encoder tells the format by) and move
+the finished file into place (`moveIntoPlace`, `MoveFileEx` replacing). A cancel or a
+failure deletes only that: re-exporting over last week's good file and cancelling at 5%
+used to delete the old file. If the move itself fails (the old file open in a player),
+the message names the file the work is in. The WAV writer checks every write, so a full
+disk fails rather than leaving a short file that would be moved into place.
+
+**An export never writes over the project's own files.** The default name for a
+clip's export is the clip's name in its file's folder — for a clip named after its
+file, the file itself. The default names are made fresh (`freshName`: "name (2)" and
+on, past any file already there), and a destination that is one of the project's
+sources — by path, case aside, or by file identity, which catches a short name or a
+link (`folders::sameFile`) — is refused, saying why, and the dialog asked again
+(`askVideoExport`, and the same loop for sound). *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).
 
 

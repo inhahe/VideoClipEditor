@@ -1,5 +1,6 @@
 #include "encoder.h"
 #include <windows.h>
+#include <shlwapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -169,16 +170,21 @@ static bool writeWav(const std::wstring& path, const AudioBuffer& buf,
     uint32_t factBytes = isFloat ? 12 : 0;
     uint32_t riffSize = 36 + factBytes + dataBytes;
 
-    auto w32 = [&](uint32_t v) { fwrite(&v, 4, 1, fp); };
-    auto w16 = [&](uint16_t v) { fwrite(&v, 2, 1, fp); };
-    fwrite("RIFF", 1, 4, fp); w32(riffSize); fwrite("WAVE", 1, 4, fp);
-    fwrite("fmt ", 1, 4, fp); w32(16); w16(fmtTag); w16(nch);
+    // Every write checked, and the close: a full disk otherwise leaves a short file
+    // that is taken for a finished one.
+    bool ok = true;
+    auto put = [&](const void* p, size_t n) { ok = ok && fwrite(p, 1, n, fp) == n; };
+    auto w32 = [&](uint32_t v) { put(&v, 4); };
+    auto w16 = [&](uint16_t v) { put(&v, 2); };
+    put("RIFF", 4); w32(riffSize); put("WAVE", 4);
+    put("fmt ", 4); w32(16); w16(fmtTag); w16(nch);
     w32(rate); w32(byteRate); w16(blockAlign); w16((uint16_t)bits);
-    if (isFloat) { fwrite("fact", 1, 4, fp); w32(4); w32((uint32_t)nf); }
-    fwrite("data", 1, 4, fp); w32(dataBytes);
-    if (!data.empty()) fwrite(data.data(), 1, dataBytes, fp);
-    fclose(fp);
-    return true;
+    if (isFloat) { put("fact", 4); w32(4); w32((uint32_t)nf); }
+    put("data", 4); w32(dataBytes);
+    if (!data.empty()) put(data.data(), dataBytes);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok && err) *err = L"The file couldn't be written (is the disk full?).";
+    return ok;
 }
 
 // ---------------- MF encode (MP3 / AAC / WMA) ----------------
@@ -279,14 +285,31 @@ static bool writeMF(const std::wstring& path, const AudioBuffer& buf,
     return true;
 }
 
+std::wstring tempBeside(const std::wstring& path) {
+    const size_t at = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
+    return path.substr(0, at) + L".exporting" + path.substr(at);
+}
+
+bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err) {
+    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    if (err)
+        *err = L"It was written, but “" + std::wstring(PathFindFileNameW(path.c_str())) +
+               L"” couldn't be replaced (is it open in another program?). It is in the same folder as “" +
+               std::wstring(PathFindFileNameW(tmp.c_str())) + L"”.";
+    return false;
+}
+
 bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
                 const ExportOptions& opts, std::wstring* err) {
     // Resample to the requested output rate first so the buffer's rate always
     // matches what the header / encoder is told (otherwise pitch/speed shifts).
     AudioBufferPtr rb = resampleTo(buf, opts.sampleRate);
-    if (opts.format == ExportFormat::WAV)
-        return writeWav(path, *rb, opts, err);
-    return writeMF(path, *rb, opts, err);
+    const std::wstring tmp = tempBeside(path);
+    DeleteFileW(tmp.c_str());   // left by a write that never finished
+    const bool ok = opts.format == ExportFormat::WAV ? writeWav(tmp, *rb, opts, err)
+                                                     : writeMF(tmp, *rb, opts, err);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    return moveIntoPlace(tmp, path, err);
 }
 
 } // namespace mfio

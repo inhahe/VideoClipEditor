@@ -807,6 +807,49 @@ int runSelfTest() {
         const bool cancelled = !vexport::render(job, &stop, nullptr, &err);
         check(cancelled && GetFileAttributesW(job.path.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: a cancelled export leaves no file behind");
+
+        // Replacing a file: written beside it and moved into place once complete, so a
+        // cancelled (or failed) export leaves the earlier file as it was -- it used to
+        // be deleted -- and a finished one replaces it, with nothing left beside it.
+        auto contents = [](const std::wstring& p) {
+            std::string s;
+            if (FILE* fp = _wfopen(p.c_str(), L"rb")) {
+                char b[4096]; size_t n;
+                while ((n = fread(b, 1, sizeof b, fp)) > 0) s.append(b, n);
+                fclose(fp);
+            }
+            return s;
+        };
+        auto put = [](const std::wstring& p, const std::string& s) {
+            if (FILE* fp = _wfopen(p.c_str(), L"wb")) { fwrite(s.data(), 1, s.size(), fp); fclose(fp); }
+        };
+        const std::string earlier = "an earlier export";
+        put(job.path, earlier);
+        stop = true;
+        const bool again = vexport::render(job, &stop, nullptr, &err);
+        check(!again && contents(job.path) == earlier &&
+              GetFileAttributesW(mfio::tempBeside(job.path).c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: cancelled over an earlier file, that file is left as it was");
+        stop = false;
+        err.clear();
+        const bool replaced = vexport::render(job, &stop, nullptr, &err);
+        check(replaced && media::probe(job.path).hasVideo &&
+              GetFileAttributesW(mfio::tempBeside(job.path).c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: finished, it replaces the earlier file and leaves nothing beside it", err);
+        DeleteFileW(job.path.c_str());
+        const std::wstring wavOut = dir + L"\\_selftest_export.wav";
+        put(wavOut, earlier);
+        mfio::ExportOptions wo; wo.sampleRate = kRate; wo.channels = 2; wo.format = mfio::ExportFormat::WAV;
+        wo.bitsPerSample = 16;
+        err.clear();
+        const bool wavOk = snd && mfio::encodeFile(wavOut, *snd, wo, &err);
+        check(wavOk && contents(wavOut).compare(0, 4, "RIFF") == 0 &&
+              GetFileAttributesW(mfio::tempBeside(wavOut).c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: a sound export replaces the earlier file the same way", err);
+        DeleteFileW(wavOut.c_str());
+        check(mfio::tempBeside(L"C:\\a\\b.c.mp4") == L"C:\\a\\b.c.exporting.mp4" &&
+              mfio::tempBeside(L"C:\\a\\b") == L"C:\\a\\b.exporting",
+              L"export: the file is written beside its place under the same extension");
         check(vexport::suggestedKbps(1920, 1080, 30, 1, 1) == 7500 && vexport::suggestedKbps(320, 240, 30, 1, 0) == 1000,
               L"export: the suggested bit rates", std::to_wstring(vexport::suggestedKbps(1920, 1080, 30, 1, 1)));
     }
@@ -2861,6 +2904,23 @@ int runSelfTest() {
         RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
         check(unset && back && replaced,
               L"folders: the remembered folder reads back as stored, the latest one, and nothing as nothing");
+
+        // One file under several names -- another case, a hard link -- is one file (an
+        // export refuses to write over a file the project uses, whatever it is called);
+        // another file isn't; a path to nothing is itself.
+        const std::wstring f1 = dir + L"\\_selftest_same.bin", f2 = dir + L"\\_selftest_other.bin",
+                           ln = dir + L"\\_selftest_same_link.bin";
+        for (const std::wstring* p : { &f1, &f2 })
+            if (FILE* fp = _wfopen(p->c_str(), L"wb")) { fputs("x", fp); fclose(fp); }
+        DeleteFileW(ln.c_str());
+        const bool linked = CreateHardLinkW(ln.c_str(), f1.c_str(), nullptr) != FALSE;
+        std::wstring upper = f1;
+        for (wchar_t& ch : upper) ch = (wchar_t)towupper(ch);
+        check(folders::sameFile(f1, upper) && (!linked || folders::sameFile(f1, ln)) && !folders::sameFile(f1, f2) &&
+              folders::sameFile(dir + L"\\_nothing_here.mp4", dir + L"\\.\\_NOTHING_here.mp4"),
+              L"folders: one file under another name or case is one file; another file isn't",
+              linked ? L"" : L"(no hard link on this drive)");
+        DeleteFileW(ln.c_str()); DeleteFileW(f1.c_str()); DeleteFileW(f2.c_str());
     }
 
     // ---- double-click opens projects here (assoc.h), against a scratch registry

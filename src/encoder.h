@@ -34,8 +34,21 @@ std::wstring safeFileName(const std::wstring& s, const std::wstring& fallback = 
 std::wstring uniqueFilePath(const std::wstring& dir, const std::wstring& baseName,
                             const std::wstring& ext);
 
+// Files are written by way of a temporary one beside them, moved into place once
+// complete: a write that fails part way, or is cancelled, leaves whatever was at the
+// path untouched -- an earlier export being replaced, say.
+//
+// The temporary path for `path`: its name with ".exporting" before the extension,
+// which a writer may tell the format by.
+std::wstring tempBeside(const std::wstring& path);
+// Put the finished `tmp` in place of `path`. False, with why, if it can't be (the
+// file is open in another program, say); `tmp` is then left as it is, holding the
+// work, and the message names it.
+bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err);
+
 // Encode a canonical stereo-float buffer to disk with the given options
-// (downmixing to mono / re-encoding as needed). Returns false + message on error.
+// (downmixing to mono / re-encoding as needed), by way of tempBeside. Returns false
+// + message on error.
 bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
                 const ExportOptions& opts, std::wstring* err = nullptr);
 

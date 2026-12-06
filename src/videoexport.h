@@ -29,6 +29,9 @@ struct Options {
 int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality);
 
 // The low level: frames and sound in, an MP4 out. Times are the caller's, in hns.
+// The file is written beside `path` (mfio::tempBeside) and moved there by finish():
+// until then, whatever is at `path` -- an earlier export being replaced -- is left
+// alone, and a failed or cancelled export takes nothing with it.
 class VideoWriter {
 public:
     VideoWriter();
@@ -40,8 +43,9 @@ public:
     bool writeVideo(const uint32_t* px, int64_t timeHns, int64_t durHns);
     // Interleaved stereo float at 48 kHz; clamped to full scale and written as 16-bit.
     bool writeAudio(const float* stereo, int frames, int64_t timeHns);
+    // Complete the file and put it at `path`.
     bool finish(std::wstring* err);
-    // Drop the file: a cancelled or failed export leaves nothing behind.
+    // Drop what was written: a cancelled or failed export leaves nothing behind.
     void abandon();
 private:
     struct Impl;
