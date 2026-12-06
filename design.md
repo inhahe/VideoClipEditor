@@ -637,7 +637,7 @@ playback fades the sound out and in:
 | Crop to selection | `slice(segs, b, e)` |
 | Delete selection (close gap) | `cut(segs, b, e)` — refused for the whole clip ("delete the clip") |
 | Mute / unmute sound in selection | `setMuted(segs, b, e, on)` — length and pictures unchanged |
-| New clip from selection | a new clip of `slice(segs, b, e)`, at the source clip's volume, inserted after the source clip and the run of clips right behind it that use none but its sources (`afterPieces`) |
+| New clip from selection | a new clip of `slice(segs, b, e)`, at the source clip's volume, inserted after the source clip and the run of clips right behind it that lie inside it (`afterPieces`) |
 | Picture length… (a still) | the one segment's length, snapped to the project's frame grid |
 
 `Document::setClipSegments` commits one of these as one step (none when the list comes
@@ -1106,34 +1106,6 @@ which `placeClip` can reallocate, so the track id, track name, clip name and cli
 length are copied out *before* the edit and only the copies are used for
 `revealPlacement` and the toast.
 
-### Revealing new clips in the library — `revealClips`
-
-The library has the same problem: a new card can land off-screen, and a command whose
-result is not seen reads as one that did nothing. `revealClips(ids)` scrolls the
-library with `layout::scrollToReveal` over the span of those cards (all of them if they
-fit, else from the first; the card padding as the margin) and outlines them in the
-accent colour (`flashIds`, cleared by the timer at `flashUntil`, 2.5 s). Clips added
-while the full-window editor hides the library are kept in `revealOnClose` and
-revealed by `closeClipEditor`, which also drops the toast that promised them.
-`resetForAnotherProject` clears both lists first: clip ids start at 1 in every project.
-
-**Add Media** (`addMediaPaths`, also how files handed over by another copy of the app
-arrive) appends at the end of the library; it reveals what it added and toasts
-"Added ‘x’ / N clips to the end of the library" — except into an empty library, where
-everything is new and nothing needs telling apart.
-
-**New clip from selection** is also mistaken for the two commands people look for
-beside it, *Crop to selection* (trim the clip itself) and an export (make a file). So:
-
-- `Document::addClipFromRange` inserts the clip right after its source, behind the run
-  of clips there that use none but the source's media (`afterPieces`: the pieces cut
-  from it before), so the pieces of a take sit beside it in the order they were made.
-- The name prompt (`dlg::promptText`'s `note`) says beforehand where the clip goes,
-  that the original is left as it is (Crop to selection is the other command), and
-  that nothing is written to disk until it is exported, naming the export the clip's
-  menu offers (video, or sound for a piece without pictures); a toast says it again
-  after, and `revealClips` shows the card.
-
 There is one more coupling, in `computeLayout()`: the tracks pane is sized *to
 just fit* its tracks, so introducing a horizontal bar would push the bottom lane
 under it and — correctly, per the two-pass rule — summon a vertical bar as well.
@@ -1143,6 +1115,55 @@ the pane then fits its tracks *plus* its bar. It tests against the full lane
 width (i.e. assuming no vertical bar), which is the right assumption for a pane
 that fits its tracks; when the pane is instead clamped short to keep the library
 visible, `tlBars()` resolves the pair as usual.
+
+### Revealing new clips in the library — `revealClips`
+
+The library has the same problem as the tracks: a new card can land off-screen, and a
+command whose result is not seen reads as one that did nothing. `revealClips(ids)`
+scrolls the library with `layout::scrollToReveal` over the span of those cards (all of
+them if they fit, else from the first; the card padding as the margin) and outlines
+them in the accent colour (`flashIds`, cleared by the timer at `flashUntil`, 2.5 s).
+The cards' content-space position comes from `cardsScroll`, the scroll `layoutCards`
+laid them out at — `clampScroll` lays out *before* it clamps, so `libScroll` itself
+can already differ.
+
+While the library is not on screen (`libraryShowing`: under the full-window editor, or
+in a minimized window, whose client area is 0 x 0 and so leaves nothing to scroll),
+the ids wait in `revealLater`, and `revealPending` shows them from `closeClipEditor`
+and `WM_SIZE` (the window restored). Files handed over by another copy of the app
+arrive while this window may still be minimized: the other copy restores it only
+after its message is posted. A toast that promised the reveal ("…when you close the
+editor") sets `toastPromisesReveal` and is dropped when it happens; any later toast
+resets the flag. `resetForAnotherProject` clears these lists: clip ids start at 1 in
+every project.
+
+The toast announcing cards lists them in `toastAvoid` (reset by every `toast()`), and
+`paintToast`, whose place is over the top of the library, moves to the library's foot
+when it would cover one of them there and not at the foot.
+
+**Add Media** (`addMediaPaths`, also how files handed over by another copy arrive)
+appends at the end of the library; it reveals what it added and toasts "Added ‘x’ / N
+clips to the end of the library" — except into an empty library, where everything is
+new and nothing needs telling apart. The box naming files that failed comes first, so
+the outline and toast don't run out behind it. A launch request that also had a
+project to open says what became of the project in the toast and the media line under
+it (`openLaunchRequest`), rather than one replacing the other.
+
+**New clip from selection** is also mistaken for the two commands people look for
+beside it, *Crop to selection* (trim the clip itself) and an export (make a file). So:
+
+- `Document::addClipFromRange` inserts the clip right after its source, behind the run
+  of clips there that lie inside it (`afterPieces` / `insideOf`: every segment within
+  one of the source's, same file) — the pieces cut from it before — so a take's pieces
+  follow it in the order they were made, and a piece of a piece follows that piece,
+  ahead of its siblings (they are the same file, but not inside it). A duplicate of a
+  whole clip counts as inside it; a take since moved to other media has no pieces.
+- The name prompt (`dlg::promptText`'s `note`, a paragraph that widens for a long
+  unbroken name up to S(640)) says beforehand where the clip goes, that the original
+  is left as it is (Crop to selection is the other command), and that nothing is
+  written to disk until it is exported, naming the export the clip's menu offers
+  (video, or sound for a piece without pictures); a toast says it again after, and
+  `revealClips` shows the card.
 
 
 ## Timeline: moving a placed clip (drag feedback)

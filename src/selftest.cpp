@@ -1189,8 +1189,8 @@ int runSelfTest() {
             const int take = lb.addClip(L"take", { { ta, 0, 1000 } }, 1, L"Add 'take'");
             const int other = lb.addClip(L"other", { { tb, 0, 1000 } }, 1, L"Add 'other'");
             const int p1 = lb.addClipFromRange(take, 0, 100, L"p1", L"New clip");
-            const int p2 = lb.addClipFromRange(take, 200, 300, L"p2", L"New clip");
-            const int q1 = lb.addClipFromRange(other, 0, 100, L"q1", L"New clip");
+            lb.addClipFromRange(take, 200, 300, L"p2", L"New clip");
+            lb.addClipFromRange(other, 0, 100, L"q1", L"New clip");   // the take ends the library
             auto order = [&] {
                 std::wstring o;
                 for (const Clip& x : lb.project().library) o += (o.empty() ? L"" : L" ") + x.name;
@@ -1198,10 +1198,13 @@ int runSelfTest() {
             };
             check(order() == L"take p1 p2 other q1", L"document: a new clip goes beside its take, after its earlier pieces",
                   order());
+            // A piece of a piece follows that piece, not its siblings: p2 is the same
+            // file, but not inside p1.
+            lb.addClipFromRange(p1, 10, 50, L"pp", L"New clip");
+            check(order() == L"take p1 pp p2 other q1", L"document: a piece of a piece goes right after it", order());
             lb.undo();
             lb.undo();
-            check(order() == L"take p1 other", L"document: and undo takes it out of the middle again", order());
-            (void)p1; (void)p2; (void)q1;
+            check(order() == L"take p1 p2 other", L"document: and undo takes them out of the middle again", order());
         }
         Document::HistoryPosition hp = d.historyPosition();
         check(hp.undone == 0 && hp.nextUndo == L"New clip" && hp.steps > 5, L"document: where the project is in its history");

@@ -228,8 +228,12 @@ bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::ws
     PromptState st; st.out = &text;
     DlgUI ui(parent);
 
-    // A note is a paragraph: wide enough to read as one, wrapped to as many lines as it takes.
-    const int contentW = std::max(ui.S(note.empty() ? 330 : 420), ui.textW(label));
+    // A note is a paragraph: wide enough to read as one, wrapped to as many lines as it
+    // takes -- and widened, within reason, for a word that is wider still (a long file
+    // name with no spaces), which the wrapping can't break and would cut off.
+    int contentW = std::max(ui.S(note.empty() ? 330 : 420), ui.textW(label));
+    if (!note.empty())
+        contentW = std::max(contentW, std::min((int)ui.measure(note.c_str(), contentW).cx, ui.S(640)));
     const int noteH = note.empty() ? 0 : (int)ui.measure(note.c_str(), contentW).cy;
     const int noteStep = note.empty() ? 0 : noteH + ui.S(12);
     const int bw = ui.btnW(L"Cancel"), bh = ui.btnH();

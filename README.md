@@ -50,9 +50,9 @@ same way, with pictures.
   - **Crop** (*Crop to selection*) — trim the clip itself to the selection.
   - **New clip** (*New clip from selection*) — make the selection a clip of its own; the
     original stays as it was. The new clip goes in the library right after the
-    original (after any pieces cut from it before), and the library scrolls to it and
-    outlines it for a moment. Made in the full-window editor, it is shown when you
-    close the editor.
+    original (after any pieces cut from it before; a piece of a piece goes right after
+    that piece), and the library scrolls to it and outlines it for a moment. Made in
+    the full-window editor, it is shown when you close the editor.
   - Neither writes a file — clips are part of the project. To get a video file of a
     clip or a selection, export it (right-click → *Export clip to video file…* or
     *Export selection to video file…*); the save dialog starts in the folder the media

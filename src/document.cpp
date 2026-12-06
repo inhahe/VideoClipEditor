@@ -108,19 +108,25 @@ int Document::addClip(const std::wstring& name, std::vector<Segment> segs, uint6
     return id;
 }
 
-// Where a clip cut from library[at] goes: right after it, behind the clips already
-// there that come from no media but its -- the pieces cut from it before -- so the
-// pieces of a take sit beside it, in the order they were made.
-static size_t afterPieces(const std::vector<Clip>& lib, size_t at) {
-    std::vector<int> from;
-    for (const Segment& s : lib[at].segments) from.push_back(s.sourceId);
-    auto ofTake = [&](const Clip& c) {
-        return std::all_of(c.segments.begin(), c.segments.end(), [&](const Segment& s) {
-            return std::find(from.begin(), from.end(), s.sourceId) != from.end();
+// Is all of `c` inside `take` -- each stretch of it within one of the take's, in the
+// same file? A piece cut from the take is; a sibling cut from another part of the same
+// file is not, nor is anything once the take has been put on other media.
+static bool insideOf(const Clip& c, const Clip& take) {
+    return std::all_of(c.segments.begin(), c.segments.end(), [&](const Segment& s) {
+        return std::any_of(take.segments.begin(), take.segments.end(), [&](const Segment& t) {
+            return t.sourceId == s.sourceId && s.srcStart >= t.srcStart &&
+                   s.srcStart + s.length <= t.srcStart + t.length;
         });
-    };
+    });
+}
+
+// Where a clip cut from library[at] goes: right after it, behind the clips already
+// there that lie inside it -- the pieces cut from it before -- so the pieces of a take
+// follow it in the order they were made. A piece of a piece goes after that piece,
+// before its siblings.
+static size_t afterPieces(const std::vector<Clip>& lib, size_t at) {
     size_t i = at + 1;
-    while (i < lib.size() && ofTake(lib[i])) ++i;
+    while (i < lib.size() && insideOf(lib[i], lib[at])) ++i;
     return i;
 }
 
