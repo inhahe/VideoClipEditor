@@ -65,7 +65,9 @@ public:
     int  addClip(const std::wstring& name, std::vector<Segment> segs, uint64_t timestamp,
                  const std::wstring& undoDesc);
     // A new library clip of frames [begin, end) of `srcClipId` (clamped), at the source
-    // clip's volume. Returns its id, or -1 if there's no such clip or nothing is left.
+    // clip's volume. It goes in the library right after `srcClipId`, behind the pieces
+    // of the same media already there. Returns its id, or -1 if there's no such clip or
+    // nothing is left.
     int  addClipFromRange(int srcClipId, int64_t begin, int64_t end,
                           const std::wstring& name, const std::wstring& undoDesc);
     void renameClip(int id, const std::wstring& name);

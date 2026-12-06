@@ -226,6 +226,12 @@ struct App {
     std::wstring tipText;
     RECT tipRects[TB_COUNT]{};
 
+    // A clip just made from a selection: its card is outlined until flashUntil, and one
+    // made in the full-window editor, which hides the library, is shown when it closes.
+    int flashClipId = -1;
+    DWORD flashUntil = 0;
+    int revealOnCloseId = -1;
+
     // scroll / zoom
     int libScroll = 0, libContentH = 0;
     double pxPerSec = 60.0;
@@ -536,7 +542,11 @@ struct App {
         computeLayout();
         refresh();
     }
-    void closeClipEditor() { editClipId = -1; editDrag = 0; scrubClipId = -1; viewerJumped = true; refresh(); }
+    void closeClipEditor() {
+        editClipId = -1; editDrag = 0; scrubClipId = -1; viewerJumped = true;
+        if (revealOnCloseId >= 0) { revealClip(revealOnCloseId); revealOnCloseId = -1; }
+        refresh();
+    }
 
     // Are the fine-tune strips applicable to this clip at all (toggle on, or the
     // main view too coarse to nudge precisely by hand)? Independent of selection.
@@ -1844,6 +1854,13 @@ struct App {
             textOut(h, spk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             drawSlider(h, cl.vol, c->gain);
             textOut(h, cl.volPct, gainLabel(c->gain), col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (flashClipId == cl.clipId) {
+                // Inside the card, so a repaint of the card alone takes all of it away.
+                HPEN pen = CreatePen(PS_INSIDEFRAME, S(3), col::accent);
+                HGDIOBJ op = SelectObject(h, pen), ob = SelectObject(h, GetStockObject(NULL_BRUSH));
+                RoundRect(h, cl.card.left, cl.card.top, cl.card.right, cl.card.bottom, S(8), S(8));
+                SelectObject(h, ob); SelectObject(h, op); DeleteObject(pen);
+            }
         }
         // insertion caret while reordering a clip within the library
         if (mode == Mode::CardDrag && dragged && !cards.empty()) {
@@ -2239,14 +2256,55 @@ struct App {
         return L"the selection in '" + name + L"'" + d;
     }
 
+    // The selection as a clip of its own, beside the one it came from, which is left as it
+    // is. The dialog says so, and where the clip goes, because the two commands people
+    // look for here are the others: Crop to selection, which trims the clip itself, and
+    // an export, which makes a file.
     void saveSelectionAsClip() {
         if (!hasSel()) return;
         const Clip* c = doc.project().findClip(selClipId);
         if (!c) return;
-        std::wstring name = c->name + L" (clip)";
-        if (!dlg::promptText(hwnd, L"New clip from selection", L"Clip name:", name)) return;
-        doc.addClipFromRange(selClipId, selStart, selEnd, name, L"New clip '" + name + L"' from selection");
-        clampScroll(); refresh();
+        const std::wstring from = c->name;
+        std::wstring name = from + L" (clip)";
+        // The export its context menu offers it: a piece with no pictures has only its sound.
+        Clip piece; piece.segments = segs::slice(c->segments, selStart, selEnd);
+        const std::wstring exportCmd = clipHasVideo(piece) ? L"Export clip to video file…"
+                                                           : L"Export clip sound to audio file…";
+        const std::wstring note =
+            L"The selection becomes a new clip in the library, next to ‘" + from + L"’, which stays "
+            L"as it is. To trim ‘" + from + L"’ to the selection instead, use Crop to selection.\n\n"
+            L"Nothing is written to disk: the new clip is part of the project, like the others. "
+            L"To make a file of it, right-click it ▸ " + exportCmd;
+        if (!dlg::promptText(hwnd, L"New clip from selection", L"Name of the new clip:", name, note)) return;
+        const int id = doc.addClipFromRange(selClipId, selStart, selEnd, name,
+                                            L"New clip '" + name + L"' from selection");
+        if (id < 0) return;
+        if (editorActive()) {
+            revealOnCloseId = id;
+            toast(L"Added ‘" + name + L"’ to the library",
+                  L"You will find it next to ‘" + from + L"’ when you close the editor (Done)");
+        } else {
+            revealClip(id);
+            toast(L"Added ‘" + name + L"’ to the library, next to ‘" + from + L"’",
+                  L"Nothing was written to disk — right-click it ▸ " + exportCmd + L" to make a file");
+        }
+    }
+    // Scroll the library to `clipId`'s card and outline it for a moment: what a command
+    // just added is seen where it landed, rather than looked for.
+    void revealClip(int clipId) {
+        clampScroll();   // lays the cards out as they are now
+        for (const CardLayout& cl : cards) {
+            if (cl.clipId != clipId) continue;
+            const int visH = rcLibrary.bottom - rcLibrary.top;
+            const int top = cl.card.top - rcLibrary.top + libScroll;   // in content space
+            libScroll = layout::scrollToReveal(libScroll, visH, top, top + (cl.card.bottom - cl.card.top),
+                                               layout::cardMetrics(sc).pad, std::max(0, libContentH - visH));
+            clampScroll();
+            flashClipId = clipId;
+            flashUntil = GetTickCount() + 2500;
+            refresh();
+            return;
+        }
     }
 
     // Crop only trims the clip in the project (undoable). The file on disk is never
@@ -2427,7 +2485,9 @@ struct App {
     // deliberately survive: they are about how the user works, not about this project.
     void resetForAnotherProject() {
         stopAll();
+        revealOnCloseId = -1;   // before closing the editor, which would show it
         closeClipEditor();
+        flashClipId = -1;
         // A volume drag still under way was on the old project. Cancelling it would put
         // its starting volume back -- into the new one, whose clip or track of the same
         // id is another, and whose mix volume is its own -- so it is just let go.
@@ -4684,6 +4744,7 @@ struct App {
     void onTimer() {
         if (projectModified() != lastTitleDirty) { lastTitleDirty = projectModified(); setTitle(); }
         if (toastExpired()) { toastText.clear(); refresh(); }
+        if (flashClipId >= 0 && (int)(GetTickCount() - flashUntil) >= 0) { flashClipId = -1; refresh(); }
         const bool playing = engine.isPlaying();
         // Starting or stopping -- reaching the end included -- changes the play buttons
         // and the viewer's header, which refreshPlaying leaves alone.

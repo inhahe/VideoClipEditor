@@ -46,9 +46,16 @@ same way, with pictures.
   of an existing selection to adjust just that side. The card's play button then plays
   just the selection.
 - **Edit with a selection:**
-  - **Crop** — keep only the selection.
-  - **New clip** — make the selection a clip of its own in the library (the original
-    stays as it was).
+  - **Crop** (*Crop to selection*) — trim the clip itself to the selection.
+  - **New clip** (*New clip from selection*) — make the selection a clip of its own; the
+    original stays as it was. The new clip goes in the library right after the
+    original (after any pieces cut from it before), and the library scrolls to it and
+    outlines it for a moment. Made in the full-window editor, it is shown when you
+    close the editor.
+  - Neither writes a file — clips are part of the project. To get a video file of a
+    clip or a selection, export it (right-click → *Export clip to video file…* or
+    *Export selection to video file…*); the save dialog starts in the folder the media
+    came from.
   - **Delete selection** — cut it out and close the gap.
   - **Mute sound in selection** — silence it, keeping its length and its pictures (a
     cough, a bump, a word that mustn't be heard). *Unmute* brings it back.

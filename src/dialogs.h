@@ -9,8 +9,11 @@
 
 namespace dlg {
 
-// Simple modal text prompt (used for naming / renaming clips). Returns true on OK.
-bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& text);
+// Simple modal text prompt (used for naming / renaming clips): `label` over a field
+// holding `text`, which gets what was typed. `note`, if any, is a paragraph above them
+// saying what the command will do. Returns true on OK.
+bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& text,
+                const std::wstring& note = std::wstring());
 
 // Multi-select open dialog for media files: video, audio and pictures. Returns the
 // chosen paths.

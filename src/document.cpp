@@ -108,6 +108,22 @@ int Document::addClip(const std::wstring& name, std::vector<Segment> segs, uint6
     return id;
 }
 
+// Where a clip cut from library[at] goes: right after it, behind the clips already
+// there that come from no media but its -- the pieces cut from it before -- so the
+// pieces of a take sit beside it, in the order they were made.
+static size_t afterPieces(const std::vector<Clip>& lib, size_t at) {
+    std::vector<int> from;
+    for (const Segment& s : lib[at].segments) from.push_back(s.sourceId);
+    auto ofTake = [&](const Clip& c) {
+        return std::all_of(c.segments.begin(), c.segments.end(), [&](const Segment& s) {
+            return std::find(from.begin(), from.end(), s.sourceId) != from.end();
+        });
+    };
+    size_t i = at + 1;
+    while (i < lib.size() && ofTake(lib[i])) ++i;
+    return i;
+}
+
 int Document::addClipFromRange(int srcClipId, int64_t begin, int64_t end,
                                const std::wstring& name, const std::wstring& undoDesc) {
     const Clip* src = project_.findClip(srcClipId);
@@ -122,7 +138,9 @@ int Document::addClipFromRange(int srcClipId, int64_t begin, int64_t end,
     FILETIME ft{}; GetSystemTimeAsFileTime(&ft);
     c.timestamp = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;   // when it was made
     const int id = c.id;
-    project_.library.push_back(std::move(c));   // `src` may dangle from here on
+    auto& lib = project_.library;
+    const size_t at = afterPieces(lib, (size_t)(src - lib.data()));
+    lib.insert(lib.begin() + (ptrdiff_t)at, std::move(c));   // `src` dangles from here on
     commit(undoDesc);
     return id;
 }

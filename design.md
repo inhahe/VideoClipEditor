@@ -637,7 +637,7 @@ playback fades the sound out and in:
 | Crop to selection | `slice(segs, b, e)` |
 | Delete selection (close gap) | `cut(segs, b, e)` — refused for the whole clip ("delete the clip") |
 | Mute / unmute sound in selection | `setMuted(segs, b, e, on)` — length and pictures unchanged |
-| New clip from selection | a new clip of `slice(segs, b, e)`, at the source clip's volume |
+| New clip from selection | a new clip of `slice(segs, b, e)`, at the source clip's volume, inserted after the source clip and the run of clips right behind it that use none but its sources (`afterPieces`) |
 | Picture length… (a still) | the one segment's length, snapped to the project's frame grid |
 
 `Document::setClipSegments` commits one of these as one step (none when the list comes
@@ -1105,6 +1105,26 @@ into `doc.project().tracks` and the `Clip` lives in the library vector, both of
 which `placeClip` can reallocate, so the track id, track name, clip name and clip
 length are copied out *before* the edit and only the copies are used for
 `revealPlacement` and the toast.
+
+### Revealing a new clip in the library — `revealClip`
+
+*New clip from selection* has the same problem in the library: the new card can land
+off-screen, and a command whose result is not seen reads as one that did nothing — or,
+since the commands people look for beside it are *Crop to selection* (trim the clip
+itself) and an export (make a file), as one that did something else. So:
+
+- `Document::addClipFromRange` inserts the clip right after its source, behind the run
+  of clips there that use none but the source's media (`afterPieces`: the pieces cut
+  from it before), so the pieces of a take sit beside it in the order they were made.
+- `revealClip(id)` scrolls the library with `layout::scrollToReveal` (the card's
+  content-space top and bottom, the card padding as the margin) and outlines the card
+  in the accent colour (`flashClipId`, cleared by the timer at `flashUntil`, 2.5 s).
+- The name prompt (`dlg::promptText`'s `note`) says beforehand where the clip goes,
+  that the original is left as it is (Crop to selection is the other command), and
+  that nothing is written to disk until it is exported; a toast says it again after.
+- Made in the full-window editor, which hides the library, the clip is remembered in
+  `revealOnCloseId` and revealed by `closeClipEditor`. `resetForAnotherProject`
+  clears both ids first: clip ids start at 1 in every project.
 
 There is one more coupling, in `computeLayout()`: the tracks pane is sized *to
 just fit* its tracks, so introducing a horizontal bar would push the bottom lane

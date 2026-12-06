@@ -215,7 +215,8 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& text) {
+bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::wstring& text,
+                const std::wstring& note) {
     static bool reg = false;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     if (!reg) {
@@ -227,13 +228,18 @@ bool promptText(HWND parent, const wchar_t* title, const wchar_t* label, std::ws
     PromptState st; st.out = &text;
     DlgUI ui(parent);
 
-    const int contentW = std::max(ui.S(330), ui.textW(label));
+    // A note is a paragraph: wide enough to read as one, wrapped to as many lines as it takes.
+    const int contentW = std::max(ui.S(note.empty() ? 330 : 420), ui.textW(label));
+    const int noteH = note.empty() ? 0 : (int)ui.measure(note.c_str(), contentW).cy;
+    const int noteStep = note.empty() ? 0 : noteH + ui.S(12);
     const int bw = ui.btnW(L"Cancel"), bh = ui.btnH();
-    const int clientH = ui.margin + ui.lineH + ui.S(6) + ui.editH() + ui.S(18) + bh + ui.margin;
+    const int clientH = ui.margin + noteStep + ui.lineH + ui.S(6) + ui.editH() + ui.S(18) + bh + ui.margin;
     HWND h = ui.create(L"VCE_Prompt", title, parent, ui.margin * 2 + contentW, clientH);
     SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)&st);
 
     int y = ui.margin;
+    // SS_NOPREFIX: the note quotes clip names, whose & is a character, not a mnemonic.
+    if (!note.empty()) { ui.label(note.c_str(), ui.margin, y, contentW, noteH, SS_NOPREFIX); y += noteStep; }
     ui.label(label, ui.margin, y, contentW, ui.lineH);  y += ui.lineH + ui.S(6);
     st.edit = ui.edit(text.c_str(), ui.margin, y, contentW);
     y += ui.editH() + ui.S(18);

@@ -1181,6 +1181,28 @@ int runSelfTest() {
         const Clip* pc = d.project().findClip(part);
         check(pc && pc->frames() == 300 && pc->segments[0].srcStart == 100, L"document: a new clip from a range");
         check(d.addClipFromRange(c3, 2000, 3000, L"x", L"x") == -1, L"document: nothing of the range, no clip");
+        {
+            // A piece goes beside its take, after the pieces cut from it before -- not at
+            // the end of the library, where it can be a long scroll from what it came from.
+            Document lb; lb.init();
+            const int ta = lb.addSource(s), tb = lb.addSource(s2);
+            const int take = lb.addClip(L"take", { { ta, 0, 1000 } }, 1, L"Add 'take'");
+            const int other = lb.addClip(L"other", { { tb, 0, 1000 } }, 1, L"Add 'other'");
+            const int p1 = lb.addClipFromRange(take, 0, 100, L"p1", L"New clip");
+            const int p2 = lb.addClipFromRange(take, 200, 300, L"p2", L"New clip");
+            const int q1 = lb.addClipFromRange(other, 0, 100, L"q1", L"New clip");
+            auto order = [&] {
+                std::wstring o;
+                for (const Clip& x : lb.project().library) o += (o.empty() ? L"" : L" ") + x.name;
+                return o;
+            };
+            check(order() == L"take p1 p2 other q1", L"document: a new clip goes beside its take, after its earlier pieces",
+                  order());
+            lb.undo();
+            lb.undo();
+            check(order() == L"take p1 other", L"document: and undo takes it out of the middle again", order());
+            (void)p1; (void)p2; (void)q1;
+        }
         Document::HistoryPosition hp = d.historyPosition();
         check(hp.undone == 0 && hp.nextUndo == L"New clip" && hp.steps > 5, L"document: where the project is in its history");
 
