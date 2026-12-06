@@ -563,18 +563,15 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
     Tables tables;
     Writer states;
     std::vector<const UndoNode*> nodes;
-    int currentState = 0;
     if (withHistory) {
         nodes = undo_.allNodes();
         for (const UndoNode* n : nodes) writeState(states, tables, n->snapshot);
-    } else {
-        writeState(states, tables, project_);
     }
     // The live project is what the file is about, whatever the history says: it is
     // written as its own state, last (a volume drag's live value excepted -- the UI
-    // puts the step's value back before saving).
+    // puts the step's value back before saving). Without the history it is the only one.
     writeState(states, tables, project_);
-    currentState = withHistory ? (int)nodes.size() : 1;
+    const int currentState = (int)nodes.size();
 
     // Only the sources some stored state uses.
     std::vector<int> used;
@@ -602,19 +599,25 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
     for (const std::string& c : tables.clips) w.raw(c.data(), c.size());
     w.u32((uint32_t)tables.tracks.size());
     for (const std::string& t : tables.tracks) w.raw(t.data(), t.size());
-    w.u32(withHistory ? (uint32_t)nodes.size() + 1 : 2);
+    w.u32((uint32_t)nodes.size() + 1);
     w.raw(states.b.data(), states.b.size());
     // The history: each node's parent (earlier in the list), its remembered redo
     // branch, its name and its state, which is the node's own index.
     w.u8(withHistory ? 1 : 0);
     if (withHistory) {
+        // Each node's index, looked up once per node: a history carried across sessions
+        // grows without bound, and a search for each parent made saving quadratic in it.
+        std::unordered_map<const UndoNode*, int> index;
+        index.reserve(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) index.emplace(nodes[i], (int)i);
+        auto at = [&](const UndoNode* n) { auto it = index.find(n); return it == index.end() ? -1 : it->second; };
         w.u32((uint32_t)nodes.size());
         for (const UndoNode* n : nodes) {
-            w.i32(UndoTree::indexOf(nodes, n->parent));
+            w.i32(at(n->parent));
             w.i32(n->lastChild);
             w.str(n->desc);
         }
-        w.i32(UndoTree::indexOf(nodes, undo_.current()));
+        w.i32(at(undo_.current()));
     }
     w.i32(currentState);
     w.i32(view_.selClipId); w.i64(view_.selStart); w.i64(view_.selEnd); w.i64(view_.playheadFrame);

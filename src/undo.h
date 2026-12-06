@@ -162,13 +162,6 @@ public:
             for (const auto& c : out[i]->children) out.push_back(c.get());
         return out;
     }
-    // Position of `n` in allNodes() order, or -1. Used to write the "where are we"
-    // marker, and small enough that a linear scan is not worth avoiding.
-    static int indexOf(const std::vector<const UndoNode*>& nodes, const UndoNode* n) {
-        for (int i = 0; i < (int)nodes.size(); ++i) if (nodes[(size_t)i] == n) return i;
-        return -1;
-    }
-
     struct FlatNode {
         int parent = -1;            // index into the flat vector; -1 = root
         int lastChild = -1;
