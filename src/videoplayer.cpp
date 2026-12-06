@@ -236,8 +236,15 @@ void VideoPlayer::run() {
             forgotten = forgetAll_ || !forget_.empty();
             pic = pic_; t = target_; playing = playing_; req = request_;
             cursor = queue_.empty() ? t : queue_.back().end;
-            // Fallen behind the sound: skip to where it is.
-            if (playing && cursor < t) { queue_.clear(); cursor = t; }
+            // Fallen behind the sound: skip to where it is. What is queued is passed over,
+            // but the newest of it is still the newest picture there is, so it shows until
+            // the next is out, as in frameFor. Not dropped with the rest: a decoder slower
+            // than the video is behind again by the time each frame is out, and comes back
+            // here before frameFor has had a chance to show it -- the picture froze.
+            if (playing && cursor < t) {
+                if (!queue_.empty()) lastShown_ = queue_.back().frame;
+                queue_.clear(); cursor = t;
+            }
         }
         // Files let go of at once, not when next something is shown: another project
         // may show nothing, and the old one's files would stay open.
@@ -270,6 +277,7 @@ void VideoPlayer::run() {
             continue;
         }
         Out o = produce(*pic, cursor, false);
+        if (const int ms = slowMs_) Sleep(ms);
         o.start = cursor;                          // the queue stays contiguous
         if (o.end <= cursor) o.end = cursor + 1;
         bool first;

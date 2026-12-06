@@ -707,13 +707,27 @@ the player follows the clock by itself, through `frameFor(t)`.
 most — into a queue of `{start, end, frame}`; `frameFor(t)` drops what has passed and
 returns the frame for t. If it falls behind (the sound has moved past what is queued)
 it skips to the sound. A decoder slower than the video — 4K at 60 fps in software —
-drops frames rather than freezing: a frame decoded for an empty queue is queued even
-though the clock passed it during the decode, and `frameFor` shows the last frame whose
-time has passed until a newer one is out (it is still the newest picture there is).
-Both halves are needed; without either, once the queue ran dry every frame was
-discarded as late and the picture stayed on the last one while the sound played on.
-The selftest makes such a decoder by running the clock at 1000 times the speed of its
-small test video and asking continually. The clock is the engine's *heard* position, the same one the
+drops frames rather than freezing, which takes three things, the newest frame decoded
+being the newest picture there is even when its time has passed: a frame decoded for
+an empty queue is queued even though the clock passed it during the decode;
+`frameFor` shows the last frame whose time has passed until a newer one is out; and
+the worker's skip to the sound, which passes over what is queued, makes the newest of
+it the frame shown (`lastShown_`). Without the last, the worker — behind again by the
+time each frame is out, and straight back at the skip — cleared each late frame
+before `frameFor` (asked every 15 ms by the window) could show it. Without any one,
+the picture stayed on one frame while the sound played on.
+
+The selftest plays at 1000 times the video's speed, where every frame is late, two
+ways, 1.5 s each, wanting 15 pictures: a decoder slowed with `slowDecodingForTest(20)`
+(each frame decoded while playing takes 20 ms more) asked every millisecond — about 48
+pictures, none without the first or the third — and the decoder at its own speed asked
+every 15 ms as the window does — about 95, none without the second. Paced by a
+high-resolution waitable timer: a spin took a core from the decoder, and `Sleep(1)`
+waits a whole 15.6 ms tick, or 1 ms when some program has asked Windows for that. It
+used the small test video's own decode speed before, which runs from well under a
+millisecond to several: what was late depended on how busy the machine was, the count
+fell from 30-40 to 8 on a loaded one, and the skip's race went unseen. The clock is
+the engine's *heard* position, the same one the
 playhead uses, so the pictures follow what is heard rather than what was rendered.
 **Paused or scrubbing**, it decodes the one frame asked for: first the key frame
 (`keyFrameAt`, quick) when the exact frame is a seek away, posted at once, then the

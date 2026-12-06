@@ -2,6 +2,7 @@
 #include "media.h"
 #include "plan.h"
 #include <windows.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -65,6 +66,11 @@ public:
     // another project, whose source ids are its own. Nothing shows until show().
     void forgetAll();
 
+    // For the selftest: every frame decoded while playing takes at least `ms` more, as
+    // footage does that the machine decodes slower than it plays (4K60 in software) --
+    // which the selftest's small video otherwise is not, on a fast machine, reliably.
+    void slowDecodingForTest(int ms) { slowMs_ = ms; }
+
 private:
     struct Out {
         int64_t start = 0, end = 0;   // when it shows, in the picture's time
@@ -99,6 +105,7 @@ private:
     std::map<int, Problem> problems_;   // by source id: the path that wouldn't open, and why
     std::set<int> forget_;              // source ids whose readers are to be closed (reload)
     bool forgetAll_ = false;            // every reader is to be closed (forgetAll)
+    std::atomic<int> slowMs_{ 0 };      // slowDecodingForTest
     std::thread thread_;
 
     // The worker's own: open files, least recently used first. A source id names a

@@ -1490,32 +1490,64 @@ int runSelfTest() {
         check(!fl && !fk && fb && readIndex(*fb, VW) == 30 && vp.problem(2, gone).empty(),
               L"player: a file put back where it was shows once its source is reloaded, not before");
 
-        // A decoder slower than the video: the clock runs at 1000 times its speed --
-        // this small test video decodes at thousands of frames a second -- so every
-        // frame wanted is a decode away and the clock moves on during each (it is asked
-        // continually). A frame decoded late still shows, so the pictures move on --
-        // frames dropped -- rather than freezing on the last one in time.
+        // Frames whose time passed before they were shown: with the clock at 1000 times
+        // the video's speed, every frame is late. A late frame still shows, so the
+        // pictures move on -- frames dropped -- rather than freezing on one. Two ways a
+        // frame gets late, each watched for 1.5 s, where a frozen picture shows none:
+        //  - The decoder slower than the video (4K60 in software), made so by slowing
+        //    each frame decoded while playing by 20 ms, and asked every millisecond: the
+        //    clock has moved on before each frame is out, so the worker queues it late
+        //    and is back at its skip to the sound before frameFor is asked again. About
+        //    48 pictures.
+        //  - The decoder quick and asked every 15 ms, as the window does: frames pass
+        //    while queued, and frameFor finds them gone by. About 95.
+        // The pace is the test's own, not the machine's: the small test video's own
+        // decodes run from well under a millisecond to several, so what was late used to
+        // depend on how busy the machine was (a count once fell from 30-40 to 8). Pauses,
+        // not a spin, which took a core from the decoder; a high-resolution timer,
+        // because Sleep(1) waits a whole system tick (15.6 ms), or 1 ms when some program
+        // has asked Windows for that.
         auto loop = std::make_shared<VideoPlayer::Picture>();
-        for (int k = 0; k < 600; ++k) {
+        for (int k = 0; k < 600; ++k) {   // 1,800 s: 1.8 s at 1000x
             plan::VideoSpan s2 = sp; s2.start = k * 3 * kRate; s2.end = (k + 1) * 3 * kRate;
             loop->spans.push_back(s2);
         }
         loop->paths[1] = vid; loop->length = 1800 * kRate;
-        vp.show(loop, 0, true);
-        const auto t0 = std::chrono::steady_clock::now();
-        media::FramePtr prev = vp.frameFor(0);
-        int changes = 0, calls = 0;
-        for (;;) {
-            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (el > 1.5) break;
-            media::FramePtr f = vp.frameFor((int64_t)(el * 1000 * kRate));
-            ++calls;
-            if (f && (!prev || readIndex(*f, VW) != readIndex(*prev, VW))) { ++changes; prev = f; }
-            std::this_thread::yield();
-        }
-        check(changes >= 10, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
-              std::to_wstring(changes) + L" pictures in 1.5 s at 1000x, " + std::to_wstring(calls) + L" asks");
+        HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                             TIMER_ALL_ACCESS);
+        auto pause = [&](int ms) {
+            LARGE_INTEGER due; due.QuadPart = -10000LL * ms;   // relative
+            if (tick && SetWaitableTimer(tick, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tick, 1000);
+            else Sleep(ms);
+        };
+        // The pictures shown in 1.5 s of playing at 1000x, and how often it was asked.
+        auto pictures = [&](int slowMs, int askEveryMs, int& calls) {
+            vp.slowDecodingForTest(slowMs);
+            vp.show(loop, 0, true);
+            const auto t0 = std::chrono::steady_clock::now();
+            media::FramePtr prev = vp.frameFor(0);
+            int changes = 0;
+            calls = 0;
+            for (;;) {
+                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (el > 1.5) break;
+                media::FramePtr f = vp.frameFor((int64_t)(el * 1000 * kRate));
+                ++calls;
+                if (f && (!prev || readIndex(*f, VW) != readIndex(*prev, VW))) { ++changes; prev = f; }
+                pause(askEveryMs);
+            }
+            vp.slowDecodingForTest(0);
+            return changes;
+        };
+        int asks = 0;
+        const int slow = pictures(20, 1, asks);
+        check(slow >= 15, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
+              std::to_wstring(slow) + L" pictures in 1.5 s at 1000x, 20 ms a frame, " + std::to_wstring(asks) + L" asks");
+        const int passed = pictures(0, 15, asks);
+        check(passed >= 15, L"player: frames that pass while queued still show; the picture doesn't freeze",
+              std::to_wstring(passed) + L" pictures in 1.5 s at 1000x, " + std::to_wstring(asks) + L" asks");
         vp.stop();
+        if (tick) CloseHandle(tick);
         DeleteFileW(gone.c_str());
     }
     DeleteFileW(vid.c_str());
