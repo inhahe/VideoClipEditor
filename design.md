@@ -481,7 +481,12 @@ it has been read: a frame's reported duration is the nominal one, which in a var
 frame-rate file is not where the next frame starts. So the frame read past the one
 returned is kept (`pending`) and settles the next call (`settled`); in steady playback
 that costs nothing extra, the frame read ahead being the next one returned, and after a
-seek it costs one frame.
+seek it costs one frame. The same frame says until when the one returned shows
+(`shownUntil`: its start, or "to the end" for the last frame), which the player uses
+rather than the returned frame's duration — a file that stores none (MKV, WMV) gets the
+nominal one, short of the next frame in a variable frame rate, and the player took a
+frame that ended before the time asked for to be the file's last and held it to the
+span's end, freezing the picture.
 
 **No frame-rate conversion.** The advanced video processor converts frame rates: given
 a variable-rate file it re-times the frames onto the file's nominal (average) rate,

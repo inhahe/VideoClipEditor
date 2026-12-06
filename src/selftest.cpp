@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <thread>
 
 // This process's audio session on the default output device -- the default session,
@@ -626,6 +627,44 @@ int runSelfTest() {
             }
             check(wrong == 0, L"video: a variable frame rate decodes every frame, at its own time",
                   std::to_wstring(wrong) + L" wrong");
+
+            // Each frame shows until the next starts -- the reader reads one past what it
+            // returns, to know -- and the last to the end. Not until its start plus its
+            // stored duration: a file that stores none (MKV, WMV) gets the nominal one,
+            // short of the next frame in a variable frame rate, and the player took a
+            // frame ending before the time asked for to be the file's last and held it
+            // to the end. (Windows writes MP4 only, which stores each frame's duration
+            // as the gap to the next, so such a file can't be made here.)
+            int bad = 0;
+            for (size_t k = 0; k < starts.size(); ++k) {
+                media::FramePtr f = rd.frameAt(starts[k] + 1000);
+                const int64_t until = rd.shownUntil();
+                const bool ok = k + 1 < starts.size() ? std::llabs(until - starts[k + 1]) <= 2 : until == INT64_MAX;
+                if (!f || !ok) ++bad;
+            }
+            check(bad == 0, L"video: a frame shows until the next starts, and the last to the end",
+                  std::to_wstring(bad) + L" wrong");
+            // Played, a variable frame rate shows every frame in turn.
+            VideoPlayer vp;
+            vp.start(nullptr, 0);
+            vp.setBox(VW, VH);
+            auto sp = std::make_shared<VideoPlayer::Picture>();
+            plan::VideoSpan whole; whole.start = 0; whole.end = tb::fromHns(starts.back() + 400000);
+            whole.sourceId = 1; whole.srcAt = 0;
+            sp->spans = { whole }; sp->paths[1] = vfr; sp->length = whole.end;
+            vp.show(sp, 0, true);
+            std::set<int> seen;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (;;) {
+                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (el > 1.2) break;
+                bool exact = false;
+                if (media::FramePtr f = vp.frameFor((int64_t)(el * kRate), &exact); f && exact) seen.insert(readIndex(*f, VW));
+                Sleep(4);
+            }
+            vp.stop();
+            check(seen.size() >= 20, L"player: playing a variable frame rate, the picture moves on frame by frame",
+                  std::to_wstring(seen.size()) + L" of 30 frames shown");
         } else check(false, L"frame times: the test video re-timed to a variable frame rate");
         DeleteFileW(vfr.c_str());
         SourceMedia m;

@@ -710,6 +710,14 @@ FramePtr Reader::keyFrameAt(int64_t hns) {
     if (f) d.cur = f;
     return f;
 }
+int64_t Reader::shownUntil() const {
+    const Impl& d = *d_;
+    if (d.still) return INT64_MAX;
+    if (!d.cur) return INT64_MIN;
+    if (d.pending) return d.pending->pts;
+    if (d.eos) return INT64_MAX;
+    return d.cur->pts + std::max<int64_t>(1, d.cur->dur);
+}
 int Reader::decodedCount() const { return d_->decoded; }
 int Reader::seekCount() const { return d_->seeks; }
 bool Reader::onGpu() const { return d_->gpu; }

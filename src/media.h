@@ -93,6 +93,12 @@ public:
     // ahead of where it is, so calls at increasing times -- playback, an export --
     // cost one decoded frame each. Null when nothing can be decoded at all.
     FramePtr frameAt(int64_t hns);
+    // Until when the frame frameAt last returned shows, in source hns: where the frame
+    // after it starts (frameAt reads one past what it returns, to know), INT64_MAX for
+    // the last frame there is, or -- not known -- its own start plus its duration. Not
+    // the duration alone: a file that stores none gets the nominal one, which in a
+    // variable frame rate falls short of the next frame.
+    int64_t shownUntil() const;
     // The frame a seek to `hns` lands on -- the key frame at or before it, usually --
     // without decoding the frames between it and `hns`. One decode instead of up to
     // a key-frame interval's worth, which on 4K footage is the difference between

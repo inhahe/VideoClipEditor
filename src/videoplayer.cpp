@@ -190,7 +190,13 @@ VideoPlayer::Out VideoPlayer::produce(const Picture& pic, int64_t t, bool quick)
     int64_t fs = span->start + (tb::fromHns(f->pts) - span->srcAt);
     int64_t fe = f->dur > 0 ? fs + std::max<int64_t>(1, tb::fromHns(f->dur)) : t + 1;
     o.exact = fs <= t && t < fe;
-    if (!quick && fe <= t) fe = span->end;   // the source's last frame holds to the span's end
+    if (!quick) {
+        // Until the next frame starts, which the reader has read to know which frame
+        // this is; the source's last frame holds to the span's end.
+        const int64_t until = rd->shownUntil();
+        if (until == INT64_MAX) fe = span->end;
+        else if (until != INT64_MIN) fe = span->start + (tb::fromHns(until) - span->srcAt);
+    }
     o.start = std::max(span->start, std::min(fs, t));
     o.end = std::min(span->end, std::max(fe, t + 1));
     if (!quick) o.exact = true;
