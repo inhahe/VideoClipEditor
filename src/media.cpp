@@ -346,6 +346,29 @@ Info probe(const std::wstring& path) {
     return in;
 }
 
+std::vector<int64_t> frameTimes(const std::wstring& path, int64_t videoOffsetHns,
+                                bool (*keepGoing)(void*), void* ctx) {
+    std::vector<int64_t> t;
+    ComPtr<IMFSourceReader> rd;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &rd))) return t;
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) return t;
+    // No output type is set, so samples come as stored: compressed, nothing decoded.
+    for (size_t n = 0;; ++n) {
+        if (n % 1000 == 999 && keepGoing && !keepGoing(ctx)) break;
+        DWORD flags = 0; LONGLONG ts = 0;
+        ComPtr<IMFSample> s;
+        if (FAILED(rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &s)) ||
+            (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)))
+            break;
+        if (s) t.push_back(ts - videoOffsetHns);
+    }
+    // Stored in decoding order; B-frames make that another order than showing.
+    std::sort(t.begin(), t.end());
+    t.erase(std::unique(t.begin(), t.end()), t.end());
+    return t;
+}
+
 // ------------------------------------------------------------ Reader
 struct Reader::Impl {
     std::wstring path;
@@ -441,8 +464,27 @@ struct Reader::Impl {
             }
             softScale = true;
         }
+        keepFrameTimes();
         readOutputType();
         return true;
+    }
+
+    // The advanced video processor converts frame rates: it re-times a variable-rate
+    // file's frames onto its nominal rate, dropping and repeating frames to do it
+    // (measured: a file of 40 ms then 20 ms frames came out every 26.7 ms, its average).
+    // Frame-exact editing needs the frames as stored, so that is turned off on the
+    // processor the reader put in the chain. A file of constant rate is unaffected.
+    void keepFrameTimes() {
+        ComPtr<IMFSourceReaderEx> ex;
+        if (FAILED(rd.As(&ex))) return;
+        for (DWORD i = 0; i < 16; ++i) {
+            GUID cat{};
+            ComPtr<IMFTransform> mft;
+            if (FAILED(ex->GetTransformForStream((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &cat, &mft))) break;
+            ComPtr<IMFAttributes> at;
+            if (cat == MFT_CATEGORY_VIDEO_PROCESSOR && SUCCEEDED(mft->GetAttributes(&at)))
+                at->SetUINT32(MF_XVP_DISABLE_FRC, TRUE);
+        }
     }
 
     void readOutputType() {
@@ -550,42 +592,45 @@ struct Reader::Impl {
     // side of the frame they mean.
     static constexpr int64_t kTolHns = 5000;           // 0.5 ms
 
-    static bool covers(const FramePtr& f, int64_t t) {
-        return f && f->pts <= t + kTolHns && (f->dur <= 0 ? f->pts + kTolHns >= t : t < f->pts + f->dur - kTolHns);
+    // Which frame shows at a time is only known for sure once the frame after it has
+    // been read: a frame's reported duration is the nominal one, which in a variable-
+    // frame-rate file (a phone's) is not where the next frame starts. So the frame
+    // read past the one returned is kept (`pending`), and decides. In steady playback
+    // that costs nothing extra -- the frame read ahead is the next one returned.
+    //
+    // Whether `cur` is known to be the frame showing at `t` without reading anything.
+    bool settled(int64_t t) const {
+        const int64_t tt = t + kTolHns;
+        return cur && cur->pts <= tt && ((pending && tt < pending->pts) || (!pending && eos));
     }
-
     // Whether decoding forward from where the reader is reaches `t` more cheaply than
     // seeking: just ahead of it, or anywhere up to the time a seek was last made for.
     bool forwardTo(int64_t t) const {
         const FramePtr last = pending ? pending : cur;
         if (!last) return atStart && t < kForwardHns;   // nothing read yet: at the start
-        return !eos && t >= last->pts && (t - last->pts < kForwardHns || t <= landedFor);
+        return !eos && t + kTolHns >= last->pts && (t - last->pts < kForwardHns || t <= landedFor);
     }
     // Whether frameAt(t) needs no seek.
     bool reachable(int64_t t) const {
         if (still) return true;
         if (!rd) return false;
-        if (covers(cur, t) || covers(pending, t)) return true;
-        if (cur && pending && cur->pts <= t && t < pending->pts) return true;
-        if (eos && cur && !pending && t >= cur->pts) return true;
+        if (settled(t)) return true;
+        const FramePtr last = pending ? pending : cur;
+        if (eos && last && t >= last->pts) return true;
         return forwardTo(t);
     }
 
     FramePtr frameAt(int64_t t) {
         if (still) return still;
         if (!rd) return nullptr;
-        if (covers(cur, t)) return cur;
-        if (covers(pending, t)) { cur = pending; pending.reset(); return cur; }
-        // Between the frame shown and the one decoded after it: still the one shown.
-        if (cur && pending && cur->pts <= t && t < pending->pts) return cur;
+        const int64_t tt = t + kTolHns;
+        if (settled(t)) return cur;
+        FramePtr last = pending ? pending : cur;
         // Past the last frame there is: it stays (asked again and again by a cursor
         // resting at the end, which mustn't seek every time).
-        if (eos && cur && !pending && t >= cur->pts) return cur;
-
-        const FramePtr last = pending ? pending : cur;
-        const bool forward = forwardTo(t);
+        if (eos && last && t >= last->pts) { cur = last; pending.reset(); return cur; }
         FramePtr prev;
-        if (forward) {
+        if (forwardTo(t)) {
             prev = last;
             pending.reset();
         } else {
@@ -597,21 +642,20 @@ struct Reader::Impl {
                 seek(t - back);
                 FramePtr first = readOne();
                 if (!first) { if (t - back <= 0) break; back = back * 2 + 10000000; continue; }
-                if (first->pts <= t + kTolHns || t - back <= 0 || attempt == 3) { prev = first; break; }
+                if (first->pts <= tt || t - back <= 0 || attempt == 3) { prev = first; break; }
                 back = back * 2 + 10000000;
             }
             if (!prev) return cur;
-            if (covers(prev, t) || prev->pts > t + kTolHns) { cur = prev; return cur; }
+            if (prev->pts > tt) { cur = prev; return cur; }   // before the first frame: the first
         }
         for (;;) {
             FramePtr f = readOne();
             if (!f) { cur = prev; return cur; }          // the end: the last frame stays
-            if (f->pts > t + kTolHns) {
+            if (f->pts > tt) {
                 if (!prev) { cur = f; return cur; }      // before the first frame: the first
                 pending = f; cur = prev; return cur;
             }
             prev = f;
-            if (covers(f, t)) { cur = f; return cur; }
         }
     }
 };
@@ -659,8 +703,8 @@ FramePtr Reader::keyFrameAt(int64_t hns) {
     Impl& d = *d_;
     if (d.still) return d.still;
     if (!d.rd) return nullptr;
-    // Already decoded and in reach: no seek at all.
-    if (Impl::covers(d.cur, hns)) return d.cur;
+    // Already decoded and known to be the frame there: no seek at all.
+    if (d.settled(hns)) return d.cur;
     d.seek(hns);
     FramePtr f = d.readOne();
     if (f) d.cur = f;

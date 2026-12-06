@@ -473,9 +473,27 @@ millisecond off), the first one before the first. It decodes forward when t is j
 ahead of where it is (under 1.5 s), and otherwise seeks to the key frame before t and
 decodes forward from there, stepping further back when a seek lands after t. Calls at
 increasing times — playback, an export — therefore cost one decoded frame each, with no
-seek. A frame decoded past the target is kept (`pending`) for the next call. Past the
-last frame the last one stays, and asking for it again doesn't seek again (a cursor
-resting at the end asks every tick).
+seek. Past the last frame the last one stays, and asking for it again doesn't seek
+again (a cursor resting at the end asks every tick).
+
+**The frame after decides.** Which frame shows at t is only known once the frame after
+it has been read: a frame's reported duration is the nominal one, which in a variable-
+frame-rate file is not where the next frame starts. So the frame read past the one
+returned is kept (`pending`) and settles the next call (`settled`); in steady playback
+that costs nothing extra, the frame read ahead being the next one returned, and after a
+seek it costs one frame.
+
+**No frame-rate conversion.** The advanced video processor converts frame rates: given
+a variable-rate file it re-times the frames onto the file's nominal (average) rate,
+dropping and repeating frames to do it — measured on a file of 40 ms then 20 ms frames,
+which came out every 26.7 ms. A phone's video would have played and exported with its
+frames shuffled by up to a frame. `keepFrameTimes` finds the processor in the reader's
+transform chain (`IMFSourceReaderEx::GetTransformForStream`, category
+`MFT_CATEGORY_VIDEO_PROCESSOR`) and sets `MF_XVP_DISABLE_FRC` on it after every output
+type is set; scaling and rotation are unaffected. The selftest makes a variable-rate
+file by re-muxing its own constant-rate one with irregular times (no re-encoding:
+Windows' encoder re-times what it is given) and checks every frame comes back at its
+own time — 28 of 30 came back wrong without this.
 
 **`keyFrameAt(t)`** is the quick answer: the frame a seek to t lands on, without the
 frames between. On long-GOP 4K footage that is ~20 ms against ~2 s for the exact frame,
@@ -532,12 +550,22 @@ moves them into the `SourceMedia` records, which only the UI thread reads. A car
 *Reading…* until a source is done, and fills in as thumbnails arrive (posted in
 batches every 250 ms).
 
-**Thumbnails are key frames.** One every half second, or 300 across the file if that
-is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
-than the last). A file whose key frames are further apart gets fewer, distinct
-thumbnails rather than an exact decode of every target, which on 4K footage would take
-longer than the footage lasts. `thumbAt(f)` picks the nearest by time. 160 × 90 at most,
-about 57 KB each.
+**Thumbnails are key frames first.** One every half second, or 300 across the file if
+that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
+than the last). That pass is quick whatever the file (on 4K footage an exact decode of
+every target would take longer than the footage lasts), and the source is *Ready* once
+it is done. A file whose key frames are far apart gets few distinct ones that way; where
+fewer than 70% of the targets came out distinct, and decoding the whole file is
+estimated (from the key frames' own decode time, which overstates it) at under 20 s, a
+second pass decodes forward through the file once and replaces them with the exact
+frames (`Result::replaceThumbs`). `thumbAt(f)` picks the nearest by time. 160 × 90 at
+most, about 57 KB each.
+
+**Frame times.** Between the two passes the loader reads where every frame starts
+(`media::frameTimes`): the compressed samples' presentation times, read without
+decoding — demuxing an hour of video takes seconds — sorted (B-frames are stored out of
+order) and corrected by the edit list. `SourceMedia::frameEdges(f)` gives the frame
+showing at a source frame and where the next one starts.
 
 **Generations.** `clear()` (another project opened) and `stop()` bump a generation;
 the worker checks it between thumbnails and abandons its job, and anything finished for
@@ -573,10 +601,12 @@ A placement that **grew** (a still made longer) into the next clip on its track 
 that clip and everything after it along by the overlap, so nothing overlaps and the
 later spacing is kept.
 
-**Edges fall between frames.** A selection's edges snap to the frame grid of the file
-the clip plays at that point (`App::snapClip`: the segment's source frame rate, the
-segment's start being a frame edge of its source), so a cut never splits a frame; a
-stretch of sound alone keeps every sample. Timeline positions — drops, moves, the
+**Edges fall between frames.** A selection's edges snap to the frame edges of the file
+the clip plays at that point (`App::clipFrameEdges`, `snapClip`): the file's own frame
+times once the loader has read them, exact even for a variable frame rate, and its
+nominal rate's grid until then — and never out of the segment the edge is in. So a cut
+never splits a frame, and a stretch of sound alone keeps every sample. Frame steps
+(`,` `.`) and the fine-tune strips' frame ticks go by the same edges. Timeline positions — drops, moves, the
 playhead, a typed gap — snap to the project's grid (`snapTimeline`); a snap onto a
 neighbour's edge is exact, and wins.
 

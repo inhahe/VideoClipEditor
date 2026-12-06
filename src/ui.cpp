@@ -351,41 +351,52 @@ struct App {
     const Source* sourceOf(int id) const { return doc.findSource(id); }
     const SourceMedia* mediaOf(int sourceId) const { return store.get(sourceId); }
 
-    // The frame grid of a clip's pictures at clip frame `t`: the frame rate of the file
-    // the clip plays there. None (0/0) where it plays only sound, or a still.
-    bool clipGridAt(const Clip& c, int64_t t, int& num, int& den, int64_t& segStart, int64_t& srcStart) const {
+    // The frame of a clip's pictures showing at clip frame `t`: where it starts (`a`)
+    // and where the next one does (`b`), in clip frames -- from the file's own frame
+    // times once they have been read (MediaStore), which is exact even for a phone's
+    // variable-rate video, and from its nominal frame rate until then. False where the
+    // clip plays only sound there, or a still. `num`/`den` get the nominal rate.
+    bool clipFrameEdges(const Clip& c, int64_t t, int64_t& a, int64_t& b, int* num = nullptr,
+                        int* den = nullptr) const {
         int i = 0; int64_t off = 0;
         if (!segs::locate(c.segments, t, i, off)) return false;
         const Segment& s = c.segments[(size_t)i];
         const Source* so = sourceOf(s.sourceId);
-        if (!so || !so->hasVideo || so->still || !so->hasFps()) return false;
-        num = so->fpsNum; den = so->fpsDen;
-        segStart = t - off; srcStart = s.srcStart;
+        if (!so || !so->hasVideo || so->still) return false;
+        if (num) { *num = so->fpsNum; *den = so->fpsDen; }
+        const int64_t src = s.srcStart + off;
+        int64_t fs = 0, fe = 0;
+        const SourceMedia* m = mediaOf(s.sourceId);
+        if (m && m->frameEdges(src, fs, fe)) {
+        } else if (so->hasFps()) {
+            const int64_t k = tb::gridIndex(src, so->fpsNum, so->fpsDen);
+            fs = tb::gridStart(k, so->fpsNum, so->fpsDen);
+            fe = tb::gridStart(k + 1, so->fpsNum, so->fpsDen);
+        } else {
+            return false;
+        }
+        const int64_t segStart = t - off;
+        a = segStart + (fs - s.srcStart);
+        b = segStart + (fe - s.srcStart);
         return true;
     }
     // Clip frame `t` moved to the nearest boundary between two of the clip's video
-    // frames there -- where a cut can go without splitting a frame. Sound-only stretches
-    // keep every sample.
+    // frames there -- where a cut can go without splitting a frame -- but not out of the
+    // segment it is in. Sound-only stretches keep every sample.
     int64_t snapClip(const Clip& c, int64_t t) const {
         const int64_t n = c.frames();
         t = std::max<int64_t>(0, std::min(t, n));
-        int num, den; int64_t segStart, srcStart;
-        if (t == n || !clipGridAt(c, t, num, den, segStart, srcStart)) return t;
-        const int64_t src = srcStart + (t - segStart);
-        const int64_t snapped = segStart + (tb::snapToGrid(src, num, den) - srcStart);
-        return std::max<int64_t>(0, std::min(snapped, n));
+        int64_t a, b;
+        if (t == n || !clipFrameEdges(c, t, a, b)) return t;
+        int i = 0; int64_t off = 0;
+        segs::locate(c.segments, t, i, off);
+        const int64_t segStart = t - off, segEnd = segStart + c.segments[(size_t)i].length;
+        const int64_t snapped = (t - a <= b - t) ? a : b;
+        return std::max(segStart, std::min(snapped, segEnd));
     }
     int64_t snapClipId(int clipId, int64_t t) const {
         const Clip* c = doc.project().findClip(clipId);
         return c ? snapClip(*c, t) : t;
-    }
-    // One video frame of `clipId` at `t`, or of the project when the clip has none there.
-    int64_t clipFrameStep(int clipId, int64_t t) const {
-        const Clip* c = doc.project().findClip(clipId);
-        int num, den; int64_t a, b;
-        if (c && clipGridAt(*c, t, num, den, a, b)) return tb::gridStep(t, num, den);
-        const VideoFormat f = doc.effectiveFormat();
-        return f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30;
     }
     // A timeline position moved to the project's frame grid.
     int64_t snapTimeline(int64_t f) const {
@@ -1095,7 +1106,10 @@ struct App {
         if (!v.timeline) {
             if (const Clip* c = doc.project().findClip(v.clipId)) {
                 int64_t a, b;
-                if (clipGridAt(*c, std::min(v.t, std::max<int64_t>(0, c->frames() - 1)), num, den, a, b)) return;
+                if (clipFrameEdges(*c, std::min(v.t, std::max<int64_t>(0, c->frames() - 1)), a, b, &num, &den) &&
+                    num > 0 && den > 0)
+                    return;
+                num = den = 0;
             }
         }
         const VideoFormat f = doc.effectiveFormat();
@@ -1264,7 +1278,7 @@ struct App {
         RECT lab = { box.left, box.top, box.right, box.top + S(16) };
         fill(h, lab, col::transport);
         int num = 0, den = 0; int64_t a0, b0;
-        const bool grid = clipGridAt(c, std::min(edge, cf - 1), num, den, a0, b0);
+        clipFrameEdges(c, std::min(edge, cf - 1), a0, b0, &num, &den);
         std::wstring t = std::wstring(label) + L"   " + tb::timecode(edge, num, den) +
                          L"   (±" + fmtHMSms((double)span / kRate / 2) + L" s in view)";
         textOut(h, lab, L"  " + t, col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1274,16 +1288,13 @@ struct App {
         SaveDC(h); IntersectClipRect(h, wv.left, wv.top, wv.right, wv.bottom);
         paintMedia(h, wv, c, ws, we, col::wave);
         // Each frame's start, when they are far enough apart to tell: the places an
-        // edge can go.
-        if (grid) {
-            int64_t k = tb::gridIndex(b0 + (ws - a0), num, den);
-            for (int guard = 0; guard < 4000; ++guard, ++k) {
-                const int64_t f = a0 + (tb::gridStart(k, num, den) - b0);
-                if (f > we) break;
-                if (f < ws) continue;
-                if (tb::gridStep(f, num, den) / (double)span * w < S(5)) break;
-                drawVLine(h, fx(f), wv.bottom - S(8), wv.bottom, col::dim);
-            }
+        // edge can go (clipFrameEdges: the file's own frame times where known).
+        for (int64_t f = ws, guard = 0; f < we && guard < 4000; ++guard) {
+            int64_t a, b;
+            if (!clipFrameEdges(c, f, a, b) || b <= f) { f += kRate / 100; continue; }   // sound only here
+            if ((double)(b - a) / span * w < S(5)) break;
+            if (a >= ws) drawVLine(h, fx(a), wv.bottom - S(8), wv.bottom, col::dim);
+            f = b;
         }
         if (previewClipId == editClipId && previewCursor >= ws && previewCursor < we)
             drawVLine(h, fx(previewCursor), wv.top, wv.bottom, col::playhead);
@@ -3015,9 +3026,15 @@ struct App {
             const int num = f.set() ? f.fpsNum : 30, den = f.set() ? f.fpsDen : 1;
             const int64_t k = tb::gridIndex(t, num, den) + dir;
             t = tb::gridStart(std::max<int64_t>(0, k), num, den);
-        } else {
-            const int64_t step = clipFrameStep(v.clipId, dir > 0 ? t : std::max<int64_t>(0, t - 1));
-            t = snapClipId(v.clipId, t + dir * step);
+        } else if (const Clip* c = doc.project().findClip(v.clipId)) {
+            // On: to where the next frame starts. Back: to the start of the frame before
+            // -- or of this one, if the cursor is part way into it.
+            int64_t a, b;
+            if (clipFrameEdges(*c, dir > 0 ? t : std::max<int64_t>(0, t - 1), a, b)) t = dir > 0 ? b : a;
+            else {
+                const VideoFormat f = doc.effectiveFormat();
+                t += dir * (f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30);
+            }
         }
         viewerSeek(v, std::max<int64_t>(0, std::min(t, std::max<int64_t>(0, len - 1))));
     }

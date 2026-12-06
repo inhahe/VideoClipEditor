@@ -40,6 +40,9 @@
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <wincodec.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <string>
 #include <cmath>
@@ -178,6 +181,63 @@ static bool writeTestVideo(const std::wstring& path, int w, int h, int fpsNum, i
     }
     return vw.finish(err);
 }
+// Write drawIndex(k) at each of `startsHns` (the last lasting as long as the one before),
+// no sound, a key frame every `keyframeSpacing` frames (0: the encoder's choice) -- for a
+// variable frame rate, and for key frames far apart.
+static bool writeFramesAt(const std::wstring& path, int w, int h, const std::vector<int64_t>& startsHns,
+                          int keyframeSpacing, std::wstring* err) {
+    vexport::Options o;
+    o.width = w; o.height = h; o.fpsNum = 30; o.fpsDen = 1;
+    o.videoKbps = 4000; o.audio = false; o.keyframeSpacing = keyframeSpacing;
+    vexport::VideoWriter vw;
+    if (!vw.open(path, o, err)) return false;
+    std::vector<uint32_t> px((size_t)w * h);
+    for (size_t k = 0; k < startsHns.size(); ++k) {
+        drawIndex(px, w, h, (int)k);
+        const int64_t d = k + 1 < startsHns.size() ? startsHns[k + 1] - startsHns[k]
+                                                   : (k > 0 ? startsHns[k] - startsHns[k - 1] : 333333);
+        if (!vw.writeVideo(px.data(), startsHns[k], d)) { vw.abandon(); if (err) *err = L"writeVideo"; return false; }
+    }
+    return vw.finish(err);
+}
+
+// Copy `src`'s video stream into `dst` without re-encoding, giving its frames the times
+// `startsHns` -- a variable frame rate, which Windows' encoder won't write (it re-times
+// what it is given to its constant rate). The source must have no B-frames, so its
+// samples are stored in the order they show.
+static bool remuxWithTimes(const std::wstring& src, const std::wstring& dst,
+                           const std::vector<int64_t>& startsHns) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMFSourceReader> rd;
+    if (FAILED(MFCreateSourceReaderFromURL(src.c_str(), nullptr, &rd))) return false;
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    ComPtr<IMFMediaType> native;
+    if (FAILED(rd->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &native))) return false;
+    ComPtr<IMFSinkWriter> w;
+    ComPtr<IMFAttributes> a;
+    MFCreateAttributes(&a, 1);
+    a->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    DWORD stream = 0;
+    if (FAILED(MFCreateSinkWriterFromURL(dst.c_str(), nullptr, a.Get(), &w)) ||
+        FAILED(w->AddStream(native.Get(), &stream)) ||
+        FAILED(w->SetInputMediaType(stream, native.Get(), nullptr)) || FAILED(w->BeginWriting()))
+        return false;
+    size_t k = 0;
+    for (; k < startsHns.size(); ++k) {
+        DWORD flags = 0; LONGLONG ts = 0;
+        ComPtr<IMFSample> s;
+        if (FAILED(rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &s)) ||
+            (flags & MF_SOURCE_READERF_ENDOFSTREAM) || !s)
+            break;
+        const int64_t d = k + 1 < startsHns.size() ? startsHns[k + 1] - startsHns[k] : 200000;
+        s->SetSampleTime(startsHns[k]);
+        s->SetSampleDuration(d);
+        if (FAILED(w->WriteSample(stream, s.Get()))) return false;
+    }
+    return SUCCEEDED(w->Finalize()) && k == startsHns.size();
+}
+
 // Where the 1 kHz beep starts in `a`, in seconds; -1 if it isn't found.
 static double beepOnset(const AudioBuffer& a) {
     const size_t n = a.samples.size() / 2;
@@ -532,6 +592,55 @@ int runSelfTest() {
         DeleteFileW(ntsc.c_str());
     }
 
+    // ---- the frames' own times (media::frameTimes), and a variable frame rate
+    if (haveVideo) {
+        const media::Info in = media::probe(vid);
+        const std::vector<int64_t> ft = media::frameTimes(vid, in.videoOffsetHns, nullptr, nullptr);
+        bool even = ft.size() == 90;
+        for (size_t k = 0; even && k < ft.size(); ++k)
+            even = std::llabs(ft[k] - (int64_t)std::llround(k * 1e7 / 30)) <= 2;
+        check(even, L"frame times: one per frame, read from the file without decoding",
+              std::to_wstring(ft.size()) + L" times");
+        // A variable frame rate -- ten frames 40 ms apart, then twenty 20 ms apart, as a
+        // phone's can be: the test video's first 30 frames, re-timed without re-encoding.
+        std::vector<int64_t> starts;
+        for (int k = 0, t = 0; k < 30; ++k) { starts.push_back(t); t += k < 10 ? 400000 : 200000; }
+        const std::wstring vfr = dir + L"\\_selftest_vfr.mp4";
+        if (in.videoOffsetHns == 0 && remuxWithTimes(vid, vfr, starts)) {
+            const media::Info vi = media::probe(vfr);
+            const std::vector<int64_t> vt = media::frameTimes(vfr, vi.videoOffsetHns, nullptr, nullptr);
+            bool same = vt.size() == starts.size();
+            for (size_t k = 0; same && k < vt.size(); ++k) same = std::llabs(vt[k] - starts[k]) <= 2;
+            check(same, L"frame times: a variable frame rate's own frame times",
+                  std::to_wstring(vt.size()) + L" times");
+            // The advanced video processor re-times frames onto the nominal rate unless
+            // told not to (Reader::keepFrameTimes): frames then come out dropped and
+            // repeated.
+            media::Reader rd;
+            std::wstring err;
+            int wrong = rd.open(vfr, VW, VH, &err) ? 0 : -1;
+            for (size_t k = 0; wrong >= 0 && k < starts.size(); ++k) {
+                media::FramePtr f = rd.frameAt(starts[k] + 1000);
+                if (!f || readIndex(*f, VW) != (int)k || std::llabs(f->pts - starts[k]) > 2) ++wrong;
+            }
+            check(wrong == 0, L"video: a variable frame rate decodes every frame, at its own time",
+                  std::to_wstring(wrong) + L" wrong");
+        } else check(false, L"frame times: the test video re-timed to a variable frame rate");
+        DeleteFileW(vfr.c_str());
+        SourceMedia m;
+        for (int64_t h : starts) m.frameStarts.push_back(tb::fromHns(h));
+        int64_t a = -1, b = -1, a2 = -1, b2 = -1, a0 = -1, b0 = -1;
+        const bool e1 = m.frameEdges(tb::fromHns(starts[12]) + 10, a, b);
+        const bool e2 = m.frameEdges(tb::fromHns(starts[29]) + 10, a2, b2);
+        const bool e0 = m.frameEdges(-50, a0, b0);
+        SourceMedia none;
+        check(e1 && a == tb::fromHns(starts[12]) && b == tb::fromHns(starts[13]) &&
+              e2 && a2 == tb::fromHns(starts[29]) && b2 - a2 == tb::fromHns(starts[29]) - tb::fromHns(starts[28]) &&
+              e0 && a0 == 0 && b0 == tb::fromHns(starts[1]) && !none.frameEdges(100, a, b),
+              L"frame edges: the frame a time falls in, from the real times; the last lasts as long as "
+              L"the one before; before the first, the first; none without an index");
+    }
+
     // ---- still pictures (WIC)
     const std::wstring png = dir + L"\\_selftest_still.png";
     const bool havePng = writeTestPng(png, 400, 300, 7);
@@ -798,9 +907,38 @@ int runSelfTest() {
         const SourceMedia* g = store.get(2);
         check(g && g->state == SourceMedia::State::Failed && !g->error.empty(),
               L"loader: a file that isn't there is said to be missing", g ? g->error : L"");
+        check(m && m->frameStarts.size() == 90, L"loader: the file's frame times",
+              m ? std::to_wstring(m->frameStarts.size()) : L"");
+        // Key frames 4 s apart: the key-frame pass finds one picture, and the exact pass
+        // that follows (the file being short) makes the filmstrip from the real frames.
+        const std::wstring gop = dir + L"\\_selftest_longgop.mp4";
+        std::vector<int64_t> starts;
+        for (int k = 0; k < 120; ++k) starts.push_back((int64_t)std::llround(k * 1e7 / 30));
+        std::wstring err;
+        if (writeFramesAt(gop, VW, VH, starts, 120, &err)) {
+            Source g; g.id = 3; g.path = gop;
+            store.request(g);
+            const SourceMedia* gm = nullptr;
+            for (int i = 0; i < 400; ++i) {
+                store.drain();
+                gm = store.get(3);
+                if (gm && gm->frameStarts.size() == 120 && gm->thumbs.size() >= 6) break;
+                Sleep(50);
+            }
+            bool order = gm && !gm->thumbs.empty();
+            for (size_t i = 1; order && i < gm->thumbs.size(); ++i) order = gm->thumbs[i]->pts > gm->thumbs[i - 1]->pts;
+            check(gm && gm->thumbs.size() >= 6 && order && readIndex(*gm->thumbs[1], VW) > 0,
+                  L"loader: key frames far apart, so the thumbnails are made again from the exact frames",
+                  gm ? std::to_wstring(gm->thumbs.size()) + L" thumbnails" : L"");
+        } else check(false, L"loader: a long-GOP test video can be written", err);
         store.clear();
-        check(!store.get(1) && !store.busy(), L"loader: cleared for another project");
+        // What the worker was in the middle of is abandoned at its next frame, not at once.
+        int idleMs = 0;
+        while (store.busy() && idleMs < 3000) { Sleep(10); idleMs += 10; }
+        check(!store.get(1) && !store.busy() && idleMs < 1000, L"loader: cleared for another project, promptly",
+              std::to_wstring(idleMs) + L" ms to stop");
         store.stop();
+        DeleteFileW(gop.c_str());
     }
 
     // ---- the viewer's pictures (VideoPlayer)

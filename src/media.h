@@ -50,6 +50,15 @@ struct Frame {
 };
 using FramePtr = std::shared_ptr<const Frame>;
 
+// When each video frame of `path` starts: the presentation times of its first video
+// stream's samples (hns, sorted, corrected by the edit list as everything here is),
+// read from the file without decoding a frame -- a few seconds for an hour of video.
+// The real frame edges, where a nominal frame rate only approximates them (a phone's
+// variable-rate video). Empty without video, or if it can't be read; `keepGoing` is
+// asked every thousand frames and false stops it (and the result is incomplete).
+std::vector<int64_t> frameTimes(const std::wstring& path, int64_t videoOffsetHns,
+                                bool (*keepGoing)(void*), void* ctx);
+
 // The largest (w', h') with w's shape that fits in (boxW, boxH), never larger than
 // (w, h) itself unless `upscale`; both even, at least 2. Even, because the video
 // processor and the encoders work in 2x2 chroma blocks.

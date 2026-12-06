@@ -16,6 +16,21 @@ const media::Frame* SourceMedia::thumbAt(int64_t f) const {
     return (t - (*before)->pts <= (*it)->pts - t) ? before->get() : it->get();
 }
 
+bool SourceMedia::frameEdges(int64_t f, int64_t& start, int64_t& next) const {
+    if (frameStarts.size() < 2) return false;
+    auto it = std::upper_bound(frameStarts.begin(), frameStarts.end(), f);
+    if (it == frameStarts.begin()) {           // before the first frame: the first
+        start = frameStarts[0]; next = frameStarts[1];
+        return true;
+    }
+    start = *(it - 1);
+    // Past the last frame's start (there are at least two): it lasts as long as the
+    // one before it did.
+    next = it != frameStarts.end() ? *it : start + (start - *(it - 2));
+    if (next <= start) next = start + 1;
+    return true;
+}
+
 MediaStore::MediaStore() = default;
 MediaStore::~MediaStore() { stop(); }
 
@@ -97,8 +112,10 @@ bool MediaStore::drain() {
             m.peaks = r.peaks;
             m.audioDone = true;
         }
-        m.thumbs.insert(m.thumbs.end(), r.thumbs.begin(), r.thumbs.end());
+        if (r.replaceThumbs) m.thumbs = std::move(r.thumbs);
+        else m.thumbs.insert(m.thumbs.end(), r.thumbs.begin(), r.thumbs.end());
         if (r.thumbsDone) m.thumbsDone = true;
+        if (r.hasFrameStarts) m.frameStarts = std::move(r.frameStarts);
         if (m.audioDone && m.thumbsDone) m.state = SourceMedia::State::Ready;
     }
     return changed;
@@ -191,16 +208,20 @@ void MediaStore::work(const Job& job) {
     // file whose key frames are further apart gets fewer, distinct ones.
     const int64_t dur = std::max<int64_t>(1, info.durationHns);
     const int64_t step = std::max<int64_t>(5000000, dur / 300);
+    int targets = 0, distinct = 0;
     Result batch = result();
-    auto last = std::chrono::steady_clock::now();
+    const auto started = std::chrono::steady_clock::now();
+    auto last = started;
     int64_t lastPts = INT64_MIN;
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
+        ++targets;
         media::FramePtr f = rd.keyFrameAt(t);
         if (!f) continue;
         if (f->pts > lastPts) {
             batch.thumbs.push_back(f);
             lastPts = f->pts;
+            ++distinct;
         }
         // Handed over a few at a time, so a card fills in as they come.
         const auto now = std::chrono::steady_clock::now();
@@ -210,6 +231,42 @@ void MediaStore::work(const Job& job) {
             last = now;
         }
     }
+    const double keyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    const int keyDecodes = std::max(1, rd.decodedCount());
     batch.thumbsDone = true;
     post(std::move(batch));
+
+    // Where every frame really starts, from the file's index (no decoding).
+    struct Ctx { MediaStore* s; uint64_t g; } ctx{ this, job.generation };
+    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns,
+        [](void* c) { auto* x = (Ctx*)c; return !x->s->cancelled(x->g); }, &ctx);
+    if (cancelled(job.generation)) return;
+    {
+        Result r = result();
+        r.hasFrameStarts = true;
+        r.frameStarts.reserve(times.size());
+        for (int64_t h : times) r.frameStarts.push_back(tb::fromHns(h));
+        post(std::move(r));
+    }
+
+    // Key frames far apart leave the filmstrip repeating itself: fewer than 70% of the
+    // thumbnails asked for came out distinct. Where that is so, and decoding the whole
+    // file costs little -- under 20 s, estimated from the key frames' own decode time,
+    // which overstates it -- the thumbnails are made again from the exact frames, in one
+    // pass forward through the file.
+    const double perFrameMs = keyMs / keyDecodes;
+    const size_t frames = times.size();
+    const bool sparse = distinct * 10 < targets * 7;
+    if (!sparse || frames == 0 || perFrameMs * (double)frames > 20000.0) return;
+    media::Reader exact;
+    if (!exact.open(job.path, kThumbW, kThumbH, nullptr)) return;
+    Result all = result();
+    all.replaceThumbs = true;
+    for (int64_t t = 0; t < dur; t += step) {
+        if (cancelled(job.generation)) return;
+        media::FramePtr f = exact.frameAt(t);   // decoding forward: one pass through the file
+        if (f && (all.thumbs.empty() || f->pts > all.thumbs.back()->pts)) all.thumbs.push_back(f);
+    }
+    all.thumbsDone = true;
+    if (!all.thumbs.empty()) post(std::move(all));
 }

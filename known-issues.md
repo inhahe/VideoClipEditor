@@ -40,24 +40,3 @@ belongs in `design.md`.
 - **Proper fix:** invalidate only what moves (the viewer, the playhead's column, the
   playing card's cursor), and draw only what intersects the update region (cards
   outside it skipped), or cache the library in a bitmap redrawn only when it changes.
-
-### Thumbnails are key frames only
-
-- **Where:** `MediaStore::work`, `Reader::keyFrameAt`.
-- **Symptom:** a file whose key frames are far apart (screen recordings: 4–10 s) gets
-  few distinct thumbnails, so its filmstrip repeats pictures.
-- **Proper fix:** a second, exact pass after the first, where it is affordable
-  (a decode cost estimated from the first pass): decode forward through each key-frame
-  interval taking the frames nearest the thumbnail times, replacing the key frames.
-
-## Bugs
-
-### Variable-frame-rate files snap to their nominal rate
-
-- **Where:** `App::snapClip`, `clipGridAt`: a selection edge snaps to the grid of the
-  file's nominal frame rate (`MF_MT_FRAME_RATE`).
-- **Symptom:** in a variable-frame-rate phone video, the grid drifts from the real frame
-  times, so an edge may sit inside a frame rather than at its start. Playback and export
-  are unaffected (they use the real frame times); only where a cut lands is approximate.
-- **Proper fix:** snap to the real frame times near the edge — the reader can report
-  the start of the frame covering a time (`frameAt(t)->pts`).

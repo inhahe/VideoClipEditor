@@ -21,6 +21,7 @@ struct Options {
     int videoKbps = 10000;
     int audioKbps = 192;                  // AAC takes 96, 128, 160 or 192
     bool audio = true;                    // write a sound track
+    int keyframeSpacing = 0;              // frames between key frames; 0: the encoder's choice
 };
 
 // A sensible bit rate for a picture of this size and rate at `quality` 0 (small

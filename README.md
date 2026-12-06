@@ -23,7 +23,9 @@ same way, with pictures.
   cropping, cutting and muting change that list, never the file. Projects keep
   references to your files, not copies, so they stay small.
 - **Phone videos and photos the right way up.** A video recorded with the phone
-  sideways plays upright, and a photo's EXIF orientation is honoured.
+  sideways plays upright, and a photo's EXIF orientation is honoured. A phone's
+  variable frame rate is kept as recorded: every frame plays, is stepped through and is
+  cut at its own time.
 - **Sound in step with the pictures.** MP4 and MOV files' edit lists — which say where
   each track really starts, and which Windows' own reader ignores — are read, so the
   sound neither leads nor trails the pictures.

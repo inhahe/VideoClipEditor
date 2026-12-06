@@ -28,12 +28,21 @@ struct SourceMedia {
     bool audioDone = false;          // the sound has been read (or there is none)
 
     // Pictures for filmstrips, in time order, each with the time it shows at (pts,
-    // source hns). Key frames, so they are as dense as the file's key frames allow.
+    // source hns). Key frames first, which are as dense as the file's key frames
+    // allow; replaced by exact ones where those are sparse and a file is short enough
+    // to decode whole for them.
     std::vector<media::FramePtr> thumbs;
     bool thumbsDone = false;
 
+    // Where each video frame starts, in source frames, sorted (media::frameTimes). Empty
+    // for sound and stills, and until it has been read.
+    std::vector<int64_t> frameStarts;
+
     // The thumbnail nearest to source frame `f`, or null if there is none yet.
     const media::Frame* thumbAt(int64_t f) const;
+    // The frame showing at source frame `f`: where it starts and where the next one
+    // does. False without an index.
+    bool frameEdges(int64_t f, int64_t& start, int64_t& next) const;
 };
 
 // Reads sources in the background, one at a time on a worker thread, in the order
@@ -78,8 +87,11 @@ private:
         bool hasAudio = false;            // carries the sound (null if there is none)
         AudioBufferPtr audio;
         PeakCachePtr peaks;
-        std::vector<media::FramePtr> thumbs;   // more thumbnails, appended
+        std::vector<media::FramePtr> thumbs;   // more thumbnails, appended...
+        bool replaceThumbs = false;            // ...or all of them, in place of what there was
         bool thumbsDone = false;
+        bool hasFrameStarts = false;           // carries the frame index
+        std::vector<int64_t> frameStarts;
     };
     void run();
     void work(const Job& job);

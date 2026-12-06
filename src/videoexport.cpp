@@ -53,6 +53,7 @@ struct VideoWriter::Impl {
         MFSetAttributeRatio(vo.Get(), MF_MT_FRAME_RATE, (UINT32)o.fpsNum, (UINT32)o.fpsDen);
         MFSetAttributeRatio(vo.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         if (profile) vo->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        if (o.keyframeSpacing > 0) vo->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, (UINT32)o.keyframeSpacing);
         if (FAILED(w->AddStream(vo.Get(), &vs))) {
             if (err) *err = L"Windows' H.264 encoder won't take this size or frame rate.";
             return false;
