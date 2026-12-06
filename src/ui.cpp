@@ -256,6 +256,7 @@ struct App {
     std::shared_ptr<TimelineSource> armedTimeline;
     std::shared_ptr<TimelineSource> armedPreview;
     int armedPreviewClipId = -1;
+    uint64_t armedPreviewFp = 0;   // previewSoundFp of the clip when it was armed
 
     // What the viewer was last told to show (updateViewer), and the pictures it is
     // shown from, rebuilt when what they are made of changes.
@@ -2060,8 +2061,11 @@ struct App {
         st.clipId = previewClipId; st.isSel = previewIsSel;
         st.begin = previewBegin;   st.end = previewEnd;
         st.playing = engine.isPlaying(); st.paused = engine.isPaused();
-        // An edit since (afterEdit) leaves nothing armed to resume: play it afresh.
-        st.seekPending = previewSeekPending || !armedPreview || armedPreviewClipId != clipId;
+        // An edit since (afterEdit) leaves nothing armed to resume: play it afresh. So
+        // does sound read since it was armed: resumed, it would stay silent.
+        const Clip* pc = doc.project().findClip(clipId);
+        st.seekPending = previewSeekPending || !armedPreview || armedPreviewClipId != clipId ||
+                         (pc && previewSoundFp(*pc) != armedPreviewFp);
         st.timeline = timelinePlaying;
 
         transport::Press pr;
@@ -2134,11 +2138,36 @@ struct App {
         previewClipId = clipId; previewIsSel = sel;
         previewBegin = begin; previewEnd = end;
         previewCursor = startFrame; previewSeekPending = false;
-        armedPreview = std::make_shared<TimelineSource>(segmentsFor(plan::clipAudio(*c, doc.lookup(), c->gain)), end);
-        armedPreviewClipId = clipId;
-        engine.play(armedPreview, startFrame);
+        armPreview(*c, startFrame);
         viewerJumped = true;
         refresh();
+    }
+    // Play clip `c`'s sound from `startFrame` to previewEnd: a source made now, with
+    // whatever of its files' sound has been read.
+    void armPreview(const Clip& c, int64_t startFrame) {
+        armedPreview = std::make_shared<TimelineSource>(segmentsFor(plan::clipAudio(c, doc.lookup(), c.gain)), previewEnd);
+        armedPreviewClipId = c.id;
+        armedPreviewFp = previewSoundFp(c);
+        engine.play(armedPreview, startFrame);
+    }
+    // Which of clip `c`'s files' sound has been read: a preview armed before some of
+    // it was is silent there (segmentsFor), and is made again once it is.
+    uint64_t previewSoundFp(const Clip& c) const {
+        uint64_t h = 1469598103934665603ull;                 // FNV-1a, 64-bit
+        for (const Segment& s : c.segments) {
+            const SourceMedia* m = mediaOf(s.sourceId);
+            const uint64_t v = m && m->audio ? (uint64_t)(uintptr_t)m->audio.get() : 0;
+            for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; }
+        }
+        return h;
+    }
+    // A playing preview armed before its sound was read is heard from where it is
+    // once it has been (the timeline's counterpart is syncTimelineSource).
+    void syncPreviewSource() {
+        if (timelinePlaying || !engine.isPlaying() || !armedPreview || previewClipId != armedPreviewClipId) return;
+        const Clip* c = doc.project().findClip(previewClipId);
+        if (!c || previewSoundFp(*c) == armedPreviewFp) return;
+        armPreview(*c, engine.position());
     }
     void playSelection() { if (hasSel()) startPreview(selClipId, selStart, true); }
 
@@ -4421,6 +4450,7 @@ struct App {
         if (playing) {
             const uint64_t fp = timelinePlaying ? timelineFingerprint() : 0;
             syncTimelineSource(fp);
+            syncPreviewSource();
             syncPlaybackGains(fp);
             if (timelinePlaying) { playheadFrame = engine.position(); followPlayheadIfPlaying(); }
             else if (previewClipId >= 0) previewCursor = engine.position();

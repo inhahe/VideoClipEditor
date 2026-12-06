@@ -1319,6 +1319,14 @@ matches — after an arrangement change segment *i* may no longer be the walk's 
 and the re-arm builds them fresh anyway. The preview's `TimelineSource` gets its
 clip's volume the same way (`armedPreview`, for the clip it was armed for).
 
+A clip played before its files' sound has been read is armed with no sound there
+(`segmentsFor` leaves those segments silent). `armPreview` records which of the clip's
+files' sound it had (`previewSoundFp`, over the buffer pointers); while it plays,
+`syncPreviewSource` re-arms it at the engine's position once that changes, and a
+paused one that would resume stale is restarted from its cursor instead
+(`togglePreview` counts it as a pending seek). The picture isn't disturbed: the re-arm
+touches only the sound.
+
 Two places consult it:
 
 - **`playAll`** pauses a running arrangement unconditionally (Space must always
