@@ -1268,12 +1268,11 @@ struct App {
         }
         const plan::VideoSpan* s = plan::at(pic->spans, v.t);
         if (!s) return L"";
-        const std::wstring why = player.problem(s->sourceId);
-        if (!why.empty()) {
-            const Source* so = sourceOf(s->sourceId);
-            return (so ? std::wstring(PathFindFileNameW(so->path.c_str())) : std::wstring(L"The file")) +
-                   L" can't be shown: " + why;
-        }
+        auto path = pic->paths.find(s->sourceId);
+        if (path == pic->paths.end()) return L"";
+        const std::wstring why = player.problem(s->sourceId, path->second);
+        if (!why.empty())
+            return std::wstring(PathFindFileNameW(path->second.c_str())) + L" can't be shown: " + why;
         return L"";
     }
 
@@ -2301,18 +2300,22 @@ struct App {
             ids = missingSources(*c);
         }
         for (int id : ids) {
-            const Source* so = doc.findSource(id);
-            if (!so) continue;
-            const std::wstring was = so->path;
+            std::wstring was;
+            if (const Source* so = doc.findSource(id)) was = so->path;
+            else continue;
             MessageBoxW(hwnd, (L"Where is “" + std::wstring(PathFindFileNameW(was.c_str())) +
                                L"” now?\n\nIt was at:\n" + was).c_str(), L"Locate media", MB_ICONINFORMATION);
             const std::vector<std::wstring> picked = dlg::openMediaFiles(hwnd);
-            if (picked.empty()) return;
+            if (picked.empty()) break;   // the ones already found still take effect
             const media::Info in = media::probe(picked[0]);
             if (!in.ok) {
                 MessageBoxW(hwnd, (picked[0] + L":\n" + in.error).c_str(), L"Locate media", MB_ICONWARNING);
                 continue;
             }
+            // Found again by id: the dialogs above ran this window's messages, and the
+            // sources may have changed under them.
+            const Source* so = doc.findSource(id);
+            if (!so) continue;
             Source s = *so;
             s.path = picked[0];
             s.hasVideo = in.hasVideo; s.hasAudio = in.hasAudio; s.still = in.still;
@@ -2321,6 +2324,7 @@ struct App {
             fileStamp(s.path, s.fileTime, s.fileSize);
             doc.relinkSource(id, s);
             if (const Source* now = doc.findSource(id)) store.request(*now, true);
+            player.reload(id);   // even at the path it had: a file put back
         }
         stopAll();
         viewerJumped = true;
@@ -2374,6 +2378,7 @@ struct App {
         // What was read of the old project's files, and the pictures made from them,
         // are keyed by its source ids -- which start at 1 in every project.
         store.clear();
+        player.forgetAll();
         timelinePic.reset(); clipPic.reset(); shownPic.reset();
         timelinePicFp = clipPicFp = 0; clipPicId = -1;
         viewerJumped = true;
@@ -4039,6 +4044,9 @@ struct App {
         POINT sp = p; ClientToScreen(hwnd, &sp);
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD, sp.x, sp.y, 0, hwnd, nullptr);
         DestroyMenu(m);
+        // Found again: the menu ran this window's messages, and `t` points into a vector.
+        t = doc.project().findTrack(trackId);
+        if (!t) return;
         const bool hidden = t->hidden, muted = t->muted;   // `t` may dangle past an edit
         if (cmd == IDM_TRK_HIDE) { doc.setTrackHidden(trackId, !hidden); viewerJumped = true; refresh(); }
         else if (cmd == IDM_TRK_MUTE) { doc.setTrackMuted(trackId, !muted); refresh(); }

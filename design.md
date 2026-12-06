@@ -654,18 +654,31 @@ the player follows the clock by itself, through `frameFor(t)`.
 **Playing**, the worker decodes ahead of the playhead — six frames, half a second at
 most — into a queue of `{start, end, frame}`; `frameFor(t)` drops what has passed and
 returns the frame for t. If it falls behind (the sound has moved past what is queued)
-it skips to the sound. The clock is the engine's *heard* position, the same one the
+it skips to the sound. A decoder slower than the video — 4K at 60 fps in software —
+drops frames rather than freezing: a frame decoded for an empty queue is queued even
+though the clock passed it during the decode, and `frameFor` shows the last frame whose
+time has passed until a newer one is out (it is still the newest picture there is).
+Both halves are needed; without either, once the queue ran dry every frame was
+discarded as late and the picture stayed on the last one while the sound played on.
+The selftest makes such a decoder by running the clock at 1000 times the speed of its
+small test video and asking continually. The clock is the engine's *heard* position, the same one the
 playhead uses, so the pictures follow what is heard rather than what was rendered.
 **Paused or scrubbing**, it decodes the one frame asked for: first the key frame
 (`keyFrameAt`, quick) when the exact frame is a seek away, posted at once, then the
 exact one. A newer request in between drops the older one, so scrubbing shows key
 frames as fast as they decode and the exact frame where it stops.
 
-Readers are kept per source, the six least recently used open. They decode to fit the
-viewer's picture area, and a new size reopens them — so the window tells the player a
-new size only once a resize has settled (`kBoxTimer`, 300 ms after the last change). A
-file that won't open is remembered with the reason (`problem()`), which the viewer
-says instead of showing black without a word. At the very end of what is shown (where
+Readers are kept per source and path, the six least recently used open. A source id
+names a file only within a project — another project's source 1 is another file — and
+a located source keeps its id with a new path, so a reader is found by both, and so is
+a file that wouldn't open (`problem(id, path)`, the reason, which the viewer says
+instead of showing black without a word). Locate also calls `reload(id)`, which closes
+the source's reader and forgets its problem: the file may have been put back where it
+was. Another project calls `forgetAll()`, which closes every file at once (the worker
+wakes for it even with nothing to show), so the old project's files aren't left open.
+Readers decode to fit the viewer's picture area, and a new size reopens them — so the
+window tells the player a new size only once a resize has settled (`kBoxTimer`, 300 ms
+after the last change). At the very end of what is shown (where
 a played-out timeline rests) the last frame stays up.
 
 **Its controls**: a scrub bar under the picture (the whole of what is shown, its

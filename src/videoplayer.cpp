@@ -66,9 +66,14 @@ media::FramePtr VideoPlayer::frameFor(int64_t t, bool* exact) {
     bool wake = false;
     std::lock_guard<std::mutex> lk(mtx_);
     if (playing_ && t != target_) { target_ = t; wake = true; }
-    // Frames whose time has passed make room for more.
+    // Frames whose time has passed make room for more. The last of them is still the
+    // newest picture there is, so it shows until the next is out: a decoder slower
+    // than the video drops frames rather than freezing on the one shown before.
     while (queue_.size() > 1 && queue_[1].start <= t) { queue_.pop_front(); wake = true; }
-    if (!queue_.empty() && queue_.front().end <= t && playing_) { queue_.pop_front(); wake = true; }
+    if (!queue_.empty() && queue_.front().end <= t && playing_) {
+        lastShown_ = queue_.front().frame;
+        queue_.pop_front(); wake = true;
+    }
     bool ok = false;
     if (!queue_.empty() && queue_.front().start <= t && t < queue_.front().end) {
         lastShown_ = queue_.front().frame;
@@ -79,10 +84,46 @@ media::FramePtr VideoPlayer::frameFor(int64_t t, bool* exact) {
     return lastShown_;
 }
 
-std::wstring VideoPlayer::problem(int sourceId) const {
+std::wstring VideoPlayer::problem(int sourceId, const std::wstring& path) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = problems_.find(sourceId);
-    return it == problems_.end() ? std::wstring() : it->second;
+    return it == problems_.end() || it->second.path != path ? std::wstring() : it->second.why;
+}
+
+void VideoPlayer::reload(int sourceId) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        forget_.insert(sourceId);
+        problems_.erase(sourceId);
+        ++request_;
+        queue_.clear();
+    }
+    cv_.notify_all();
+}
+
+void VideoPlayer::forgetAll() {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        forgetAll_ = true;
+        forget_.clear();
+        problems_.clear();
+        ++request_;
+        queue_.clear();
+    }
+    cv_.notify_all();
+}
+
+void VideoPlayer::dropForgotten() {
+    std::set<int> ids;
+    bool all;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ids.swap(forget_);
+        all = forgetAll_;
+        forgetAll_ = false;
+    }
+    if (all) { readers_.clear(); return; }
+    std::erase_if(readers_, [&](const Open& o) { return ids.count(o.sourceId) != 0; });
 }
 
 media::Reader* VideoPlayer::reader(int sourceId, const std::wstring& path) {
@@ -94,6 +135,7 @@ media::Reader* VideoPlayer::reader(int sourceId, const std::wstring& path) {
     if (box != readersBox_) { readers_.clear(); readersBox_ = box; }
     for (auto it = readers_.begin(); it != readers_.end(); ++it) {
         if (it->sourceId != sourceId) continue;
+        if (it->path != path) { readers_.erase(it); break; }   // the id names another file now
         Open o = std::move(*it);
         readers_.erase(it);
         readers_.push_back(std::move(o));   // most recently used at the back
@@ -105,12 +147,13 @@ media::Reader* VideoPlayer::reader(int sourceId, const std::wstring& path) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (ok) problems_.erase(sourceId);
-        else problems_[sourceId] = err;
+        else problems_[sourceId] = { path, err };
     }
     // A file that won't open is remembered as such (a null reader) until the box
-    // changes or it is asked for afresh, rather than tried again every frame.
+    // changes, its source is reloaded or names another path, or it is pushed out by
+    // others -- rather than tried again every frame.
     if (readers_.size() >= kMaxOpen) readers_.pop_front();
-    readers_.push_back({ sourceId, ok ? std::move(rd) : nullptr });
+    readers_.push_back({ sourceId, path, ok ? std::move(rd) : nullptr });
     return readers_.back().rd.get();
 }
 
@@ -162,10 +205,12 @@ void VideoPlayer::run() {
         int64_t t = 0, cursor = 0;
         bool playing = false;
         uint64_t req = 0;
+        bool forgotten;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             auto needsWork = [&] {
-                if (quit_ || !pic_) return quit_;
+                if (quit_ || forgetAll_ || !forget_.empty()) return true;
+                if (!pic_) return false;
                 if (!playing_) return stillDone != request_;
                 if (queue_.size() >= kAheadFrames) return false;
                 const int64_t from = queue_.empty() ? target_ : queue_.back().end;
@@ -173,11 +218,16 @@ void VideoPlayer::run() {
             };
             cv_.wait(lk, needsWork);
             if (quit_) break;
+            forgotten = forgetAll_ || !forget_.empty();
             pic = pic_; t = target_; playing = playing_; req = request_;
             cursor = queue_.empty() ? t : queue_.back().end;
             // Fallen behind the sound: skip to where it is.
             if (playing && cursor < t) { queue_.clear(); cursor = t; }
         }
+        // Files let go of at once, not when next something is shown: another project
+        // may show nothing, and the old one's files would stay open.
+        if (forgotten) { dropForgotten(); continue; }
+        if (!pic) continue;
         if (!playing) {
             // The key frame first when the exact one is a seek and a decode away, so
             // scrubbing shows something at once; then the exact frame.
@@ -211,9 +261,10 @@ void VideoPlayer::run() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (request_ != req) continue;         // something else is shown now
-            const int64_t expect = queue_.empty() ? target_ : queue_.back().end;
-            if (cursor != expect && !(queue_.empty() && cursor >= target_)) continue;
+            // Decoded for an empty queue, it is queued even if the clock passed it
+            // meanwhile: it is the newest picture there is (frameFor shows it).
             first = queue_.empty();
+            if (!first && cursor != queue_.back().end) continue;   // the queue moved on without it
             queue_.push_back(o);
         }
         if (first && notify_) PostMessageW(notify_, msg_, 0, 0);

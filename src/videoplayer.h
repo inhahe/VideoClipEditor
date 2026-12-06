@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -52,9 +53,17 @@ public:
     // there, or nothing decoded yet). `exact` says whether it is the frame for `t`.
     media::FramePtr frameFor(int64_t t, bool* exact = nullptr);
 
-    // Files that couldn't be opened for pictures, by source id, with why: the
-    // viewer says so instead of showing black without a word.
-    std::wstring problem(int sourceId) const;
+    // Why source `sourceId` at `path` couldn't be opened for pictures, if it couldn't:
+    // the viewer says so instead of showing black without a word. Empty if it opened,
+    // or hasn't been tried at that path.
+    std::wstring problem(int sourceId, const std::wstring& path) const;
+
+    // Open source `sourceId` afresh when it is next shown: its file was located, maybe
+    // at the path it had (a file put back). What is shown is decoded again.
+    void reload(int sourceId);
+    // Close every file and forget why any couldn't be opened: another project, whose
+    // source ids are its own.
+    void forgetAll();
 
 private:
     struct Out {
@@ -65,7 +74,12 @@ private:
     void run();
     // Decode what shows at `t` of `pic`; `quick` takes the key frame instead.
     Out produce(const Picture& pic, int64_t t, bool quick);
+    // The open reader for source `sourceId` at `path`, opening it if need be; null if
+    // it won't open (remembered, with why, in problems_).
     media::Reader* reader(int sourceId, const std::wstring& path);
+    // Close the readers reload() and forgetAll() asked to (worker only, before it
+    // decodes anything).
+    void dropForgotten();
 
     HWND notify_ = nullptr;
     UINT msg_ = 0;
@@ -80,13 +94,17 @@ private:
     int boxW_ = 1280, boxH_ = 720;
     uint64_t boxGen_ = 0;
     std::deque<Out> queue_;          // decoded, in time order, for what is shown now
-    uint64_t queueFor_ = 0;          // the request the queue was decoded for
     media::FramePtr lastShown_;
-    std::map<int, std::wstring> problems_;
+    struct Problem { std::wstring path, why; };
+    std::map<int, Problem> problems_;   // by source id: the path that wouldn't open, and why
+    std::set<int> forget_;              // source ids whose readers are to be closed (reload)
+    bool forgetAll_ = false;            // every reader is to be closed (forgetAll)
     std::thread thread_;
 
-    // The worker's own: open files, least recently used first.
-    struct Open { int sourceId; std::unique_ptr<media::Reader> rd; };
+    // The worker's own: open files, least recently used first. A source id names a
+    // file only within a project, and a located source keeps its id, so a reader is
+    // found by both.
+    struct Open { int sourceId; std::wstring path; std::unique_ptr<media::Reader> rd; };
     std::deque<Open> readers_;
     uint64_t readersBox_ = 0;
 };

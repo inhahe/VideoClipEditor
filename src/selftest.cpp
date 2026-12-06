@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <thread>
 
 // This process's audio session on the default output device -- the default session,
 // which the engine's stream joins: its peak meter, which shows what the process
@@ -995,7 +996,72 @@ int runSelfTest() {
         Sleep(300);
         bool ex = false;
         check(!vp.frameFor(100, &ex) && ex, L"player: where nothing shows, it is black");
+
+        // What the worker answers for `t`, once it has: a frame, or null for black.
+        auto settle = [&](int64_t t) -> media::FramePtr {
+            for (int i = 0; i < 200; ++i) {
+                bool exact = false;
+                media::FramePtr f = vp.frameFor(t, &exact);
+                if (exact) return f;
+                Sleep(20);
+            }
+            return nullptr;
+        };
+        // A source id names a file only within a project (another project's source 1
+        // is another file), and a located source keeps its id: the file kept open for
+        // an id is the one at its path.
+        const std::wstring gone = dir + L"\\_selftest_put_back.mp4";
+        DeleteFileW(gone.c_str());
+        auto moved = std::make_shared<VideoPlayer::Picture>(*pic);
+        moved->paths[1] = gone;
+        vp.show(moved, tb::gridStart(12, 30, 1), false);
+        const media::FramePtr fa = settle(tb::gridStart(12, 30, 1));
+        check(!fa && !vp.problem(1, gone).empty() && vp.problem(1, vid).empty(),
+              L"player: a source id that names another file now opens that file",
+              fa ? L"showed the old file's frame " + std::to_wstring(readIndex(*fa, VW)) : L"");
+        // A file put back where it was: still remembered as missing until its source is
+        // reloaded (Locate), and then it shows. (Source 2 has only ever been this path.)
+        auto lost = std::make_shared<VideoPlayer::Picture>(*pic);
+        lost->spans[0].sourceId = 2;
+        lost->paths.clear(); lost->paths[2] = gone;
+        vp.show(lost, tb::gridStart(20, 30, 1), false);
+        const media::FramePtr fl = settle(tb::gridStart(20, 30, 1));
+        CopyFileW(vid.c_str(), gone.c_str(), FALSE);
+        vp.show(lost, tb::gridStart(25, 30, 1), false);
+        const media::FramePtr fk = settle(tb::gridStart(25, 30, 1));
+        vp.reload(2);
+        vp.show(lost, tb::gridStart(30, 30, 1), false);
+        const media::FramePtr fb = settle(tb::gridStart(30, 30, 1));
+        check(!fl && !fk && fb && readIndex(*fb, VW) == 30 && vp.problem(2, gone).empty(),
+              L"player: a file put back where it was shows once its source is reloaded, not before");
+
+        // A decoder slower than the video: the clock runs at 1000 times its speed --
+        // this small test video decodes at thousands of frames a second -- so every
+        // frame wanted is a decode away and the clock moves on during each (it is asked
+        // continually). A frame decoded late still shows, so the pictures move on --
+        // frames dropped -- rather than freezing on the last one in time.
+        auto loop = std::make_shared<VideoPlayer::Picture>();
+        for (int k = 0; k < 600; ++k) {
+            plan::VideoSpan s2 = sp; s2.start = k * 3 * kRate; s2.end = (k + 1) * 3 * kRate;
+            loop->spans.push_back(s2);
+        }
+        loop->paths[1] = vid; loop->length = 1800 * kRate;
+        vp.show(loop, 0, true);
+        const auto t0 = std::chrono::steady_clock::now();
+        media::FramePtr prev = vp.frameFor(0);
+        int changes = 0, calls = 0;
+        for (;;) {
+            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (el > 1.5) break;
+            media::FramePtr f = vp.frameFor((int64_t)(el * 1000 * kRate));
+            ++calls;
+            if (f && (!prev || readIndex(*f, VW) != readIndex(*prev, VW))) { ++changes; prev = f; }
+            std::this_thread::yield();
+        }
+        check(changes >= 10, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
+              std::to_wstring(changes) + L" pictures in 1.5 s at 1000x, " + std::to_wstring(calls) + L" asks");
         vp.stop();
+        DeleteFileW(gone.c_str());
     }
     DeleteFileW(vid.c_str());
     DeleteFileW(png.c_str());
