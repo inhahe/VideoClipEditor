@@ -739,6 +739,38 @@ int runSelfTest() {
             }
             check(wrong == 0, L"video: a variable frame rate decodes every frame, at its own time",
                   std::to_wstring(wrong) + L" wrong");
+            // Each frame shows until the next starts, and the last to the end; played,
+            // the picture moves on frame by frame (a phone's variable-rate MP4, whose
+            // stored durations are the gaps: see the AVI below for ones that fall short).
+            int bad = 0;
+            for (size_t k = 0; k < starts.size(); ++k) {
+                media::FramePtr f = rd.frameAt(starts[k] + 1000);
+                const int64_t until = rd.shownUntil();
+                const bool ok = k + 1 < starts.size() ? std::llabs(until - starts[k + 1]) <= 2 : until == INT64_MAX;
+                if (!f || !ok) ++bad;
+            }
+            check(bad == 0, L"video: a variable frame rate's frames each show until the next starts",
+                  std::to_wstring(bad) + L" wrong");
+            VideoPlayer vp;
+            vp.start(nullptr, 0);
+            vp.setBox(VW, VH);
+            auto vfrPic = std::make_shared<VideoPlayer::Picture>();
+            plan::VideoSpan whole; whole.start = 0; whole.end = tb::fromHns(starts.back() + 400000);
+            whole.sourceId = 1; whole.srcAt = 0;
+            vfrPic->spans = { whole }; vfrPic->paths[1] = vfr; vfrPic->length = whole.end;
+            vp.show(vfrPic, 0, true);
+            std::set<int> seen;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (;;) {
+                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (el > 1.2) break;
+                bool exact = false;
+                if (media::FramePtr f = vp.frameFor((int64_t)(el * kRate), &exact); f && exact) seen.insert(readIndex(*f, VW));
+                Sleep(4);
+            }
+            vp.stop();
+            check(seen.size() >= 20, L"player: playing a variable frame rate, the picture moves on frame by frame",
+                  std::to_wstring(seen.size()) + L" of 30 frames shown");
 
         } else check(false, L"frame times: the test video re-timed to a variable frame rate");
         {
@@ -996,9 +1028,7 @@ int runSelfTest() {
         };
         const std::string earlier = "an earlier export";
         put(job.path, earlier);
-        // The name the export writes under, taken before it runs: asked after, it would
-        // be the next free one past anything left behind.
-        const std::wstring tmpVideo = mfio::tempBeside(job.path);
+        const std::wstring tmpVideo = folders::scratchBeside(job.path, L"exporting");
         stop = true;
         const bool again = vexport::render(job, &stop, nullptr, &err);
         check(!again && contents(job.path) == earlier &&
@@ -1009,32 +1039,42 @@ int runSelfTest() {
         const bool replaced = vexport::render(job, &stop, nullptr, &err);
         check(replaced && media::probe(job.path).hasVideo && GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: finished, it replaces the earlier file and leaves nothing beside it", err);
-        // A file already where the export would write meanwhile -- the work of an
-        // export whose move failed, or the user's -- is passed over, and left alone.
-        const std::string theirs = "someone's file";
-        put(tmpVideo, theirs);
-        const std::wstring tmpNext = mfio::tempBeside(job.path);
+        // A scratch file a crashed export left is the export's own: the next one
+        // overwrites it, and leaves nothing there.
+        put(tmpVideo, "half an export");
         err.clear();
-        const bool past = vexport::render(job, &stop, nullptr, &err);
-        check(past && tmpNext != tmpVideo && contents(tmpVideo) == theirs &&
-              GetFileAttributesW(tmpNext.c_str()) == INVALID_FILE_ATTRIBUTES,
-              L"export: a file where it would write meanwhile is passed over, and left as it was",
-              std::wstring(PathFindFileNameW(tmpNext.c_str())));
-        DeleteFileW(tmpVideo.c_str());
+        const bool reclaimed = vexport::render(job, &stop, nullptr, &err);
+        check(reclaimed && GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: what a crashed export left in its scratch file is reclaimed by the next", err);
+        // The file to replace open elsewhere (a player): the finished export is kept
+        // under a name of its own, which the message names -- not left in the scratch
+        // file the next export overwrites.
+        const std::wstring kept = dir + L"\\_selftest_export (new).mp4";
+        DeleteFileW(kept.c_str());
+        HANDLE held = CreateFileW(job.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        err.clear();
+        const bool movedOk = vexport::render(job, &stop, nullptr, &err);
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        check(held != INVALID_HANDLE_VALUE && !movedOk && media::probe(kept).hasVideo &&
+              err.find(L"_selftest_export (new).mp4") != std::wstring::npos &&
+              GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: where the file can't be replaced, the work is kept under a name of its own", err);
+        DeleteFileW(kept.c_str());
         DeleteFileW(job.path.c_str());
         const std::wstring wavOut = dir + L"\\_selftest_export.wav";
         put(wavOut, earlier);
         mfio::ExportOptions wo; wo.sampleRate = kRate; wo.channels = 2; wo.format = mfio::ExportFormat::WAV;
         wo.bitsPerSample = 16;
         err.clear();
-        const std::wstring tmpWav = mfio::tempBeside(wavOut);
+        const std::wstring tmpWav = folders::scratchBeside(wavOut, L"exporting");
         const bool wavOk = snd && mfio::encodeFile(wavOut, *snd, wo, &err);
         check(wavOk && contents(wavOut).compare(0, 4, "RIFF") == 0 &&
               GetFileAttributesW(tmpWav.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: a sound export replaces the earlier file the same way", err);
         DeleteFileW(wavOut.c_str());
-        check(mfio::tempBeside(L"C:\\a\\b.c.mp4") == L"C:\\a\\b.c.exporting.mp4" &&
-              mfio::tempBeside(L"C:\\a\\b") == L"C:\\a\\b.exporting",
+        check(folders::scratchBeside(L"C:\\a\\b.c.mp4", L"exporting") == L"C:\\a\\b.c.exporting.mp4" &&
+              folders::scratchBeside(L"C:\\a\\b", L"exporting") == L"C:\\a\\b.exporting" &&
+              folders::scratchBeside(L"C:\\a.d\\b", L"exporting") == L"C:\\a.d\\b.exporting",
               L"export: the file is written beside its place under the same extension");
         check(vexport::suggestedKbps(1920, 1080, 30, 1, 1) == 7500 && vexport::suggestedKbps(320, 240, 30, 1, 0) == 1000,
               L"export: the suggested bit rates", std::to_wstring(vexport::suggestedKbps(1920, 1080, 30, 1, 1)));
@@ -1310,11 +1350,12 @@ int runSelfTest() {
         Source lost; lost.id = 68; lost.path = dir + L"\\_selftest_not_there.mp4";
         store.request(lost);
         bool known = false, firstThumbs = true;
-        for (int i = 0; i < 2000 && !known; ++i) {
-            store.drain();
+        const auto askedAt = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - askedAt < std::chrono::seconds(20)) {   // no Sleep: it could
+            store.drain();                                                              // oversleep the gap
             const SourceMedia* lm = store.get(68), * first = store.get(60);
             if (lm && lm->picturesChecked) { known = lm->picturesFailed; firstThumbs = first && first->thumbsDone; break; }
-            Sleep(2);
+            std::this_thread::yield();
         }
         check(known && !firstThumbs, L"loader: every file's pictures are checked before any thumbnails are made");
 
@@ -3187,12 +3228,16 @@ int runSelfTest() {
                                    i2 = launch::fileIdentity(f2);
         check(folders::samePath(f1, upper) && !folders::samePath(f1, f2) &&
               folders::samePath(dir + L"\\_nothing_here.mp4", dir + L"\\.\\_NOTHING_here.mp4") &&
-              !folders::onLocalDrive(L"\\\\server\\share\\a.mp4") && !folders::onLocalDrive(L"a.mp4") &&
-              folders::onLocalDrive(f1) &&
               (!linked || (i1.known && il.known && launch::sameFile(f1, i1, ln, il))) &&
               !(i1.known && i2.known && launch::sameFile(f1, i1, f2, i2)),
-              L"folders: one path however written; a share isn't a local drive; a hard link is the same file",
+              L"folders: one path however written; a hard link is the same file",
               linked ? L"" : L"(no hard link on this drive)");
+        // Identities asked with a time limit: answered in time here, and in order.
+        const std::vector<launch::FileIdentity> within = launch::fileIdentitiesWithin({ f1, f2, ln }, 3000);
+        check(within.size() == 3 && within[0].known && within[1].known &&
+              launch::sameFile(f1, within[0], f1, i1) && !launch::sameFile(f1, within[0], f2, within[1]) &&
+              (!linked || launch::sameFile(f1, within[0], ln, within[2])),
+              L"folders: file identities asked with a time limit come back, in order");
         DeleteFileW(ln.c_str()); DeleteFileW(f1.c_str()); DeleteFileW(f2.c_str());
     }
 

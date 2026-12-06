@@ -28,6 +28,24 @@ inline std::wstring parentOf(const std::wstring& path) {
     return path.substr(0, s);
 }
 
+// Files are replaced by way of a scratch file beside them, moved into place once
+// complete, so a write that fails part way leaves whatever was at the path as it was.
+// The scratch file for `path`: its name with "." + `what` before the extension (which a
+// writer may tell the format by). It is the writer's own and is overwritten -- what a
+// crash left there is reclaimed by the next write; work that is finished but couldn't
+// be moved into place is given a name of its own instead (mfio::finishExport).
+inline std::wstring scratchBeside(const std::wstring& path, const wchar_t* what) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t dot = path.find_last_of(L'.');
+    const size_t at = dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash + 1) ? dot : path.size();
+    return path.substr(0, at) + L"." + what + path.substr(at);
+}
+// Move the finished `scratch` to `path`, replacing what is there. False if it can't be
+// (the file at `path` open in another program, say); `scratch` is then as it was.
+inline bool moveIntoPlace(const std::wstring& scratch, const std::wstring& path) {
+    return MoveFileExW(scratch.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
 // Whether `a` and `b` are one path: the same full path (GetFullPathName: "." and ".."
 // resolved, separators made one kind), case aside. Touches no file.
 inline bool samePath(const std::wstring& a, const std::wstring& b) {
@@ -37,16 +55,6 @@ inline bool samePath(const std::wstring& a, const std::wstring& b) {
         return n > 0 && n < 2048 ? std::wstring(buf, n) : p;
     };
     return CompareStringOrdinal(full(a).c_str(), -1, full(b).c_str(), -1, TRUE) == CSTR_EQUAL;
-}
-
-// Whether `path` is on a drive of this machine -- not a share, which may have gone
-// away: anything that opens a file there can wait out the network. Asks only the
-// drive's type, never the file.
-inline bool onLocalDrive(const std::wstring& path) {
-    if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return false;   // UNC, relative
-    const wchar_t root[] = { path[0], L':', L'\\', 0 };
-    const UINT t = GetDriveTypeW(root);
-    return t == DRIVE_FIXED || t == DRIVE_REMOVABLE || t == DRIVE_RAMDISK;
 }
 
 // `dir` if it is a folder that exists, else the nearest folder above it that does --

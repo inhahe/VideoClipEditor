@@ -812,23 +812,27 @@ video whose pictures can't be decoded is no reason to refuse its sound. The expo
 it.
 
 **Files are replaced only when the new one is complete.** `VideoWriter` and
-`mfio::encodeFile` write beside the destination (`mfio::tempBeside`: the name with
-`.exporting` before the extension, which the sound encoder tells the format by, numbered
-past any file of that name already there — the work of an export whose move failed, or a
-file of the user's, is never deleted) and move the finished file into place
-(`moveIntoPlace`, `MoveFileEx` replacing). A cancel or a failure deletes only what it
-wrote. If the move itself fails (the old file open in a player),
-the message names the file the work is in. The WAV writer checks every write, so a full
+`mfio::encodeFile` write to a scratch file beside the destination
+(`folders::scratchBeside`: the name with `.exporting` before the extension, which the
+sound encoder tells the format by) and move the finished file into place
+(`folders::moveIntoPlace`, `MoveFileEx` replacing). A cancel or a failure deletes only the
+scratch file. The scratch file is the export's own and overwritten, so what a crash left
+there is reclaimed by the next export; finished work is never left in it: where the
+destination can't be replaced (open in a player), `mfio::finishExport` moves it to a name
+of its own — "name (new)", numbered past any there — and the message names that. The WAV writer checks every write, so a full
 disk fails rather than leaving a short file that would be moved into place.
 
 **An export never writes over the project's own files.** The default name for a
 clip's export is the clip's name in its file's folder — for a clip named after its
 file, the file itself. The default names are made fresh (`freshName`: "name (2)" and
 on, past any file already there), and a destination that is one of the project's
-sources — by path (`folders::samePath`: full paths, case aside), or, both on this
-machine's drives (`folders::onLocalDrive`: a share that has gone away would hang the
-window while it is asked), by file identity (`launch::fileIdentity`), which catches a
-short name or a link — is refused, saying why, and the dialog asked again
+sources — by path (`folders::samePath`: full paths, case aside), or by file identity,
+which catches a short name, a link, or another name for the same share — is refused,
+saying why, and the dialog asked again. So is one whose scratch file is a source, as the
+export overwrites that first. The identities are asked on a thread of their own with a
+time limit (`launch::fileIdentitiesWithin`, 3 s): a share whose server has gone away
+answers only when the network gives up, and the window would hang; what isn't answered
+in time is compared by path alone
 (`askVideoExport`, and the same loop for sound). *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).
 
@@ -862,7 +866,7 @@ costs one clip record and a few indices. The history is therefore written by def
 *Store the edit history in project files* can turn it off.
 
 **Saving** writes `name.vcep.saving` beside the project and swaps it in
-(`mfio::moveIntoPlace`, as exports do), so a save that fails part way leaves the last
+(`folders::moveIntoPlace`, as exports do), so a save that fails part way leaves the last
 good file; it then deletes what it wrote, the project being still in memory to save
 again. The name is not a `.vcep`, so one left by a save that never finished (the power
 gone between the write and the move) isn't offered as a project, and the next save
@@ -1649,9 +1653,9 @@ each a strip of thumbnails over a waveform) — 45% of the 15 ms between ticks. 
   gesture in progress and a toast still repaint everything: what they draw follows
   the pointer or floats over several panels.
 - The viewer's picture is invalidated only when the frame to show changes
-  (`pollViewerFrame` compares `VideoPlayer::frameFor` with `paintedFrame`), and every
-  tick while there is no frame: what is said there instead (a gap, a file that can't be
-  shown, which one) changes while the frame stays null, and costs no picture to draw. Asking
+  (`pollViewerFrame` compares `VideoPlayer::frameFor` with `paintedFrame`), or, with no
+  frame, when what is said there instead (a gap, a file that can't be shown, which one)
+  is different from what was (`paintedMessage`): playing sound alone repaints nothing. Asking
   every tick is what keeps the player going: its queue moves on only as frames are
   asked for, and it posts `WM_APP_FRAME` only when it fills an empty one.
 - Starting and stopping — reaching the end included — repaint everything

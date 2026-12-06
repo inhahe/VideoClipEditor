@@ -277,6 +277,7 @@ struct App {
     // (refreshPlaying, pollViewerFrame): the picture last drawn in the viewer, and
     // where the timeline's playhead was last drawn.
     media::FramePtr paintedFrame;
+    std::wstring paintedMessage;   // what the viewer said in its place, with no frame
     int paintedPlayheadX = INT_MIN / 2, paintedCursorX = INT_MIN / 2;
     // While a selection edge is dragged, the viewer shows the frame at the edge.
     int scrubClipId = -1;
@@ -1004,13 +1005,14 @@ struct App {
     }
     // While something plays, the player's queue moves on only as frames are asked for
     // (VideoPlayer::frameFor), and the picture changes only when the frame for now is a
-    // different one: ask each tick, and redraw the picture when it is. With no frame,
-    // always: what is said there instead (a gap, a file that can't be shown, which
-    // one) can change while the frame stays null, and it costs no picture to draw.
+    // different one: ask each tick, and redraw the picture when it is -- or, with no
+    // frame, when what is said there instead (a gap, a file that can't be shown, which
+    // one) is different.
     void pollViewerFrame() {
         if (editorActive()) return;   // repainted whole each tick, which asks
-        const media::FramePtr f = player.frameFor(viewerTarget().t);
-        if (!f || f != paintedFrame) invalidate(vPic);
+        const ViewerTarget v = viewerTarget();
+        const media::FramePtr f = player.frameFor(v.t);
+        if (f != paintedFrame || (!f && viewerMessage(v) != paintedMessage)) invalidate(vPic);
     }
 
     static std::wstring fmtHMSms(double s) {
@@ -1244,9 +1246,11 @@ struct App {
             fill(h, pic, col::picture);
             media::FramePtr f = player.frameFor(v.t);
             paintedFrame = f;
+            paintedMessage.clear();
             if (f) drawFrame(h, *f, fitRect(f->w, f->h, pic), f->w > pic.right - pic.left || f->h > pic.bottom - pic.top);
             else {
                 const std::wstring why = viewerMessage(v);
+                paintedMessage = why;
                 if (!why.empty()) {
                     RECT m = { pic.left + S(10), pic.top, pic.right - S(10), pic.bottom };
                     textOut(h, m, why, col::dim, fNorm, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
@@ -2706,23 +2710,30 @@ struct App {
     // An export asked to write over a file this project uses -- the default name of a
     // clip's export is its file's, in its folder -- is refused, saying why: it would
     // replace the footage the clips are cut from. True if refused (the caller asks again).
-    // A source is the file by path, or -- both on this machine's drives, so nothing waits
-    // on a share that has gone away -- by identity (a short name, a link to it).
+    // The export's scratch file (folders::scratchBeside), which it overwrites first, is
+    // held to the same. A source is the file by path, or by identity -- a short name, a
+    // link, another name for the same share -- asked with a time limit, so a share that
+    // has gone away doesn't hang the window (path alone is compared for what isn't
+    // answered in time).
     bool refuseProjectFile(const std::wstring& path, const std::wstring& title) {
-        const bool local = folders::onLocalDrive(path);
-        const launch::FileIdentity target = local ? launch::fileIdentity(path) : launch::FileIdentity{};
-        for (const Source& s : doc.sources()) {
-            bool same = folders::samePath(path, s.path);
-            if (!same && target.known && folders::onLocalDrive(s.path)) {
-                const launch::FileIdentity src = launch::fileIdentity(s.path);
-                same = src.known && launch::sameFile(path, target, s.path, src);
+        const std::vector<Source>& sources = doc.sources();
+        std::vector<std::wstring> asked = { path, folders::scratchBeside(path, L"exporting") };
+        for (const Source& s : sources) asked.push_back(s.path);
+        const std::vector<launch::FileIdentity> ids = launch::fileIdentitiesWithin(asked, 3000);
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const Source& s = sources[i];
+            const launch::FileIdentity& si = ids[2 + i];
+            for (size_t k = 0; k < 2; ++k) {
+                const bool same = folders::samePath(asked[k], s.path) ||
+                                  (ids[k].known && si.known && launch::sameFile(asked[k], ids[k], s.path, si));
+                if (!same) continue;
+                MessageBoxW(hwnd, (L"“" + std::wstring(PathFindFileNameW(asked[k].c_str())) +
+                                   (k == 0 ? L"”" : L"”, which the export writes first,") +
+                                   L" is a file this project uses: writing over it would replace what its "
+                                   L"clips are cut from.\n\nChoose another name.").c_str(),
+                            title.c_str(), MB_ICONWARNING);
+                return true;
             }
-            if (!same) continue;
-            MessageBoxW(hwnd, (L"“" + std::wstring(PathFindFileNameW(path.c_str())) +
-                               L"” is a file this project uses: writing over it would replace what its "
-                               L"clips are cut from.\n\nChoose another name.").c_str(),
-                        title.c_str(), MB_ICONWARNING);
-            return true;
         }
         return false;
     }
@@ -2751,9 +2762,9 @@ struct App {
     }
     // Wait, with a window that says so, until what the export needs to know of its
     // files is known: their sound read (it takes the sound from what has been read),
-    // and their pictures checked to decode (quick, and never behind other files'
-    // thumbnails: MediaStore), so confirmUnreadable knows of a file it would come out
-    // black for. The pictures it decodes itself. False if the user gave up waiting.
+    // and whether their pictures decode (SourceMedia::picturesChecked), so
+    // confirmUnreadable knows of a file it would come out black for. The pictures it
+    // decodes itself. False if the user gave up waiting.
     bool waitForMedia(const ExportUses& uses) {
         auto pending = [&] {
             int n = 0;
@@ -2794,8 +2805,11 @@ struct App {
             const bool picturesBad = used(uses.pictures) && so->hasVideo && m->picturesFailed;
             // It has sound, and none was read.
             const bool soundBad = used(uses.sound) && so->hasAudio && m->audioDone && !m->audio;
-            const std::wstring soundWhy = m->soundError.empty() ? m->error : m->soundError;
-            if (picturesBad && soundBad && soundWhy == m->error)    // one cause: the file can't be read at all
+            // Sound none was read of and none said why: the file has lost its sound track
+            // since it was added (replaced by another without one).
+            const std::wstring soundWhy = m->soundError.empty() ? std::wstring(L"it has no sound any more")
+                                                                : m->soundError;
+            if (picturesBad && soundBad && m->soundError == m->error)   // one cause: the file can't be read at all
                 list += L"• " + name + L": " + m->error + L"\n";
             else {
                 if (picturesBad) list += L"• " + name + L" (its pictures): " + m->error + L"\n";

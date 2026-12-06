@@ -1,5 +1,6 @@
 #include "videoexport.h"
 #include "encoder.h"
+#include "folders.h"
 #include "timebase.h"
 #include <mfapi.h>
 #include <mfidl.h>
@@ -45,7 +46,7 @@ struct VideoWriter::Impl {
     DWORD vs = 0, as = 0;
     Options o;
     std::wstring path;               // where the file goes
-    std::wstring tmp;                // where it is written until finished (mfio::tempBeside)
+    std::wstring tmp;                // where it is written until finished: its scratch file
     std::vector<int16_t> pcm;
 
     bool tryOpen(bool hardware, bool profile, std::wstring* err) {
@@ -135,7 +136,7 @@ bool VideoWriter::open(const std::wstring& path, const Options& o, std::wstring*
     d_->o.height = std::max(2, o.height & ~1);
     if (d_->o.fpsNum <= 0 || d_->o.fpsDen <= 0) { d_->o.fpsNum = 30; d_->o.fpsDen = 1; }
     d_->path = path;
-    d_->tmp = mfio::tempBeside(path);
+    d_->tmp = folders::scratchBeside(path, L"exporting");
     // The graphics card's encoder first; then, if it won't have this, Windows' own --
     // with the High profile, then without (an encoder that refuses a profile has
     // refused only that).
@@ -198,7 +199,7 @@ bool VideoWriter::finish(std::wstring* err) {
         DeleteFileW(d_->tmp.c_str());
         return false;
     }
-    return mfio::moveIntoPlace(d_->tmp, d_->path, err);
+    return mfio::finishExport(d_->tmp, d_->path, err);
 }
 
 void VideoWriter::abandon() {

@@ -1,4 +1,5 @@
 #include "encoder.h"
+#include "folders.h"
 #include <windows.h>
 #include <shlwapi.h>
 #include <mfapi.h>
@@ -285,18 +286,17 @@ static bool writeMF(const std::wstring& path, const AudioBuffer& buf,
     return true;
 }
 
-std::wstring tempBeside(const std::wstring& path) {
+bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* err) {
+    if (folders::moveIntoPlace(scratch, path)) return true;
     const size_t name = (size_t)(PathFindFileNameW(path.c_str()) - path.c_str());
     const size_t ext = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
-    return uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L".exporting", path.substr(ext));
-}
-
-bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err) {
-    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    const std::wstring kept = uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L" (new)",
+                                             path.substr(ext));
+    const bool moved = MoveFileExW(scratch.c_str(), kept.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
     if (err)
         *err = L"It was written, but “" + std::wstring(PathFindFileNameW(path.c_str())) +
                L"” couldn't be replaced (is it open in another program?). It is in the same folder as “" +
-               std::wstring(PathFindFileNameW(tmp.c_str())) + L"”.";
+               std::wstring(PathFindFileNameW((moved ? kept : scratch).c_str())) + L"”.";
     return false;
 }
 
@@ -305,11 +305,11 @@ bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
     // Resample to the requested output rate first so the buffer's rate always
     // matches what the header / encoder is told (otherwise pitch/speed shifts).
     AudioBufferPtr rb = resampleTo(buf, opts.sampleRate);
-    const std::wstring tmp = tempBeside(path);
-    const bool ok = opts.format == ExportFormat::WAV ? writeWav(tmp, *rb, opts, err)
-                                                     : writeMF(tmp, *rb, opts, err);
-    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
-    return moveIntoPlace(tmp, path, err);
+    const std::wstring scratch = folders::scratchBeside(path, L"exporting");
+    const bool ok = opts.format == ExportFormat::WAV ? writeWav(scratch, *rb, opts, err)
+                                                     : writeMF(scratch, *rb, opts, err);
+    if (!ok) { DeleteFileW(scratch.c_str()); return false; }
+    return finishExport(scratch, path, err);
 }
 
 } // namespace mfio

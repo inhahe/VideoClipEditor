@@ -34,23 +34,19 @@ std::wstring safeFileName(const std::wstring& s, const std::wstring& fallback = 
 std::wstring uniqueFilePath(const std::wstring& dir, const std::wstring& baseName,
                             const std::wstring& ext);
 
-// Files are written by way of a temporary one beside them, moved into place once
-// complete: a write that fails part way, or is cancelled, leaves whatever was at the
-// path untouched -- an earlier export being replaced, say.
+// An export is written to its scratch file (folders::scratchBeside(path, L"exporting"))
+// and moved into place when complete, so a cancelled or failed one leaves whatever was
+// at `path` -- an earlier export being replaced, say -- as it was.
 //
-// The temporary path for `path`: its name with ".exporting" before the extension
-// (which a writer may tell the format by), and a number after that if a file of the
-// name is there already -- it may be the work of an earlier export whose move failed,
-// or a file of the user's, and isn't touched.
-std::wstring tempBeside(const std::wstring& path);
-// Put the finished `tmp` in place of `path`. False, with why, if it can't be (the
-// file is open in another program, say); `tmp` is then left as it is, holding the
-// work, and the message names it.
-bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err);
+// Put the finished export `scratch` at `path`. Where `path` can't be replaced (open in
+// another program, say), the work is kept under a name of its own beside it -- "name
+// (new).ext", numbered past any file there -- rather than left in the scratch file the
+// next export overwrites, and false returned with a message naming it.
+bool finishExport(const std::wstring& scratch, const std::wstring& path, std::wstring* err);
 
 // Encode a canonical stereo-float buffer to disk with the given options
-// (downmixing to mono / re-encoding as needed), by way of tempBeside. Returns false
-// + message on error.
+// (downmixing to mono / re-encoding as needed), by way of its scratch file. Returns
+// false + message on error.
 bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
                 const ExportOptions& opts, std::wstring* err = nullptr);
 

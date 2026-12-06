@@ -36,7 +36,8 @@ int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality);
 void fitEncoder(int& w, int& h);
 
 // The low level: frames and sound in, an MP4 out. Times are the caller's, in hns.
-// The file is written beside `path` (mfio::tempBeside) and moved there by finish():
+// The file is written to its scratch file beside `path` (folders::scratchBeside) and
+// moved there by finish() (mfio::finishExport):
 // until then, whatever is at `path` -- an earlier export being replaced -- is left
 // alone, and a failed or cancelled export takes nothing with it.
 class VideoWriter {

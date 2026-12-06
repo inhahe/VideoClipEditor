@@ -1,5 +1,5 @@
 #include "document.h"
-#include "encoder.h"
+#include "folders.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -645,7 +645,7 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
     CloseHandle(h);
     // The project is still in memory: a save that can't be finished leaves nothing
     // beside the file, and is tried again.
-    if (!ok || !mfio::moveIntoPlace(tmp, path, nullptr)) {
+    if (!ok || !folders::moveIntoPlace(tmp, path)) {
         DeleteFileW(tmp.c_str());
         return false;
     }

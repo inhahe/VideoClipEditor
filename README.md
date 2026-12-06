@@ -92,7 +92,9 @@ same way, with pictures.
   around it. Exports run in the background with a progress window and a **Cancel**
   button. A file is written beside its place and moved there only once complete, so a
   cancelled or failed export leaves the folder as it was — an earlier file of the same
-  name included — and an export won't write over a file the project uses. The graphics card's encoder is used
+  name included — and an export won't write over a file the project uses. If the file
+  being replaced is open in another program, the new one is kept beside it as
+  "name (new)". The graphics card's encoder is used
   when there is one.
 - **Export sound.** *File ▸ Export Sound…* writes the timeline's mixed sound (or, from
   a clip's menu, a clip's) as WAV, MP3, AAC or WMA. If an export's sound went past full

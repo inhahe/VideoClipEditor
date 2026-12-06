@@ -187,9 +187,9 @@ void MediaStore::readSound(const Job& job) {
     r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
     r.soundDone = true;
     const media::Info info = media::probe(job.path);
-    if (!info.ok) {
+    if (!info.ok) {   // the file can't be read: its sound neither, for the same reason
         r.failed = true;
-        r.error = info.error;
+        r.error = r.soundError = info.error;
         post(std::move(r));
         return;
     }

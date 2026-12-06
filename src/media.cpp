@@ -386,23 +386,20 @@ std::vector<int64_t> frameTimes(const std::wstring& path, int64_t videoOffsetHns
     // the frames, which would be the whole video stream read from disk -- minutes for
     // an hour of 4K on a hard disk.
     std::vector<int64_t> t = mp4::videoTimes(path);
-    if (!t.empty()) {
-        for (int64_t& v : t) v -= videoOffsetHns;
-        std::sort(t.begin(), t.end());
-        t.erase(std::unique(t.begin(), t.end()), t.end());
-        return t;
+    if (t.empty()) {
+        if (const ComPtr<IMFSourceReader> rd = openCompressedVideo(path)) {
+            for (size_t n = 0;; ++n) {
+                if (n % 1000 == 999 && keepGoing && !keepGoing(ctx)) break;
+                DWORD flags = 0; LONGLONG ts = 0;
+                ComPtr<IMFSample> s;
+                if (FAILED(rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &s)) ||
+                    (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)))
+                    break;
+                if (s) t.push_back(ts);
+            }
+        }
     }
-    const ComPtr<IMFSourceReader> rd = openCompressedVideo(path);
-    if (!rd) return t;
-    for (size_t n = 0;; ++n) {
-        if (n % 1000 == 999 && keepGoing && !keepGoing(ctx)) break;
-        DWORD flags = 0; LONGLONG ts = 0;
-        ComPtr<IMFSample> s;
-        if (FAILED(rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &s)) ||
-            (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)))
-            break;
-        if (s) t.push_back(ts - videoOffsetHns);
-    }
+    for (int64_t& v : t) v -= videoOffsetHns;
     // Stored in decoding order; B-frames make that another order than showing.
     std::sort(t.begin(), t.end());
     t.erase(std::unique(t.begin(), t.end()), t.end());

@@ -26,7 +26,7 @@ struct SourceMedia {
     AudioBufferPtr audio;
     PeakCachePtr peaks;
     bool audioDone = false;          // the sound has been read (or there is none, or it failed)
-    std::wstring soundError;         // the file has sound that couldn't be read: why
+    std::wstring soundError;         // why its sound couldn't be read (the file not at all, or its sound)
     // Whether the pictures can be decoded is known (the pictures lane checks every
     // file before, and between, thumbnails), and whether they can't (then `error` says
     // why: no decoder, or -- found making thumbnails -- one that failed).
