@@ -17,3 +17,5 @@ done.txt
 go.bat
 build-and-copy.bat
 release.bat
+/testmedia/
+/scratch/

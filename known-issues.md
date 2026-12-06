@@ -1,87 +1,71 @@
 # Known issues / technical debt
 
-Open items only. Fixed things move out of this file; the design rationale for a
-fix belongs in `design.md`.
-
-## Bugs
-
-### Broadband non-voice next to speech is still shielded by the gate hold
-
-- **Where:** `dsp.cpp`, `isolateVoice` — the bump-override path that lets an
-  event inside the gate's hold window be removed anyway.
-- **Symptom:** a thump close to speech is removed (that regression is covered by
-  the selftest, measured −21.0 dB), but *broadband* non-voice at the same
-  distance — chair scrapes, paper rustle, clothing shuffle — is not. The hold
-  keeps the gate open across it.
-- **Cause:** the override only recognises **low-frequency** thumps. Its energy
-  test looks at the bottom of the spectrum, so an event whose energy is spread
-  across the band never trips it and the hold wins.
-- **Proper fix:** widen the override into a general "this frame is loud but not
-  voiced" test rather than a low-band one — e.g. gate on harmonicity /
-  spectral-flatness against the neighbouring voiced frames instead of on band
-  energy. Needs a synthetic-shuffle-adjacent-to-speech case added to the
-  voice-isolation selftest signal alongside the existing adjacent thump.
-- **Workaround today:** the manual **Silence selection** / **Delete selection**
-  operations (added in 0.17.0) exist precisely for the events no per-frame
-  spectral feature can separate from voiced speech. Measurement on a real take
-  (`bumps.wav`) confirmed these particular events are inseparable by any such
-  feature, so the manual path is the honest answer for the worst cases even
-  after the override is widened.
+Open items only. Fixed things move out of this file; the design rationale for a fix
+belongs in `design.md`.
 
 ## Technical debt
 
-### Tracks can't be muted from the UI
+### Every source's sound is held in memory, whole
 
-- **Where:** `Track::muted` (`model.h`). Everything honours it — timeline playback
-  (`App::forEachTimelineSegment`), `Document::renderMix`, volume matching (a muted
-  track's clips don't count toward "in the mix"), and the project file stores it —
-  but nothing in `ui.cpp` ever sets it, so it is only ever false unless a project file
-  says otherwise.
-- **Proper fix:** a mute toggle in the track header (an **M** button beside the
-  name, drawn lit when muted) plus *Mute track* in the track menu, set through a
-  `Document::setTrackMuted` that records one undo step only when it changes, like the
-  volume setters. Playback needs nothing more: a mute is part of the arrangement
-  fingerprint, so toggling it while playing re-arms. Solo would be the natural
-  companion.
+- **Where:** `MediaStore::work` decodes a source's sound in full (`mfio::decodeFile`)
+  into a `SourceMedia::audio` buffer of stereo float at 48 kHz, and keeps it for as long
+  as the project is open.
+- **Cost:** 23 MB a minute of footage. A project of an hour of clips holds ~1.4 GB.
+- **Why it is this way:** the engine's mixer runs on the audio thread, which must not
+  block on a decoder; whole buffers are what the audio editor's engine mixes, and they
+  make the waveform and an export's mix trivial.
+- **Proper fix:** stream it. A per-source cache of decoded blocks (a few seconds each),
+  filled ahead of the playhead by a worker the way `VideoPlayer` fills frames, read by
+  `TimelineSource` without locking (a block it doesn't have yet plays as silence and is
+  counted); the waveform from the `PeakCache` alone, built in the same streaming pass
+  and kept; an export decoding sequentially as it renders. Storing the cache as 16-bit
+  would halve even that.
 
-### A loaded history holds all its audio in RAM
+### Frames read back from the GPU stall the pipeline
 
-- **Where:** `document.cpp`, `loadProject` — the v4 trailer reader fills a
-  `BufferPool` with every superseded `AudioBuffer` the history refers to, and
-  `buildPeaks` runs over each one.
-- **Symptom:** opening a project with a long history of *destructive* edits
-  (noise reduction, remove non-voice, crop) costs both memory and load time in
-  proportion to the history, not to the project. The audio budget caps this at
-  512 MB of superseded samples on top of the project itself, so it is bounded,
-  but the worst case is a noticeably slower open and a much larger process.
-- **Why it isn't urgent:** ordinary edits — placements, moves, gains, renames —
-  add nothing at all, because their snapshots share the live library's buffers.
-  Only edits that actually rewrite audio contribute, and only the versions no
-  longer in use.
-- **Proper fix:** load the trailer lazily. Record each pool slot's file offset
-  and length instead of its samples, and fault the buffer in (plus its peaks) the
-  first time a snapshot needing it is actually restored. `AudioBufferPtr` is
-  already a `shared_ptr`, so the swap-in point is contained; the awkward part is
-  that `loadProject` currently closes the file before returning, so the Document
-  would have to keep a handle (or the path plus offsets) alive.
-- **Workaround today:** `File ▸ Store the edit history in project files` off.
+- **Where:** `media::Reader` with the Direct3D 11 device: each frame is locked
+  (`IMF2DBuffer::Lock2D`) into system memory to be drawn with GDI and encoded.
+- **Symptom:** measured slower than software decoding (4K HEVC 17 ms a frame against
+  11), so the GPU is used only for what software can't decode.
+- **Proper fix:** keep frames on the GPU for the viewer: a Direct3D 11 swap chain in the
+  viewer's rectangle, drawing the decoder's textures with the video processor, so only
+  thumbnails and exports come back to system memory.
 
-### History node count grows without bound across sessions
+### The whole window repaints at 66 Hz while anything plays
 
-- **Where:** `undo.h` / the v4 trailer. The audio budget caps the *samples* a
-  save may store, but nothing caps the number of steps.
-- **Symptom:** a project worked on over months accumulates every step ever taken.
-  Each name-only step is small (roughly a description plus three ints, ~100
-  bytes), so 10 000 steps is on the order of 1 MB of file and a comparable amount
-  of RAM — currently a non-problem, but monotonic.
-- **Mitigated, not solved:** the stack-overflow consequence *is* fixed —
-  `~UndoNode` tears the tree down iteratively, and a selftest builds and destroys
-  a 20 000-step history (it kills the process without the fix). What remains is
-  unbounded growth.
-- **Proper fix:** cap the persisted step count by re-rooting. Walk up from the
-  current node keeping at most N ancestors, drop everything above, and write the
-  new topmost kept node as the root — its snapshot is self-contained, so the
-  result is a valid tree that simply can't undo as far back. Needs a rule for
-  side branches hanging off the dropped prefix (drop with it) and a decision on
-  whether the dropped steps should survive as name-only entries, which would
-  defeat the point unless the cap is on *snapshots* rather than on nodes.
+- **Where:** `App::onTimer` → `refresh()` → `paint()`, which redraws every card,
+  thumbnail and lane into a back buffer each tick.
+- **Symptom:** with many clips in the library, playback ticks cost more than they
+  should; not yet measured where it starts to show.
+- **Proper fix:** invalidate only what moves (the viewer, the playhead's column, the
+  playing card's cursor), and draw only what intersects the update region (cards
+  outside it skipped), or cache the library in a bitmap redrawn only when it changes.
+
+### Thumbnails are key frames only
+
+- **Where:** `MediaStore::work`, `Reader::keyFrameAt`.
+- **Symptom:** a file whose key frames are far apart (screen recordings: 4–10 s) gets
+  few distinct thumbnails, so its filmstrip repeats pictures.
+- **Proper fix:** a second, exact pass after the first, where it is affordable
+  (a decode cost estimated from the first pass): decode forward through each key-frame
+  interval taking the frames nearest the thumbnail times, replacing the key frames.
+
+### No playback without an audio output device
+
+- **Where:** `PlaybackEngine` with no device: `isPlaying()` stays true and the position
+  doesn't move, so the viewer holds its frame too.
+- **Proper fix:** a clock of its own when there is no device (QPC from where it was),
+  so pictures play silently and the sound picks up from wherever they are when a device
+  appears.
+
+## Bugs
+
+### Variable-frame-rate files snap to their nominal rate
+
+- **Where:** `App::snapClip`, `clipGridAt`: a selection edge snaps to the grid of the
+  file's nominal frame rate (`MF_MT_FRAME_RATE`).
+- **Symptom:** in a variable-frame-rate phone video, the grid drifts from the real frame
+  times, so an edge may sit inside a frame rather than at its start. Playback and export
+  are unaffected (they use the real frame times); only where a cut lands is approximate.
+- **Proper fix:** snap to the real frame times near the edge — the reader can report
+  the start of the frame covering a time (`frameAt(t)->pts`).

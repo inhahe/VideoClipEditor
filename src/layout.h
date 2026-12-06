@@ -85,8 +85,19 @@ inline FlowedRow flowButtons(const std::vector<int>& widths, int left, int top,
     return f;
 }
 
+// The full-window editor's toolbar, left to right: Play, Play selection, Fine-tune
+// edges, (a gap), Crop to selection, Mute sound in selection, Delete selection, New
+// clip from selection, Clear selection -- the widths computeEditorLayout flows, and
+// the selftest measures the labels against, at UI scale `sc`. Play selection and
+// Mute are sized for their widest labels (Pause selection, Unmute ...), so the row
+// doesn't re-flow under the pointer when playback starts or a mute toggles.
+inline std::vector<int> editorToolbarWidths(float sc) {
+    auto S = [sc](int v) { return (int)(v * sc + 0.5f); };
+    return { S(96), S(140), S(150), -S(16), S(150), S(176), S(140), S(176), S(130) };
+}
+
 // The main transport bar is not a plain flow: it is four groups -- the buttons
-// (Add Files, Add Track, Play All, Stop), the mix volume, the position/length
+// (Add Media, Add Track, Export, Play All, Stop), the mix volume, the position/length
 // readout, and the history group (Scale slider, Undo, Redo, History) -- and the
 // last one hugs the right edge, which is where the eye expects it and where it has
 // always been. What it shares with flowButtons is the rule that nothing may run
@@ -147,8 +158,8 @@ inline TransportFlow flowTransport(int width, int margin, int gap, int leftW,
 struct TransportMetrics {
     int y0 = 0, h = 0;                  // top of row 0, and every row's height
     int gap = 0, margin = 0;            // between controls, and at the bar's ends
-    // The buttons: + Add Files, + Add Track, (playGap) Play All, Stop.
-    int addW = 0, trackW = 0, playGap = 0, playW = 0, stopW = 0;
+    // The buttons: + Add Media, + Add Track, Export, (playGap) Play All, Stop.
+    int addW = 0, trackW = 0, exportW = 0, playGap = 0, playW = 0, stopW = 0;
     // The mix volume: caption, (capGap) slider, (pctGap) readout.
     int mixGap = 0, mixLabW = 0, capGap = 0, mixSliderW = 0, pctGap = 0, mixPctW = 0;
     int timeGap = 0, timeW = 0;         // the readout: wide enough for "12:34.56  /  12:34.56"
@@ -163,14 +174,15 @@ inline TransportMetrics transportMetrics(float sc) {
     auto S = [sc](int v) { return (int)(v * sc + 0.5f); };
     TransportMetrics m;
     m.y0 = S(12); m.h = S(38); m.gap = S(8); m.margin = S(12);
-    m.addW = S(96); m.trackW = S(96); m.playGap = m.gap + S(16); m.playW = S(140); m.stopW = S(70);
+    m.addW = S(104); m.trackW = S(96); m.exportW = S(92); m.playGap = m.gap + S(16); m.playW = S(140);
+    m.stopW = S(70);
     m.mixGap = S(20); m.mixLabW = S(66); m.capGap = S(4); m.mixSliderW = S(100);
     m.pctGap = S(6); m.mixPctW = S(40);
     m.timeGap = S(16); m.timeW = S(190);
     m.scaleLabW = S(46); m.zoomW = S(120); m.undoGap = S(12);
     m.undoW = S(70); m.redoW = S(70); m.historyW = S(118);
     m.sliderH = S(14);
-    m.leftW = m.addW + m.gap + m.trackW + m.playGap + m.playW + m.gap + m.stopW;
+    m.leftW = m.addW + m.gap + m.trackW + m.gap + m.exportW + m.playGap + m.playW + m.gap + m.stopW;
     m.mixW = m.mixLabW + m.capGap + m.mixSliderW + m.pctGap + m.mixPctW;
     m.rightW = m.scaleLabW + m.capGap + m.zoomW + m.undoGap +
                m.undoW + m.gap + m.redoW + m.gap + m.historyW;
@@ -339,7 +351,9 @@ struct CardMetrics {
     int btnTop = 0, btnSize = 0;      // all three buttons (play, stop, x): down from the top, and their size
     int stopGap = 0;                  // the stop button, this far right of play
     int nameGap = 0, nameTop = 0;     // the name, this far right of stop, and down from the top
-    int waveTop = 0, waveBottom = 0;   // the waveform, down from the top / up from the bottom
+    // The media area -- the clip's pictures over its waveform, which a selection spans --
+    // down from the top / up from the bottom.
+    int waveTop = 0, waveBottom = 0;
     int waveInset = 0;        // ...and in from the sides
     int volLeft = 0;          // the slider's left edge, from the card's; the speaker is before it
     int volW = 0;             // the slider's length, on every card
@@ -352,14 +366,16 @@ struct CardMetrics {
     int selInset = 0, selTop = 0, selH = 0, selGap = 0, saveW = 0, cropW = 0;
     int minW = 0;             // the narrowest card
     // A track header holds the same slider at the same inset, so it is as wide as
-    // that and a margin: lengthening the slider widens the header with it.
+    // that and a margin -- lengthening the slider widens the header with it -- or as
+    // its name row needs, if that is wider: the name, the pictures and sound
+    // toggles, and the x.
     int headerW = 0;
 };
 
 inline CardMetrics cardMetrics(float sc) {
     auto S = [sc](int v) { return (int)(v * sc + 0.5f); };
     CardMetrics m;
-    m.h = S(120); m.pad = S(12); m.titleH = S(24);
+    m.h = S(150); m.pad = S(12); m.titleH = S(24);
     m.playInset = S(6); m.stopGap = S(4); m.delInset = S(4); m.btnTop = S(4); m.btnSize = S(16);
     m.nameGap = S(6); m.nameTop = S(2);
     m.waveTop = S(28); m.waveBottom = S(30); m.waveInset = S(8);
@@ -373,7 +389,7 @@ inline CardMetrics cardMetrics(float sc) {
     const int titleRow = m.playInset + m.btnSize + m.stopGap + m.btnSize + m.nameGap + S(40) +
                          m.nameGap + m.btnSize + m.delInset;
     m.minW = std::max(volumeRow, std::max(buttons, titleRow));
-    m.headerW = m.volLeft + m.volW + S(10);
+    m.headerW = std::max(m.volLeft + m.volW + S(10), S(168));
     return m;
 }
 

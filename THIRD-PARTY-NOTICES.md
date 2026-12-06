@@ -1,21 +1,21 @@
 # Third-party notices
 
-Audio Clip Editor itself is under the MIT License (`LICENSE`). It includes the
+Video Clip Editor itself is under the MIT License (`LICENSE`). It includes the
 following work by others.
 
-## Noto Emoji: "studio microphone" (U+1F399)
+## Noto Emoji: "clapper board" (U+1F3AC)
 
-The app's icon, and the icon of its `.acep` project files, are made from this image.
+The app's icon, and the icon of its `.vcep` project files, are made from this image.
 
-- Source: https://github.com/googlefonts/noto-emoji, file `2D/svg/emoji_u1f399.svg`,
-  at commit 9411589157168199e31fab898cb64ea633b6b81a. Kept unmodified in this
-  repository as `art/noto-emoji_u1f399.svg`.
+- Source: https://github.com/googlefonts/noto-emoji, file `2D/svg/emoji_u1f3ac.svg`,
+  at commit 99701e07d3d1fe1bdbcdb14964547f0fd592966f. Kept unmodified in this
+  repository as `art/noto-emoji_u1f3ac.svg`.
 - Copyright 2013 Google, Inc. All Rights Reserved.
 - Licence: the Apache License, Version 2.0 (`art/LICENSE-noto-emoji-svg.txt`, and in
   full below).
 - Changes: `art/make_icon.py` renders the image at the sizes a Windows icon holds
   (`src/app.ico`) and, for project files, draws it onto a document page
-  (`src/project.ico`). Both are built into `AudioClipEditor.exe`.
+  (`src/project.ico`). Both are built into `VideoClipEditor.exe`.
 
 ---
 

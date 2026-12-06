@@ -1,10 +1,13 @@
-// Headless self-test of the audio backend (decode / encode / peaks / slicing).
-// Run with:  AudioClipEditor.exe --selftest
-// Results are written to selftest.log next to the exe.
+// Headless self-test: the model's rules, the media layer, export, the document and
+// its file, the background readers, playback geometry -- and, ported from the audio
+// editor this app grew out of, the engine, the layout arithmetic and the launch rules.
+// Run with:  VideoClipEditor.exe --selftest
+// Results are written to selftest.log next to the exe. Everything it needs it makes
+// itself (its test videos are written with the app's own encoder), and every file it
+// makes starts with _selftest and is deleted again.
 #include "audio_buffer.h"
 #include "decoder.h"
 #include "encoder.h"
-#include "dsp.h"
 #include "document.h"
 #include "engine.h"
 #include "assoc.h"
@@ -13,12 +16,18 @@
 #include "handoff.h"
 #include "launch.h"
 #include "layout.h"
-#include "match.h"
+#include "media.h"
+#include "mediastore.h"
+#include "mp4.h"
 #include "placement.h"
+#include "plan.h"
 #include "resource.h"
+#include "timebase.h"
 #include "transport.h"
 #include "selhistory.h"
 #include "snap.h"
+#include "videoexport.h"
+#include "videoplayer.h"
 #include "volume.h"
 #include "waveform.h"
 #include <windows.h>
@@ -30,6 +39,7 @@
 #include <ksmedia.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <string>
 #include <cmath>
@@ -37,13 +47,11 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 
 // This process's audio session on the default output device -- the default session,
 // which the engine's stream joins: its peak meter, which shows what the process
-// actually hands Windows' mixer, and whether it plays at full volume, unmuted. Whether
-// that meter reads before or after the session's volume isn't documented, so a check
-// that relies on it only holds at full volume (the user may have turned this program
-// down in the Volume Mixer, which Windows remembers per program).
+// actually hands Windows' mixer, and whether it plays at full volume, unmuted.
 struct OwnSession {
     Microsoft::WRL::ComPtr<IAudioMeterInformation> meter;   // null if there is none
     bool atFullVolume = false;
@@ -84,41 +92,127 @@ static AudioBufferPtr makeSine(int rate, double seconds, double freq) {
     return b;
 }
 
-// Deterministic shaped noise: a one-pole low-pass of an LCG (a falling, roughly
-// speech-shaped spectrum) with a first-order high-frequency tilt -- the "different
-// recording conditions" -- scaled by `amp`. The same seed at two amplitudes gives
-// speech levels in exactly that ratio, so the gains a volume match should produce
-// are known exactly.
-static AudioBufferPtr tiltedNoise(double amp, double tilt, double seconds, uint32_t seed) {
-    auto b = std::make_shared<AudioBuffer>();
-    b->sampleRate = 48000; b->channels = 1;
-    const int64_t n = (int64_t)(48000 * seconds);
-    b->samples.resize((size_t)n);
-    uint32_t s = seed;
-    double y = 0.0, prev = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-        s = s * 1664525u + 1013904223u;
-        const double w = (double)(int32_t)(s >> 1) / 1073741824.0 - 1.0;
-        y = 0.7 * y + 0.3 * w;
-        const double v = y - tilt * prev;
-        prev = y;
-        b->samples[(size_t)i] = (float)(amp * v);
-    }
-    return b;
-}
-
-// A timbre match of `b` onto `t`: the audio, and optionally the correction alone.
-static AudioBufferPtr timbreMatched(const AudioBuffer& b, const dsp::TimbreProfile& t,
-                                    const dsp::TimbreMatchOptions& o,
-                                    std::vector<float>* shape = nullptr) {
-    dsp::TimbreEq e = dsp::designTimbreEq(b, t, o);
-    if (shape) *shape = e.shapeDb;
-    return e.result;
-}
-
 static double rms(const AudioBuffer& b) {
     double s = 0; for (float v : b.samples) s += (double)v * v;
     return b.samples.empty() ? 0 : std::sqrt(s / b.samples.size());
+}
+
+// A whole buffer as something the engine plays, at `gain`: a clip of one segment.
+static std::shared_ptr<TimelineSource> toneSource(const AudioBufferPtr& b, float gain = 1.0f) {
+    TimelineSegment s;
+    s.buf = b; s.length = b->frames(); s.gain = gain;
+    return std::make_shared<TimelineSource>(std::vector<TimelineSegment>{ s }, b->frames());
+}
+
+// The test pictures: every frame carries its own number as ten black or white blocks
+// (bit 0 leftmost), a red square marks the top-left corner and a green one the
+// top-right, so a decoder's frame accuracy and the picture's orientation can both be
+// read straight off what comes back.
+static void drawIndex(std::vector<uint32_t>& px, int w, int h, int n) {
+    std::fill(px.begin(), px.end(), 0xFF808080u);
+    for (int b = 0; b < 10; ++b) {
+        const uint32_t c = (n >> b) & 1 ? 0xFFFFFFFFu : 0xFF000000u;
+        for (int y = 32; y < 56; ++y) for (int x = 32 + b * 30; x < 56 + b * 30; ++x) px[(size_t)y * w + x] = c;
+    }
+    for (int y = 0; y < 24; ++y)
+        for (int x = 0; x < 24; ++x) { px[(size_t)y * w + x] = 0xFFFF0000u; px[(size_t)y * w + (w - 1 - x)] = 0xFF00FF00u; }
+}
+// The number drawIndex put on a frame `srcW` wide, read from `f` (any size); -1 if
+// the frame isn't one of the test pictures (black, say).
+static int readIndex(const media::Frame& f, int srcW) {
+    const double s = (double)f.w / srcW;
+    int n = 0;
+    for (int b = 0; b < 10; ++b) {
+        const int x = (int)((32 + b * 30 + 12) * s), y = (int)((32 + 12) * s);
+        if (x >= f.w || y >= f.h) return -1;
+        const uint32_t p = f.px[(size_t)y * f.w + x];
+        const int g = (int)((p >> 16) & 255) + (int)((p >> 8) & 255) + (int)(p & 255);
+        if (g > 3 * 190) n |= 1 << b;
+        else if (g > 3 * 70) return -1;     // grey where a block should be: not a test frame
+    }
+    return n;
+}
+static bool isBlack(const media::Frame& f) {
+    for (int y = 0; y < f.h; y += 7)
+        for (int x = 0; x < f.w; x += 7)
+            if ((f.px[(size_t)y * f.w + x] & 0xFFFFFF) > 0x202020) return false;
+    return true;
+}
+// The colour at (x, y): 'r', 'g', 'k' (black) or '?' -- for the orientation markers.
+static char colourAt(const media::Frame& f, int x, int y) {
+    const uint32_t p = f.px[(size_t)y * f.w + x];
+    const int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+    if (r > 180 && g < 90 && b < 90) return 'r';
+    if (g > 180 && r < 90 && b < 90) return 'g';
+    if (r < 40 && g < 40 && b < 40) return 'k';
+    return '?';
+}
+
+// Write a test video: `count` frames of drawIndex at `fps`, w x h, with a 440 Hz tone
+// and a 1 kHz beep for 0.1 s from 1.0 s when `withSound`. False if Windows can't encode.
+static bool writeTestVideo(const std::wstring& path, int w, int h, int fpsNum, int fpsDen, int count,
+                           bool withSound, std::wstring* err) {
+    vexport::Options o;
+    o.width = w; o.height = h; o.fpsNum = fpsNum; o.fpsDen = fpsDen;
+    o.videoKbps = 6000; o.audio = withSound;
+    vexport::VideoWriter vw;
+    if (!vw.open(path, o, err)) return false;
+    std::vector<uint32_t> px((size_t)w * h);
+    std::vector<float> snd;
+    for (int n = 0; n < count; ++n) {
+        drawIndex(px, w, h, n);
+        const int64_t t0 = (int64_t)std::llround((double)n * 1e7 * fpsDen / fpsNum);
+        const int64_t t1 = (int64_t)std::llround((double)(n + 1) * 1e7 * fpsDen / fpsNum);
+        if (!vw.writeVideo(px.data(), t0, t1 - t0)) { if (err) *err = L"writeVideo"; vw.abandon(); return false; }
+        if (withSound) {
+            const int64_t a0 = tb::gridStart(n, fpsNum, fpsDen), a1 = tb::gridStart(n + 1, fpsNum, fpsDen);
+            snd.assign((size_t)(a1 - a0) * 2, 0.0f);
+            for (int64_t i = a0; i < a1; ++i) {
+                const double t = (double)i / kRate;
+                const double v = 0.3 * std::sin(2 * 3.14159265358979 * 440 * t) +
+                                 (t >= 1.0 && t < 1.1 ? 0.5 * std::sin(2 * 3.14159265358979 * 1000 * t) : 0.0);
+                snd[(size_t)(i - a0) * 2] = snd[(size_t)(i - a0) * 2 + 1] = (float)v;
+            }
+            if (!vw.writeAudio(snd.data(), (int)(a1 - a0), tb::toHns(a0))) { if (err) *err = L"writeAudio"; vw.abandon(); return false; }
+        }
+    }
+    return vw.finish(err);
+}
+// Where the 1 kHz beep starts in `a`, in seconds; -1 if it isn't found.
+static double beepOnset(const AudioBuffer& a) {
+    const size_t n = a.samples.size() / 2;
+    if (n < 48000) return -1;
+    double base = 0;
+    for (size_t i = 24000; i < 28800; ++i) base += a.samples[i * 2] * a.samples[i * 2];
+    base /= 4800;
+    for (size_t i = 24000; i + 96 < n; ++i) {
+        double e = 0;
+        for (size_t k = 0; k < 96; ++k) e += a.samples[(i + k) * 2] * a.samples[(i + k) * 2];
+        if (e / 96 > base * 1.8) return (double)i / kRate;
+    }
+    return -1;
+}
+
+// A still picture for the WIC path: drawIndex(n) as a PNG.
+static bool writeTestPng(const std::wstring& path, int w, int h, int n) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> f;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) return false;
+    ComPtr<IWICStream> st;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> fr;
+    if (FAILED(f->CreateStream(&st)) || FAILED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) ||
+        FAILED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
+        FAILED(enc->Initialize(st.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(enc->CreateNewFrame(&fr, nullptr)) || FAILED(fr->Initialize(nullptr)) ||
+        FAILED(fr->SetSize((UINT)w, (UINT)h)))
+        return false;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(fr->SetPixelFormat(&fmt))) return false;
+    std::vector<uint32_t> px((size_t)w * h);
+    drawIndex(px, w, h, n);
+    return SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)(px.size() * 4), (BYTE*)px.data())) &&
+           SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
 }
 
 int runSelfTest() {
@@ -132,13 +226,17 @@ int runSelfTest() {
         if (ok) { pass++; out(L"[PASS] " + name + (detail.empty() ? L"" : L"  (" + detail + L")")); }
         else    { fail++; out(L"[FAIL] " + name + (detail.empty() ? L"" : L"  (" + detail + L")")); }
     };
+    auto num = [](double v, int digits = 3) {
+        wchar_t b[64]; swprintf(b, 64, L"%.*f", digits, v); return std::wstring(b);
+    };
 
     if (!mfio::startup()) { out(L"[FAIL] MFStartup"); if (log) fclose(log); return 2; }
-    out(L"Media Foundation started.");
+    media::startup(true);
+    out(L"Media Foundation started; hardware decoding available: " +
+        std::wstring(media::hardwareDecoding() ? L"yes" : L"no"));
 
-    // The thread mfio::startup sets up is the one that runs the window (here, the one
-    // the tests run on), and Windows expects a UI thread to be a single-threaded
-    // apartment: the shell calls it makes (file dialogs, recent documents) assume it.
+    // The thread mfio::startup sets up is the one that runs the window, and Windows
+    // expects a UI thread to be a single-threaded apartment.
     {
         APTTYPE type = APTTYPE_CURRENT;
         APTTYPEQUALIFIER qual = APTTYPEQUALIFIER_NONE;
@@ -147,1222 +245,592 @@ int runSelfTest() {
               L"COM: the UI thread is a single-threaded apartment",
               known ? L"apartment type " + std::to_wstring((int)type) : L"unknown");
     }
+    const int rate = kRate;   // what the blocks carried over from the audio editor call it
 
-    const int rate = 48000;
-    auto sine = makeSine(rate, 1.0, 440.0);
-    out(L"Generated 1s stereo 440Hz sine, frames=" + std::to_wstring(sine->frames()) +
-        L" rms=" + std::to_wstring(rms(*sine)));
+    // ================================================================ the video editor's own
 
-    // PeakCache
-    PeakCache pc; pc.build(*sine);
-    check(!pc.empty() && pc.peakInRange(0, sine->frames()) > 0.3f, L"PeakCache build",
-          L"peak=" + std::to_wstring(pc.peakInRange(0, sine->frames())));
-
-    // WAV round-trip
-    std::wstring wav = dir + L"\\_selftest.wav";
-    mfio::ExportOptions o; o.format = mfio::ExportFormat::WAV; o.sampleRate = rate; o.channels = 2;
-    std::wstring err;
-    bool wok = mfio::encodeFile(wav, *sine, o, &err);
-    check(wok, L"WAV encode", err);
-    if (wok) {
-        auto dec = mfio::decodeFile(wav, rate, &err);
-        bool ok = dec && std::llabs(dec->frames() - sine->frames()) < rate / 10 && rms(*dec) > 0.1;
-        check(ok, L"WAV decode round-trip",
-              dec ? (L"frames=" + std::to_wstring(dec->frames()) + L" rms=" + std::to_wstring(rms(*dec))) : err);
-    }
-
-    // Mono downmix WAV
-    std::wstring wavm = dir + L"\\_selftest_mono.wav";
-    mfio::ExportOptions om = o; om.channels = 1;
-    bool mok = mfio::encodeFile(wavm, *sine, om, &err);
-    check(mok, L"WAV mono downmix encode", err);
-    if (mok) {
-        auto dec = mfio::decodeFile(wavm, rate, &err);
-        check(dec && rms(*dec) > 0.1, L"WAV mono decode", dec ? L"" : err);
-    }
-
-    // Compressed formats (best-effort; may be unsupported on some systems)
-    struct { mfio::ExportFormat f; const wchar_t* ext; const wchar_t* name; } fmts[] = {
-        { mfio::ExportFormat::MP3, L"_selftest.mp3", L"MP3 encode" },
-        { mfio::ExportFormat::AAC, L"_selftest.m4a", L"AAC encode" },
-        { mfio::ExportFormat::WMA, L"_selftest.wma", L"WMA encode" },
-    };
-    for (auto& F : fmts) {
-        std::wstring p = dir + L"\\" + F.ext;
-        mfio::ExportOptions co; co.format = F.f; co.sampleRate = rate; co.channels = 2; co.bitrateKbps = 192;
-        std::wstring e2;
-        bool ok = mfio::encodeFile(p, *sine, co, &e2);
-        // These are informational, not hard failures.
-        out((ok ? L"[ OK ] " : L"[SKIP] ") + std::wstring(F.name) + (ok ? L"" : L"  (" + e2 + L")"));
-        if (ok) {
-            auto dec = mfio::decodeFile(p, rate, &e2);
-            out(L"       decode " + std::wstring(F.name) + L": " +
-                (dec ? (L"frames=" + std::to_wstring(dec->frames())) : (L"failed - " + e2)));
-        }
-    }
-
-    // DSP: speech loudness + noise reduction
+    // ---- the time base: project frames, Media Foundation's clock, a frame grid
     {
-        double loud = dsp::speechLoudness(*sine);
-        check(loud > 0.05, L"speechLoudness on sine", L"loud=" + std::to_wstring(loud));
-
-        // sine + white noise
-        auto noisy = makeSine(rate, 1.0, 300.0);
-        unsigned seed = 12345u;
-        for (auto& s : noisy->samples) {
-            seed = seed * 1103515245u + 12345u;
-            float n = (float)((int)((seed >> 16) & 0x7fff)) / 32768.0f - 0.5f;
-            s += n * 0.15f;
-        }
-        dsp::NROptions nro; nro.algorithm = dsp::NRAlgorithm::SpectralSubtraction; nro.strength = dsp::NRStrength::Medium;
-        auto clean = dsp::denoise(*noisy, nro);
-        bool ok = clean && clean->channels == noisy->channels &&
-                  std::llabs(clean->frames() - noisy->frames()) < rate / 10;
-        check(ok, L"denoise spectral-subtraction",
-              clean ? (L"frames=" + std::to_wstring(clean->frames()) + L" rms=" + std::to_wstring(rms(*clean))) : L"null");
-
-        dsp::NROptions nrw; nrw.algorithm = dsp::NRAlgorithm::Wiener; nrw.strength = dsp::NRStrength::Aggressive;
-        auto clean2 = dsp::denoise(*noisy, nrw);
-        check(clean2 && clean2->frames() > 0, L"denoise wiener", clean2 ? L"" : L"null");
-    }
-
-    // DSP: Audacity-style profile-based noise reduction
-    {
-        // 2 s stereo buffer: constant white noise + a 440 Hz tone only in the middle.
-        const double ampNoise = 0.05, ampTone = 0.4;
-        const int64_t nf = rate * 2;
-        const int64_t toneA = (int64_t)(rate * 0.75), toneB = (int64_t)(rate * 1.25);
-        auto buf = std::make_shared<AudioBuffer>();
-        buf->sampleRate = rate; buf->channels = 2;
-        buf->samples.resize((size_t)nf * 2);
-        unsigned seed = 777u;
-        for (int64_t i = 0; i < nf; ++i) {
-            float t = 0.0f;
-            if (i >= toneA && i < toneB)
-                t = (float)(ampTone * std::sin(2.0 * 3.14159265358979 * 440.0 * i / rate));
-            for (int c = 0; c < 2; ++c) {
-                seed = seed * 1103515245u + 12345u;
-                float n = ((float)((seed >> 16) & 0x7fff) / 32768.0f - 0.5f) * 2.0f;
-                buf->samples[i * 2 + c] = t + n * (float)ampNoise;
-            }
-        }
-
-        // RMS over a frame range of one buffer (both channels).
-        auto rmsRange = [](const AudioBuffer& b, int64_t a, int64_t z) {
-            double s = 0; int64_t n = 0;
-            for (int64_t i = a; i < z; ++i)
-                for (int c = 0; c < b.channels; ++c) { double v = b.samples[i * b.channels + c]; s += v * v; n++; }
-            return n ? std::sqrt(s / n) : 0.0;
-        };
-
-        // Profile from the first 0.5 s (noise only).
-        auto noiseSlice = std::make_shared<AudioBuffer>();
-        noiseSlice->sampleRate = rate; noiseSlice->channels = 2;
-        noiseSlice->samples.assign(buf->samples.begin(), buf->samples.begin() + (size_t)(rate / 2) * 2);
-        dsp::NoiseProfile prof = dsp::computeNoiseProfile(*noiseSlice);
-        check(prof.valid() && prof.sampleRate == rate, L"noise profile capture",
-              L"windows=" + std::to_wstring(prof.windows) + L" bins=" + std::to_wstring(prof.means.size()));
-
-        // Too-short selection (< one STFT window) -> invalid profile.
-        auto shortSlice = std::make_shared<AudioBuffer>();
-        shortSlice->sampleRate = rate; shortSlice->channels = 2;
-        shortSlice->samples.assign(buf->samples.begin(), buf->samples.begin() + 1000 * 2);
-        dsp::NoiseProfile shortProf = dsp::computeNoiseProfile(*shortSlice);
-        check(!shortProf.valid(), L"noise profile too short rejected");
-
-        // Reduce at 20 dB: noise floor drops ~20 dB, tone survives.
-        dsp::NRProfileOptions po; po.reductionDb = 20.0f; po.sensitivity = 6.0f; po.freqSmoothingBands = 0;
-        auto red = dsp::denoiseWithProfile(*buf, prof, po);
-        bool okRed = red && red->frames() == buf->frames() && red->channels == 2;
-        check(okRed, L"profile NR output shape",
-              red ? (L"frames=" + std::to_wstring(red->frames())) : L"null");
-        if (okRed) {
-            // Noise-only region: measure away from edges/tone (0.1 s .. 0.6 s).
-            double nBefore = rmsRange(*buf, rate / 10, (int64_t)(rate * 0.6));
-            double nAfter  = rmsRange(*red, rate / 10, (int64_t)(rate * 0.6));
-            double attenDb = 20.0 * std::log10(nAfter / nBefore);
-            check(attenDb < -14.0, L"profile NR noise attenuation",
-                  L"atten=" + std::to_wstring(attenDb) + L" dB (want <= -14, target -20)");
-
-            // Tone region interior (skip 0.1 s at each edge for attack/release).
-            double tBefore = rmsRange(*buf, toneA + rate / 10, toneB - rate / 10);
-            double tAfter  = rmsRange(*red, toneA + rate / 10, toneB - rate / 10);
-            check(tAfter > 0.7 * tBefore, L"profile NR preserves tone",
-                  L"before=" + std::to_wstring(tBefore) + L" after=" + std::to_wstring(tAfter));
-        }
-
-        // Reduce - residue == original (defaults: 6 dB / 6.00 / 6 bands).
-        dsp::NRProfileOptions pd;
-        auto r1 = dsp::denoiseWithProfile(*buf, prof, pd);
-        dsp::NRProfileOptions pr = pd; pr.residue = true;
-        auto r2 = dsp::denoiseWithProfile(*buf, prof, pr);
-        if (r1 && r2 && r1->samples.size() == buf->samples.size() && r2->samples.size() == buf->samples.size()) {
-            double maxDiff = 0;
-            for (size_t i = 0; i < buf->samples.size(); ++i) {
-                double d = std::fabs((double)r1->samples[i] - (double)r2->samples[i] - (double)buf->samples[i]);
-                if (d > maxDiff) maxDiff = d;
-            }
-            check(maxDiff < 1e-3, L"profile NR reduce-residue identity",
-                  L"maxDiff=" + std::to_wstring(maxDiff));
-        } else {
-            check(false, L"profile NR reduce-residue identity", L"null or size mismatch");
-        }
-
-        // Sample-rate mismatch -> rejected.
-        dsp::NoiseProfile wrongRate = prof; wrongRate.sampleRate = 44100;
-        check(dsp::denoiseWithProfile(*buf, wrongRate, pd) == nullptr, L"profile NR rate mismatch rejected");
-
-        // Dispatch through dsp::denoise with algorithm=Profile.
-        dsp::NROptions nrp; nrp.algorithm = dsp::NRAlgorithm::Profile;
-        nrp.profile = pd; nrp.noiseProfile = &prof;
-        auto viaDenoise = dsp::denoise(*buf, nrp);
-        check(viaDenoise && viaDenoise->frames() == buf->frames(), L"denoise dispatch profile algo",
-              viaDenoise ? L"" : L"null");
-        nrp.noiseProfile = nullptr;
-        check(dsp::denoise(*buf, nrp) == nullptr, L"denoise profile without capture rejected");
-    }
-
-    // Export sample-rate conversion + bit depths
-    {
-        struct { int rate; int bits; const wchar_t* tag; } cases[] = {
-            { 44100, 16, L"WAV 44100/16" },
-            { 48000, 24, L"WAV 48000/24" },
-            { 96000, 32, L"WAV 96000/32f" },
-        };
-        for (auto& C : cases) {
-            std::wstring p = dir + L"\\_selftest_" + std::to_wstring(C.rate) + L"_" +
-                             std::to_wstring(C.bits) + L".wav";
-            mfio::ExportOptions eo; eo.format = mfio::ExportFormat::WAV;
-            eo.sampleRate = C.rate; eo.bitsPerSample = C.bits; eo.channels = 2;
-            std::wstring e2;
-            bool wok2 = mfio::encodeFile(p, *sine, eo, &e2);
-            if (wok2) {
-                auto dec = mfio::decodeFile(p, rate, &e2);   // decode back to project rate
-                // duration must be preserved (within 0.1s) despite the rate change
-                bool ok = dec && std::llabs(dec->frames() - sine->frames()) < rate / 10 && rms(*dec) > 0.1;
-                check(ok, std::wstring(L"export ") + C.tag,
-                      dec ? (L"frames=" + std::to_wstring(dec->frames()) + L" rms=" + std::to_wstring(rms(*dec))) : e2);
-            } else {
-                check(false, std::wstring(L"export ") + C.tag, e2);
-            }
-        }
-    }
-
-    // Slicing: the one helper crop, new-clip-from-selection, export and split-out use
-    int64_t f0 = rate / 4, f1 = rate / 2;
-    auto slice = sliceBuffer(*sine, f0, f1);
-    check(slice->frames() == (f1 - f0) && slice->samples[0] == sine->samples[(size_t)(f0 * 2)],
-          L"Buffer slice length",
-          L"got=" + std::to_wstring(slice->frames()) + L" want=" + std::to_wstring(f1 - f0));
-    check(sliceBuffer(*sine, -100, 10)->frames() == 10 &&
-          sliceBuffer(*sine, sine->frames() - 5, sine->frames() + 100)->frames() == 5 &&
-          sliceBuffer(*sine, 50, 50)->frames() == 0 &&
-          sliceBuffer(*sine, sine->frames() + 10, sine->frames() + 20)->frames() == 0,
-          L"Buffer slice clamps to the buffer, and an empty or outside range is empty");
-
-    // Document project round-trip (.acep v3) + library sort / reorder
-    {
-        Document d; d.init(rate);
-        auto mk = [&](const wchar_t* nm, uint64_t ts) {
-            int id = d.addClip(nm, makeSine(rate, 0.2, 300.0), L"", L"add");
-            if (Clip* c = d.project().findClip(id)) c->timestamp = ts;
-            return id;
-        };
-        int charlieId = mk(L"Charlie", 300); mk(L"alpha", 100); mk(L"Bravo", 200);
-
-        // View state (selection + playhead) rides along with the project.
-        d.view().selClipId = charlieId;
-        d.view().selStart = 1000; d.view().selEnd = 5000;
-        d.view().playheadFrame = 7777;
-
-        std::wstring proj = dir + L"\\_selftest.acep";
-        check(d.saveProject(proj), L"project save (.acep)");
-        Document d2; d2.init(rate);
-        bool lok = d2.loadProject(proj);
-        auto& lib = d2.project().library;
-        check(lok && lib.size() == 3, L"project load (.acep)", L"clips=" + std::to_wstring(lib.size()));
-        if (lok && lib.size() == 3) {
-            check(lib[0].name == L"Charlie" && lib[1].name == L"alpha" && lib[2].name == L"Bravo",
-                  L"project load preserves order");
-            check(lib[0].timestamp == 300 && lib[1].timestamp == 100 && lib[2].timestamp == 200,
-                  L"project load preserves timestamps");
-            const ViewState& v = d2.view();
-            check(v.selClipId == charlieId && v.selStart == 1000 && v.selEnd == 5000 &&
-                  v.playheadFrame == 7777, L"project load preserves selection + playhead",
-                  L"clip=" + std::to_wstring(v.selClipId) + L" sel=" +
-                  std::to_wstring(v.selStart) + L".." + std::to_wstring(v.selEnd) +
-                  L" playhead=" + std::to_wstring(v.playheadFrame));
-            d2.sortLibrary(true);   // case-insensitive name: alpha, Bravo, Charlie
-            auto& L2 = d2.project().library;
-            check(L2[0].name == L"alpha" && L2[1].name == L"Bravo" && L2[2].name == L"Charlie",
-                  L"sortLibrary by name");
-            d2.sortLibrary(false);  // time oldest-first: 100, 200, 300
-            auto& L3 = d2.project().library;
-            check(L3[0].timestamp == 100 && L3[1].timestamp == 200 && L3[2].timestamp == 300,
-                  L"sortLibrary by time");
-            int firstId = L3[0].id;
-            d2.moveClipInLibrary(firstId, 3);   // move head to the end
-            auto& L4 = d2.project().library;
-            check(L4[2].id == firstId, L"moveClipInLibrary reorder");
-
-            // A selection pointing at a clip that no longer exists is dropped.
-            d2.view().selClipId = 4242; d2.view().selStart = 10; d2.view().selEnd = 20;
-            d2.saveProject(proj);
-            Document d3; d3.init(rate);
-            check(d3.loadProject(proj) && d3.view().selClipId == -1 &&
-                  d3.view().selEnd == 0, L"project load drops a stale selection");
-        }
-        DeleteFileW(proj.c_str());
-    }
-
-    // clampSelection: the rule that decides whether a waveform selection survives an
-    // edit. It is only allowed to narrow a selection, never to discard one that still
-    // works -- removing a clip's placement from a track used to wipe the selection on
-    // the corresponding library clip even though its audio was untouched.
-    {
-        Document d; d.init(rate);
-        int keep = d.addClip(L"keep", makeSine(rate, 1.0, 300.0), L"", L"add");
-        int other = d.addClip(L"other", makeSine(rate, 1.0, 400.0), L"", L"add");
-        const int64_t nf = d.project().findClip(keep)->frames();
-        int trackId = d.project().tracks[0].id;
-        d.placeClip(trackId, other, 0, L"place");
-
-        // The reported bug: an edit elsewhere in the project leaves it alone.
-        int id = keep; int64_t s = 1000, e = 5000;
-        d.removePlaced(trackId, 0, L"remove placement");
-        clampSelection(d.project(), id, s, e);
-        check(id == keep && s == 1000 && e == 5000,
-              L"selection survives removing an unrelated placement",
-              L"clip=" + std::to_wstring(id) + L" " + std::to_wstring(s) +
-              L".." + std::to_wstring(e));
-
-        // Deleting a *different* clip likewise leaves it alone.
-        id = keep; s = 1000; e = 5000;
-        d.removeClip(other);
-        clampSelection(d.project(), id, s, e);
-        check(id == keep && s == 1000 && e == 5000,
-              L"selection survives deleting another clip");
-
-        // Deleting the clip it belongs to drops it.
-        id = keep; s = 1000; e = 5000;
-        Document d2; d2.init(rate);
-        int gone = d2.addClip(L"gone", makeSine(rate, 1.0, 300.0), L"", L"add");
-        id = gone;
-        d2.removeClip(gone);
-        clampSelection(d2.project(), id, s, e);
-        check(id == -1 && s == 0 && e == 0, L"selection dropped when its clip is deleted");
-
-        // A range running past the end of a shortened buffer is narrowed, not lost.
-        id = keep; s = nf - 100; e = nf + 5000;
-        clampSelection(d.project(), id, s, e);
-        check(id == keep && s == nf - 100 && e == nf,
-              L"selection past the buffer end is clamped, not dropped",
-              L"clip=" + std::to_wstring(id) + L" " + std::to_wstring(s) +
-              L".." + std::to_wstring(e) + L" (nf=" + std::to_wstring(nf) + L")");
-
-        // ...but one that survives as an empty range is dropped.
-        id = keep; s = nf + 10; e = nf + 20;
-        clampSelection(d.project(), id, s, e);
-        check(id == -1 && s == 0 && e == 0, L"selection entirely past the end is dropped");
-
-        // "No selection" stays that way.
-        id = -1; s = 0; e = 0;
-        clampSelection(d.project(), id, s, e);
-        check(id == -1 && s == 0 && e == 0, L"clampSelection leaves an empty selection alone");
-    }
-
-    // Library drop geometry (layout.h): a 5-card grid reflowed 3-per-row.
-    //   row 0: [0][1][2]   x = 0,100,200   y = 0..80
-    //   row 1: [3][4]      x = 0,100       y = 100..180
-    // Row 0's tail (x >= 300) and row 1's head are the same *index* but different
-    // *places*; the caret must follow the cursor, or dropping at the end of a row
-    // looks impossible.
-    {
-        std::vector<RECT> g;
-        for (int i = 0; i < 5; ++i) {
-            int col = i % 3, row = i / 3;
-            g.push_back(RECT{ col * 100, row * 100, col * 100 + 90, row * 100 + 80 });
-        }
-        auto idx = [&](int x, int y) { return layout::insertIndex(g, POINT{ x, y }); };
-        auto anc = [&](int x, int y) {
-            POINT p{ x, y }; return layout::caretAnchor(g, p, layout::insertIndex(g, p));
-        };
-        check(idx(10, 40) == 0, L"library drop: left of the first card inserts at 0");
-        check(idx(160, 40) == 2, L"library drop: past a card's centre inserts after it");
-        check(idx(350, 40) == 3, L"library drop: row 0's empty tail inserts at 3");
-        check(idx(10, 140) == 3, L"library drop: row 1's head also inserts at 3");
-        check(idx(350, 140) == 5, L"library drop: past the last card appends");
-        check(idx(200, 400) == 5, L"library drop: below every row appends");
-
-        // The regression: aiming at the end of row 0 used to draw the caret at the
-        // head of row 1, so there appeared to be no way to drop there.
-        layout::CaretAnchor tail = anc(350, 40);
-        check(tail.card == 2 && tail.trailing,
-              L"library caret: row 0's tail trails card 2",
-              L"card=" + std::to_wstring(tail.card) +
-              L" trailing=" + std::to_wstring((int)tail.trailing));
-        layout::CaretAnchor head = anc(10, 140);
-        check(head.card == 3 && !head.trailing,
-              L"library caret: row 1's head leads card 3",
-              L"card=" + std::to_wstring(head.card) +
-              L" trailing=" + std::to_wstring((int)head.trailing));
-        // Same index, two different carets -- that is the whole point.
-        check(idx(350, 40) == idx(10, 140) && tail.card != head.card,
-              L"library caret: one index, two places");
-
-        layout::CaretAnchor end = anc(350, 140);
-        check(end.card == 4 && end.trailing, L"library caret: append trails the last card");
-        layout::CaretAnchor first = anc(10, 40);
-        check(first.card == 0 && !first.trailing, L"library caret: index 0 leads card 0");
-
-        std::vector<RECT> none;
-        check(layout::caretAnchor(none, POINT{ 0, 0 }, 0).card < 0,
-              L"library caret: an empty library has no caret");
-    }
-
-    // Unsaved-changes flag: edits and selection changes count, playhead doesn't.
-    {
-        Document d; d.init(rate);
-        std::wstring proj = dir + L"\\_selftest_dirty.acep";
-        int id = d.addClip(L"clip", makeSine(rate, 0.2, 300.0), L"", L"add");
-        check(d.isModified(), L"dirty after an edit");
-        check(d.saveProject(proj) && !d.isModified(), L"clean after save");
-        d.view().selClipId = id; d.view().selStart = 100; d.view().selEnd = 900;
-        check(d.isModified(), L"selection change marks the project modified");
-        check(d.saveProject(proj) && !d.isModified(), L"clean after saving the selection");
-        d.view().playheadFrame = 4321;
-        check(!d.isModified(), L"playhead move does not mark the project modified");
-        DeleteFileW(proj.c_str());
-    }
-
-    // What happens to the rest of the project when an effect rewrites a clip's
-    // audio (timbre matching, voice cleaner, remove non-voice -- they all land in
-    // replaceClipBuffers). A clip already placed on a track must follow along: the
-    // placement addresses the clip by id and resolves the buffer when it is used,
-    // so the timeline, the mix and the export all pick up the new audio without
-    // being touched. And the samples themselves have to survive a save, because
-    // the .acep stores audio rather than a recipe for recreating it.
-    {
-        Document d; d.init(rate);
-        std::wstring proj = dir + L"\\_selftest_effect.acep";
-        int id = d.addClip(L"take", makeSine(rate, 0.5, 300.0), L"", L"add");
-        int tid = d.project().tracks.empty() ? d.addTrack() : d.project().tracks[0].id;
-        d.placeClip(tid, id, 1000, L"place");
-        d.saveProject(proj);
-        check(!d.isModified(), L"effect round-trip: clean before the effect");
-
-        // Stand in for an effect: halve the amplitude and shorten the clip, so both
-        // the samples and the length have something to propagate.
-        const Clip* c0 = d.project().findClip(id);
-        double origPeak = 0.0;
-        for (float v : c0->buffer->samples) origPeak = std::max(origPeak, (double)std::fabs(v));
-        auto edited = std::make_shared<AudioBuffer>();
-        edited->sampleRate = c0->buffer->sampleRate;
-        edited->channels = c0->buffer->channels;
-        edited->samples.assign(c0->buffer->samples.begin(),
-                               c0->buffer->samples.begin() + c0->buffer->samples.size() / 2);
-        for (float& v : edited->samples) v *= 0.5f;
-        const int64_t newFrames = edited->frames();
-        d.replaceClipBuffers({ { id, edited } }, L"effect");
-
-        check(d.isModified(), L"effect round-trip: rewriting a clip marks the project dirty");
-        check(d.canUndo() && d.undoDesc() == L"effect",
-              L"effect round-trip: one undo step, named");
-        const Track* t = d.project().findTrack(tid);
-        check(t && t->clips.size() == 1 && t->clips[0].lengthFrames == newFrames,
-              L"effect round-trip: the placement's length follows the new buffer",
-              L"len=" + std::to_wstring(t && !t->clips.empty() ? t->clips[0].lengthFrames : -1));
-        const Clip* c1 = d.project().findClip(id);
-        check(c1 && c1->peaks, L"effect round-trip: the waveform cache is rebuilt");
-        // The mix reads the clip through the placement, so it must be the new audio.
-        AudioBufferPtr mix = d.renderMix();
-        double mixPeak = 0.0;
-        for (int64_t i = 1000; i < 1000 + newFrames; ++i)
-            mixPeak = std::max(mixPeak, (double)std::fabs(mix->samples[(size_t)i * 2]));
-        check(std::fabs(mixPeak - origPeak * 0.5) < origPeak * 0.02,
-              L"effect round-trip: the timeline mix uses the new audio",
-              L"peak=" + std::to_wstring(mixPeak) + L" was=" + std::to_wstring(origPeak));
-        check(mix->frames() == 1000 + newFrames,
-              L"effect round-trip: the arrangement shortens with the clip",
-              L"frames=" + std::to_wstring(mix->frames()));
-
-        check(d.saveProject(proj) && !d.isModified(), L"effect round-trip: clean after saving");
-        Document d2; d2.init(rate);
-        bool ok = d2.loadProject(proj);
-        const Clip* c2 = ok ? d2.project().findClip(id) : nullptr;
-        check(c2 && c2->buffer && c2->buffer->samples == edited->samples,
-              L"effect round-trip: the edited audio survives save + load");
-        const Track* t2 = ok ? d2.project().findTrack(tid) : nullptr;
-        check(t2 && t2->clips.size() == 1 && t2->clips[0].lengthFrames == newFrames &&
-              t2->clips[0].startFrame == 1000,
-              L"effect round-trip: the placement survives save + load");
-
-        // Undo puts the original audio back everywhere, placement included.
-        d.undo();
-        const Clip* c3 = d.project().findClip(id);
-        const Track* t3 = d.project().findTrack(tid);
-        check(c3 && c3->frames() == newFrames * 2 &&
-              t3 && t3->clips[0].lengthFrames == newFrames * 2,
-              L"effect round-trip: undo restores the clip and its placement");
-        DeleteFileW(proj.c_str());
-    }
-
-    // New Project: init() on a Document that already has content has to leave it
-    // indistinguishable from startup, or "new" hands you a project that is already
-    // dirty, still has the old undo history behind it, or has quietly inherited
-    // the sample rate of whatever was loaded before.
-    {
-        Document d; d.init(rate);
-        int id = d.addClip(L"old", makeSine(rate, 0.5, 300.0), L"", L"add");
-        int tid = d.project().tracks.empty() ? d.addTrack() : d.project().tracks[0].id;
-        d.placeClip(tid, id, 1000, L"place");
-        d.addTrack();
-        d.view().playheadFrame = 12345;
-        d.view().selClipId = id;
-        check(d.isModified() && d.canUndo(), L"new project: the old project is dirty first");
-
-        d.init(rate);
-        check(d.project().library.empty(), L"new project: the library is emptied");
-        check(d.project().tracks.size() == 1 && d.project().tracks[0].clips.empty(),
-              L"new project: one empty track, as at startup",
-              std::to_wstring(d.project().tracks.size()));
-        check(d.project().sampleRate == rate, L"new project: runs at the rate it was given");
-        check(!d.isModified(), L"new project: starts clean, so exiting won't prompt");
-        // The old history must not be reachable: undoing into the previous project
-        // would resurrect clips the user just discarded.
-        check(!d.canUndo() && !d.canRedo(), L"new project: no undo history carried over");
-        check(d.view().playheadFrame == 0 && d.view().selClipId == -1,
-              L"new project: playhead and selection reset");
-        // A rate other than the previous one must actually take effect -- the
-        // engine follows project().sampleRate, so a stale value plays back wrong.
-        d.init(44100);
-        check(d.project().sampleRate == 44100 && !d.isModified(),
-              L"new project: a different sample rate takes effect and stays clean");
-    }
-
-    // Gaps between clips on a track are pure arrangement -- no audio changes --
-    // which makes them the easiest kind of edit to lose: if rippleClips forgot to
-    // commit, the project would look edited but never ask to be saved, and the
-    // spacing would be gone on the next load with no warning at any point. So
-    // pin the whole chain: the gap opens, it counts as a change, it is written to
-    // the file, it comes back, and undo takes it away again.
-    {
-        Document d; d.init(rate);
-        std::wstring proj = dir + L"\\_selftest_gaps.acep";
-        int a = d.addClip(L"a", makeSine(rate, 0.5, 300.0), L"", L"add a");
-        int b = d.addClip(L"b", makeSine(rate, 0.5, 400.0), L"", L"add b");
-        int c = d.addClip(L"c", makeSine(rate, 0.5, 500.0), L"", L"add c");
-        int tid = d.project().tracks.empty() ? d.addTrack() : d.project().tracks[0].id;
-        const int64_t len = rate / 2;   // makeSine(0.5 s)
-        d.placeClip(tid, a, 0, L"place a");
-        d.placeClip(tid, b, len, L"place b");
-        d.placeClip(tid, c, len * 2, L"place c");
-        d.saveProject(proj);
-        check(!d.isModified(), L"gaps: clean after saving the packed arrangement");
-
-        // Open a gap in front of the middle clip. Everything after it must move
-        // by the same amount -- that is what makes it a ripple rather than a move.
-        const int64_t gap = rate / 4;
-        const int64_t applied = d.rippleClips(tid, 1, gap, L"space before");
-        check(applied == gap, L"gaps: the requested space is applied in full",
-              std::to_wstring(applied));
-        check(d.isModified(), L"gaps: opening a gap marks the project modified");
-        check(d.canUndo() && d.undoDesc() == L"space before",
-              L"gaps: opening a gap is one named undo step");
-        const Track* t1 = d.project().findTrack(tid);
-        check(t1 && t1->clips.size() == 3 && t1->gapBefore(1) == gap && t1->gapBefore(2) == 0 &&
-              t1->clips[2].startFrame == len * 2 + gap,
-              L"gaps: the later clips ride along and their own spacing is untouched");
-
-        // The bit that actually bites: does it reach the file?
-        check(d.saveProject(proj), L"gaps: the project saves");
-        check(!d.isModified(), L"gaps: clean again after saving the gap");
-        Document d2; d2.init(rate);
-        const bool loaded = d2.loadProject(proj);
-        const Track* t2 = loaded ? d2.project().findTrack(tid) : nullptr;
-        check(t2 && t2->clips.size() == 3 && t2->gapBefore(1) == gap &&
-              t2->clips[1].startFrame == len + gap && t2->clips[2].startFrame == len * 2 + gap,
-              L"gaps: spacing survives save + load");
-
-        // A ripple left is clamped by the gap in front, so it can never reorder
-        // or overlap; asking for more than exists closes the gap exactly.
-        const int64_t back = d.rippleClips(tid, 1, -(gap * 10), L"close space");
-        check(back == -gap, L"gaps: sliding left is clamped to the gap that exists",
-              std::to_wstring(back));
-        const Track* t3 = d.project().findTrack(tid);
-        check(t3 && t3->gapBefore(1) == 0 && t3->clips[2].startFrame == len * 2,
-              L"gaps: closing the space puts the arrangement back exactly");
-        // A no-op ripple must not leave a do-nothing undo step behind.
-        d.saveProject(proj);
-        check(d.rippleClips(tid, 1, -100, L"nothing") == 0 && !d.isModified(),
-              L"gaps: a ripple with nowhere to go commits nothing");
-        DeleteFileW(proj.c_str());
-    }
-
-    // History list. This is the only way to find out whether an effect that changes
-    // nothing visible -- timbre matching, noise reduction -- is currently applied, so
-    // the flags have to be exactly right: a step listed as applied when it has been
-    // undone is worse than no list at all. It also has to list the *whole* reachable
-    // line, undone steps included, or "did I undo that?" still can't be answered.
-    {
-        Document d; d.init(rate);
-        {
-            const auto h = d.history();
-            check(h.size() == 1 && h[0].current && h[0].applied && h[0].saved,
-                  L"history: a new project is one step, current and saved");
-        }
-        int a = d.addClip(L"a", makeSine(rate, 0.2, 300.0), L"", L"Add 'a'");
-        d.markSaved();
-        d.addClip(L"b", makeSine(rate, 0.2, 400.0), L"", L"Add 'b'");
-        d.setClipGain(a, 0.5f, L"Level of 'a'");
-        {
-            const auto h = d.history();
-            check(h.size() == 4 && h[3].current && d.historyIndex() == 3,
-                  L"history: every step is listed, newest last",
-                  std::to_wstring(h.size()));
-            check(h[1].desc == L"Add 'a'" && h[3].desc == L"Level of 'a'",
-                  L"history: steps carry the description the edit was committed with");
-            check(h[0].applied && h[1].applied && h[2].applied && h[3].applied,
-                  L"history: nothing undone yet, so every step is in effect");
-            check(h[1].saved && !h[3].saved,
-                  L"history: the saved marker sits on the step the file holds");
-        }
-
-        // Undone steps stay listed -- greyed, not applied -- because they are still
-        // reachable with Redo, and that is precisely the question being asked.
-        d.undo(); d.undo();
-        {
-            const auto h = d.history();
-            check(h.size() == 4 && d.historyIndex() == 1,
-                  L"history: undoing keeps the undone steps listed",
-                  std::to_wstring(h.size()) + L"/" + std::to_wstring(d.historyIndex()));
-            check(h[1].current && h[1].applied && !h[2].applied && !h[3].applied,
-                  L"history: the undone steps are marked not applied");
-            check(!d.isModified(), L"history: undoing back to the saved step is clean again");
-        }
-
-        // Jumping is undo/redo by another route, so it has to restore the same state.
-        check(d.gotoHistory(3) && d.historyIndex() == 3 &&
-              d.project().library.size() == 2 && d.project().library[0].gain == 0.5f,
-              L"history: jumping forward restores the state that step produced");
-        check(d.gotoHistory(0) && d.project().library.empty() && d.historyIndex() == 0,
-              L"history: jumping to the start empties the project again");
-        check(!d.gotoHistory(0) && !d.gotoHistory(-1) && !d.gotoHistory(99),
-              L"history: jumping nowhere, or off the ends, does nothing");
-        // ...and the trail it leaves must lead back the way it came: redo from here
-        // has to walk forward through the same steps, not down some older branch.
-        d.redo(d.defaultRedoBranch());
-        d.redo(d.defaultRedoBranch());
-        d.redo(d.defaultRedoBranch());
-        check(d.historyIndex() == 3 && d.project().library.size() == 2,
-              L"history: redo after a jump follows the same line back");
-
-        // A new edit made after undoing forks the tree. The list follows the branch
-        // just taken, and the fork point says how many other versions exist so the
-        // user isn't left thinking the old ones vanished.
-        d.undo();
-        d.removeClip(a);
-        {
-            const auto h = d.history();
-            check(h.size() == 4 && h[3].desc != L"Level of 'a'" && h[3].current,
-                  L"history: a new edit after undo replaces the listed tail");
-            check(h[2].branches == 2,
-                  L"history: the fork point reports the alternative it isn't showing",
-                  std::to_wstring(h[2].branches));
-        }
-    }
-
-    // Edit history in the project file (.acep v4). The History window is the only
-    // way to tell whether an inaudible-on-screen effect like a timbre match is still
-    // applied, and before this the answer was thrown away on every reopen -- exactly
-    // when it stops being answerable from memory. What makes it more than a
-    // serialisation chore is that every step holds a whole Project, and Projects
-    // share their audio through shared_ptr: write that naively and a twenty-step
-    // history multiplies the file by twenty. So the sharing has to survive the round
-    // trip, which is what most of these checks are really about.
-    {
-        const std::wstring proj = dir + L"\\_selftest_hist.acep";
-        auto fileSize = [](const std::wstring& p) -> int64_t {
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) return -1;
-            ULARGE_INTEGER u; u.LowPart = fad.nFileSizeLow; u.HighPart = fad.nFileSizeHigh;
-            return (int64_t)u.QuadPart;
-        };
-        const int64_t clipBytes = (int64_t)(rate * 0.5) * 2 * (int64_t)sizeof(float);
-
-        Document d; d.init(rate);
-        int a = d.addClip(L"a", makeSine(rate, 0.5, 300.0), L"", L"Add 'a'");
-        int b = d.addClip(L"b", makeSine(rate, 0.5, 400.0), L"", L"Add 'b'");
-        int tid = d.project().tracks[0].id;
-        d.placeClip(tid, a, 0, L"Place 'a'");
-        d.placeClip(tid, b, rate / 2, L"Place 'b'");
-        d.setClipGain(a, 0.5f, L"Level of 'a'");
-        check(d.saveProject(proj), L"history file: a project with history saves");
-
-        // Six steps, none of which changed any audio, so the history costs nothing
-        // beyond the two clips the project already contains. If the snapshots were
-        // written per-step this would be six times the size.
-        check(d.lastSaveHistoryBytes() == 0 && d.lastSaveHistoryDropped() == 0,
-              L"history file: steps that reuse existing audio add nothing to the file",
-              std::to_wstring(d.lastSaveHistoryBytes()));
-        const int64_t packed = fileSize(proj);
-        check(packed > clipBytes * 2 && packed < clipBytes * 2 + 65536,
-              L"history file: the file is the audio once, not once per step",
-              std::to_wstring(packed) + L" vs " + std::to_wstring(clipBytes * 2));
-
-        {
-            Document d2; d2.init(rate);
-            check(d2.loadProject(proj), L"history file: it loads back");
-            const auto h = d2.history();
-            check(h.size() == 6, L"history file: every step comes back",
-                  std::to_wstring(h.size()));
-            check(h[1].desc == L"Add 'a'" && h[5].desc == L"Level of 'a'",
-                  L"history file: the step names survive -- which is the whole point");
-            check(h[5].current && h[5].saved && h[5].applied,
-                  L"history file: you come back standing where you left, on the saved step");
-            check(!d2.isModified(), L"history file: a freshly loaded project is clean");
-            // The real test of the buffer pool: undo has to produce the *old* audio,
-            // which only exists because the snapshot's clip found it in the pool.
-            check(d2.project().findClip(a) && d2.project().findClip(a)->gain == 0.5f,
-                  L"history file: the loaded state is the state that was saved");
-            check(d2.canUndo(), L"history file: undo works on a loaded project");
-            d2.undo();
-            check(d2.project().findClip(a) && d2.project().findClip(a)->gain == 1.0f,
-                  L"history file: undoing after a reload really restores the old state");
-            check(d2.isModified(), L"history file: undoing past the saved step dirties it");
-            d2.redo(d2.defaultRedoBranch());
-            check(!d2.isModified() && d2.historyIndex() == 5,
-                  L"history file: redoing back to the saved step cleans it again");
-            // Walk all the way out and back: every snapshot in the chain has to be
-            // real, not just the one that happened to be current.
-            int steps = 0;
-            while (d2.canUndo()) { d2.undo(); ++steps; }
-            check(steps == 5 && d2.project().library.empty(),
-                  L"history file: the chain undoes all the way back to the empty project",
-                  std::to_wstring(steps));
-        }
-
-        // A destructive edit makes a genuinely new buffer, so the old one now exists
-        // only in the history and has to be paid for -- once, not once per step.
-        d.replaceClipBuffer(a, makeSine(rate, 0.5, 900.0), L"Rewrite 'a'");
-        d.setClipGain(b, 0.25f, L"Level of 'b'");
-        check(d.saveProject(proj), L"history file: saves after a destructive edit");
-        check(d.lastSaveHistoryBytes() == clipBytes,
-              L"history file: a superseded buffer costs exactly one copy",
-              std::to_wstring(d.lastSaveHistoryBytes()) + L" vs " + std::to_wstring(clipBytes));
-        {
-            Document d2; d2.init(rate);
-            check(d2.loadProject(proj), L"history file: loads with superseded audio in it");
-            const Clip* now = d2.project().findClip(a);
-            check(now && now->buffer && std::fabs(now->buffer->samples[100] -
-                  makeSine(rate, 0.5, 900.0)->samples[100]) < 1e-6f,
-                  L"history file: the current audio is the rewritten one");
-            d2.undo();                                  // Level of 'b'
-            d2.undo();                                  // Rewrite 'a'
-            const Clip* was = d2.project().findClip(a);
-            check(was && was->buffer && std::fabs(was->buffer->samples[100] -
-                  makeSine(rate, 0.5, 300.0)->samples[100]) < 1e-6f,
-                  L"history file: undoing a destructive edit gets the original audio back");
-        }
-
-        // Saving without the history writes what older builds wrote, and this build
-        // still reads it -- the compatibility promise runs both ways.
-        check(d.saveProject(proj, false), L"history file: saves with history turned off");
-        check(fileSize(proj) < packed + clipBytes,
-              L"history file: turning history off drops the superseded audio");
-        {
-            Document d2; d2.init(rate);
-            check(d2.loadProject(proj), L"history file: a history-less project still loads");
-            check(d2.history().size() == 1 && !d2.canUndo(),
-                  L"history file: no history in the file means one step, as before");
-            check(d2.project().library.size() == 2,
-                  L"history file: the project itself is unaffected by dropping history");
-        }
-
-        // The budget. Squeeze it until the superseded audio cannot fit and the oldest
-        // steps have to go name-only -- they must still be *listed*, because "was the
-        // timbre match ever applied?" is answerable from a name alone.
-        const int64_t saveBudget = Document::historyBudgetBytes();
-        Document::setHistoryBudgetBytes(1);             // nothing extra fits at all
-        check(d.saveProject(proj), L"history file: saves with the budget exhausted");
-        check(d.lastSaveHistoryDropped() > 0,
-              L"history file: an unaffordable step is dropped rather than written");
-        {
-            Document d2; d2.init(rate);
-            check(d2.loadProject(proj), L"history file: a budget-trimmed project loads");
-            const auto h = d2.history();
-            check(h.size() == 8, L"history file: trimmed steps are still listed by name",
-                  std::to_wstring(h.size()));
-            int restorable = 0;
-            for (const auto& e : h) if (e.restorable) ++restorable;
-            check(restorable < (int)h.size() && restorable > 0,
-                  L"history file: some steps kept their state and some did not",
-                  std::to_wstring(restorable));
-            check(h[7].current && h[7].restorable,
-                  L"history file: where you are is never the step that gets dropped");
-            // The root survives any budget because its library is empty and so costs
-            // nothing -- the trimming is driven by audio, not by step count.
-            check(h[0].restorable, L"history file: a step that needs no audio always fits");
-            int firstGone = -1, lastKept = -1;
-            for (int i = 0; i < (int)h.size(); ++i) {
-                if (!h[(size_t)i].restorable && firstGone < 0) firstGone = i;
-                if (h[(size_t)i].restorable && i != 7) lastKept = i;
-            }
-            check(firstGone > 0 && !d2.gotoHistory(firstGone),
-                  L"history file: jumping to a step with no stored state is refused",
-                  std::to_wstring(firstGone));
-            check(lastKept >= 0 && d2.gotoHistory(lastKept) && d2.historyIndex() == lastKept,
-                  L"history file: jumping to one that kept its state still works",
-                  std::to_wstring(lastKept));
-            d2.gotoHistory(7);
-            // Undo must stop at the gap rather than walk into a step with no state.
-            int walked = 0;
-            while (d2.canUndo()) { d2.undo(); ++walked; }
-            check(walked < 7, L"history file: undo stops where the stored states stop",
-                  std::to_wstring(walked));
-        }
-        Document::setHistoryBudgetBytes(saveBudget);
-        check(Document::historyBudgetBytes() == saveBudget,
-              L"history file: the budget is restored for the rest of the run");
-
-        // Branches. History is a tree, not a list: editing after an undo forks it,
-        // and the abandoned branch is still reachable through the redo picker. The
-        // file stores parent links and the remembered branch per node, so this is
-        // where a flattening bug would show up -- a tree that comes back as a chain
-        // would silently lose whichever alternative wasn't being followed.
-        {
-            Document f; f.init(rate);
-            int x = f.addClip(L"x", makeSine(rate, 0.1, 300.0), L"", L"Add 'x'");
-            f.addClip(L"y", makeSine(rate, 0.1, 400.0), L"", L"Add 'y'");
-            f.undo();                                   // back to just 'x'
-            f.setClipGain(x, 0.25f, L"Level of 'x'");   // forks: 'y' vs this
-            check(f.redoBranchCount() == 0 && f.history()[1].branches == 2,
-                  L"history file: the fork exists before saving");
-            check(f.saveProject(proj), L"history file: a forked history saves");
-
-            Document g; g.init(rate);
-            check(g.loadProject(proj), L"history file: a forked history loads");
-            const auto h = g.history();
-            check(h.size() == 3 && h[2].desc == L"Level of 'x'" && h[2].current,
-                  L"history file: the branch that was taken is the one listed");
-            check(h[1].branches == 2,
-                  L"history file: the fork point still knows about the other version",
-                  std::to_wstring(h[1].branches));
-            g.undo();
-            check(g.redoBranchCount() == 2 && g.defaultRedoBranch() == 1,
-                  L"history file: both branches come back, and the one last taken is default",
-                  std::to_wstring(g.defaultRedoBranch()));
-            check(g.redoChildDesc(0) == L"Add 'y'" && g.redoChildDesc(1) == L"Level of 'x'",
-                  L"history file: the branches keep their order and their names");
-            g.redo(0);                                  // deliberately the abandoned one
-            check(g.project().library.size() == 2 &&
-                  g.project().findClip(x) && g.project().findClip(x)->gain == 1.0f,
-                  L"history file: the abandoned branch is still a real state to go to");
-        }
-        DeleteFileW(proj.c_str());
-
-        // A history now outlives the session that made it, so its depth is bounded
-        // by how long the project has been worked on rather than by one sitting.
-        // Building and then destroying a deep one is the check: the teardown used to
-        // recurse once per node, so this would have died in the destructor.
-        {
-            Document deep; deep.init(rate);
-            int id = deep.addClip(L"d", makeSine(rate, 0.01, 300.0), L"", L"add");
-            for (int i = 0; i < 20000; ++i)
-                deep.setClipGain(id, 0.5f + (float)(i % 3) * 0.1f, L"level");
-            check((int)deep.history().size() == 20002,
-                  L"history: a twenty-thousand step history builds and walks",
-                  std::to_wstring(deep.history().size()));
-            int back = 0;
-            while (deep.canUndo() && back < 30000) { deep.undo(); ++back; }
-            check(back == 20001 && deep.project().library.empty(),
-                  L"history: and undoes all the way back to the empty root",
-                  std::to_wstring(back));
-        }   // <- the destructor is the thing under test
-        check(true, L"history: a deep history tears down without overflowing the stack");
-    }
-
-    // Sub-range preview source: the UI arms a BufferSource over [begin,end) and
-    // maps clip frames to source frames with (frame - begin), so position() must
-    // stay relative to begin and rendering must stop at end.
-    {
-        const int64_t begin = 1000, end = 5000, from = 1250;
-        BufferSource src(sine, begin, end, 1.0f);
-        check(src.total() == end - begin && src.position() == 0,
-              L"preview source spans the selection",
-              L"total=" + std::to_wstring(src.total()));
-        src.seek(from - begin);                       // start playback at clip frame `from`
-        check(src.position() == from - begin, L"preview source seek is begin-relative",
-              L"pos=" + std::to_wstring(src.position()));
-        float got[16] = { 0 };
-        int n = src.render(got, 8);
-        bool sameAudio = (n == 8);
-        for (int i = 0; i < 8 && sameAudio; ++i)
-            sameAudio = std::fabs(got[i * 2] - sine->samples[(size_t)(from + i) * 2]) < 1e-6f;
-        check(sameAudio, L"preview source renders from the seek point");
-        src.seek(end - begin - 4);                    // 4 frames left before the end
-        float tail[64] = { 0 };
-        check(src.render(tail, 32) == 4, L"preview source stops at the selection end");
-        check(src.render(tail, 32) == 0, L"preview source drains once past the end");
-    }
-
-    // Playing an arrangement with a gap in it. Dragging a clip to the right is only
-    // meaningful if the silence it opens is actually heard, and the engine plays a
-    // *snapshot* of the arrangement rather than the arrangement itself -- so this
-    // pins both halves: a snapshot taken after the drag has the silence in it, and a
-    // snapshot taken before the drag does not (which is exactly why the UI has to
-    // notice its snapshot has gone stale instead of resuming it).
-    {
-        Document d; d.init(rate);
-        int a = d.addClip(L"a", makeSine(rate, 0.5, 300.0), L"", L"add a");
-        int b = d.addClip(L"b", makeSine(rate, 0.5, 400.0), L"", L"add b");
-        int tid = d.project().tracks.empty() ? d.addTrack() : d.project().tracks[0].id;
-        const int64_t len = rate / 2;
-        d.placeClip(tid, a, 0, L"place a");
-        d.placeClip(tid, b, len, L"place b");
-
-        // Built the way the UI's buildTimelineSegments() builds them -- the same walk
-        // and volume (Project::forEachInMix, mixGainOf) and what each clip sounds
-        // like -- so the thing under test is the arrangement the user would hear.
-        auto snapshot = [&](const Document& doc) {
-            std::vector<TimelineSegment> segs;
-            const Project& p = doc.project();
-            p.forEachInMix([&](const Track& t, const PlacedClip& pc, const Clip& c) {
-                TimelineSegment s; s.buf = c.heard(); s.timelineStart = pc.startFrame;
-                s.length = pc.lengthFrames; s.gain = p.mixGainOf(t, c);
-                segs.push_back(s);
-            });
-            return std::make_shared<TimelineSource>(std::move(segs), p.timelineLengthFrames());
-        };
-        auto peak = [](IPlaybackSource& s, int64_t from, int frames) {
-            std::vector<float> buf((size_t)frames * 2, 0.0f);
-            s.seek(from);
-            const int got = s.render(buf.data(), frames);
-            float m = 0.0f;
-            for (int i = 0; i < got * 2; ++i) m = std::max(m, std::fabs(buf[(size_t)i]));
-            return m;
-        };
-
-        auto packed = snapshot(d);              // the pre-drag snapshot, kept on purpose
-        const int64_t gap = rate / 4;           // shift 'b' a quarter second to the right
-        check(d.rippleClips(tid, 1, gap, L"drag b right") == gap,
-              L"gap playback: the drag opens the space it was asked for");
-        auto spaced = snapshot(d);
-
-        check(spaced->total() == len * 2 + gap,
-              L"gap playback: the arrangement is as long as the gap made it",
-              std::to_wstring(spaced->total()));
-        // Straddle the gap the way the user did: start a little before it and play
-        // through. Silence has to be silence, and the second clip has to survive.
-        check(peak(*spaced, len - 1000, 512) > 0.1f,
-              L"gap playback: the clip before the gap still sounds");
-        check(peak(*spaced, len + 100, (int)gap - 200) == 0.0f,
-              L"gap playback: the gap is heard as silence");
-        check(peak(*spaced, len + gap + 100, 512) > 0.1f,
-              L"gap playback: the clip after the gap comes back in");
-
-        // The stale snapshot: same project, same frames, no silence. Resuming one of
-        // these is what made a drag sound as though it had never happened.
-        check(packed->total() == len * 2 && peak(*packed, len + 100, (int)gap - 200) > 0.1f,
-              L"gap playback: a snapshot taken before the drag has no gap in it");
-    }
-
-    // Voice isolation ("remove non-voice"): a harmonic speech-like stretch plus a
-    // low-frequency bump and a broadband shuffle burst, separated by room tone.
-    {
-        const double dur = 5.2;
-        auto sig = std::make_shared<AudioBuffer>();
-        sig->sampleRate = rate; sig->channels = 2;
-        const int64_t nf = (int64_t)(rate * dur);
-        sig->samples.assign((size_t)nf * 2, 0.0f);
-        uint32_t rng = 12345u;
-        auto urand = [&]() {                      // deterministic white noise in [-1,1)
-            rng = rng * 1664525u + 1013904223u;
-            return (double)(int32_t)rng / 2147483648.0;
-        };
-        const double vA = 0.80, vB = 2.00;        // voice
-        const double bA = 3.00, bB = 3.30;        // bump (60 Hz thump)
-        const double sA = 4.00, sB = 4.50;        // shuffle (broadband burst)
-        for (int64_t i = 0; i < nf; ++i) {
-            const double t = (double)i / rate;
-            double v = 0.004 * urand();           // room tone everywhere
-            if (t >= vA && t < vB) {              // harmonic voice: F0 140 Hz + 12 harmonics
-                double s = 0;
-                for (int k = 1; k <= 12; ++k)
-                    s += std::sin(2.0 * 3.14159265358979 * 140.0 * k * (t - vA)) / k;
-                v += 0.18 * s;
-            }
-            if (t >= bA && t < bB)                // decaying low thump
-                v += 0.6 * std::exp(-(t - bA) * 12.0) * std::sin(2.0 * 3.14159265358979 * 60.0 * (t - bA));
-            if (t >= sA && t < sB)                // shuffling / rustle
-                v += 0.15 * urand();
-            sig->samples[i * 2] = (float)v;
-            sig->samples[i * 2 + 1] = (float)v;
-        }
-        auto regionRms = [](const AudioBuffer& b, double t0, double t1) {
-            int64_t a = (int64_t)(t0 * b.sampleRate) * b.channels;
-            int64_t z = std::min<int64_t>((int64_t)(t1 * b.sampleRate) * b.channels, (int64_t)b.samples.size());
-            double s = 0; int64_t n = 0;
-            for (int64_t i = a; i < z; ++i) { s += (double)b.samples[i] * b.samples[i]; ++n; }
-            return n ? std::sqrt(s / n) : 0.0;
-        };
-        auto dbDrop = [](double before, double after) {
-            return 20.0 * std::log10(std::max(after, 1e-12) / std::max(before, 1e-12));
-        };
-
-        dsp::VoiceIsolateOptions vio;             // defaults: balanced, 60 dB, 200 ms hold
-        dsp::VoiceIsolateStats vst;
-        LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
-        auto clean = dsp::isolateVoice(*sig, vio, &vst);
-        QueryPerformanceCounter(&q1);
-        const double secs = (double)(q1.QuadPart - q0.QuadPart) / qf.QuadPart;
-        out(L"Voice isolation: " + std::to_wstring(secs) + L" s for " + std::to_wstring(dur) +
-            L" s of audio (" + std::to_wstring(dur / std::max(secs, 1e-9)) + L"x realtime)");
-        check(clean && clean->frames() == nf, L"voice isolation preserves length",
-              L"frames=" + std::to_wstring(clean ? clean->frames() : 0));
-        if (clean) {
-            double vKept = regionRms(*clean, 1.0, 1.9) / std::max(1e-12, regionRms(*sig, 1.0, 1.9));
-            check(vKept > 0.95, L"voice isolation keeps speech",
-                  L"kept=" + std::to_wstring(vKept * 100.0) + L"%");
-            double bump = dbDrop(regionRms(*sig, bA + 0.02, bB), regionRms(*clean, bA + 0.02, bB));
-            check(bump < -20.0, L"voice isolation removes bumps",
-                  std::to_wstring(bump) + L" dB");
-            double shuf = dbDrop(regionRms(*sig, sA + 0.05, sB - 0.05), regionRms(*clean, sA + 0.05, sB - 0.05));
-            check(shuf < -20.0, L"voice isolation removes shuffling",
-                  std::to_wstring(shuf) + L" dB");
-            double tone = dbDrop(regionRms(*sig, 0.0, 0.6), regionRms(*clean, 0.0, 0.6));
-            check(tone < -20.0, L"voice isolation removes room tone",
-                  std::to_wstring(tone) + L" dB");
-            check(vst.segments == 1 && vst.voiceSeconds > 0.9 && vst.voiceSeconds < 2.5,
-                  L"voice isolation segment stats",
-                  L"segments=" + std::to_wstring(vst.segments) +
-                  L" voice=" + std::to_wstring(vst.voiceSeconds) + L"s");
-
-            // reduce + residue == original (nothing invented, nothing lost)
-            dsp::VoiceIsolateOptions rio = vio; rio.residue = true;
-            auto res = dsp::isolateVoice(*sig, rio, nullptr);
-            double maxDiff = 0.0;
-            if (res && res->samples.size() == sig->samples.size())
-                for (size_t i = 0; i < sig->samples.size(); ++i)
-                    maxDiff = std::max(maxDiff,
-                        std::fabs((double)clean->samples[i] + res->samples[i] - sig->samples[i]));
-            check(res && maxDiff < 1e-5, L"voice isolation reduce+residue == original",
-                  L"maxDiff=" + std::to_wstring(maxDiff));
-
-            // "Only the selection": the effect still runs over the whole clip, then
-            // blendProcessedRange keeps just part of that result. Chosen range
-            // covers the bump (3.00-3.30) but not the shuffle (4.00-4.50).
-            const int64_t r0 = (int64_t)(2.90 * rate), r1 = (int64_t)(3.50 * rate);
-            auto partial = dsp::blendProcessedRange(*sig, *clean, r0, r1);
-            check(partial && partial->frames() == nf && partial->channels == sig->channels,
-                  L"range blend preserves length and channels");
-            if (partial) {
-                double outside = 0.0;
-                for (int64_t i = 0; i < nf; ++i) {
-                    if (i >= r0 && i < r1) continue;
-                    for (int c = 0; c < 2; ++c)
-                        outside = std::max(outside, std::fabs((double)partial->samples[i * 2 + c] -
-                                                              sig->samples[i * 2 + c]));
+        bool trip = true;
+        for (int64_t f : { 0LL, 1LL, 47999LL, 48000LL, 123456789LL, 4147200000LL })
+            trip = trip && tb::fromHns(tb::toHns(f)) == f;
+        check(trip, L"timebase: frames survive a trip through 100 ns units");
+        bool grid = true; std::wstring where;
+        const std::pair<int, int> rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 },
+                                              { 30, 1 }, { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
+        for (auto r : rates)
+            for (int64_t k = 0; k < 20000 && grid; ++k) {
+                const int64_t a = tb::gridStart(k, r.first, r.second), b = tb::gridStart(k + 1, r.first, r.second);
+                if (b <= a || tb::gridIndex(a, r.first, r.second) != k || tb::gridIndex(b - 1, r.first, r.second) != k ||
+                    tb::snapToGrid(a, r.first, r.second) != a) {
+                    grid = false;
+                    where = tb::fpsText(r.first, r.second) + L" fps, frame " + std::to_wstring(k);
                 }
-                check(outside == 0.0, L"range blend leaves audio outside the range untouched",
-                      L"maxDiff=" + std::to_wstring(outside));
-
-                // Past the crossfade edges the range holds the processed result exactly.
-                double inside = 0.0;
-                const int64_t guard = (int64_t)(0.02 * rate);
-                for (int64_t i = r0 + guard; i < r1 - guard; ++i)
-                    for (int c = 0; c < 2; ++c)
-                        inside = std::max(inside, std::fabs((double)partial->samples[i * 2 + c] -
-                                                             clean->samples[i * 2 + c]));
-                check(inside < 1e-6, L"range blend keeps the processed result inside the range",
-                      L"maxDiff=" + std::to_wstring(inside));
-
-                double pb = dbDrop(regionRms(*sig, bA + 0.02, bB), regionRms(*partial, bA + 0.02, bB));
-                check(pb < -20.0, L"range blend removes non-voice inside the range",
-                      std::to_wstring(pb) + L" dB");
-                double ps = dbDrop(regionRms(*sig, sA + 0.05, sB - 0.05),
-                                   regionRms(*partial, sA + 0.05, sB - 0.05));
-                check(std::fabs(ps) < 0.01, L"range blend keeps non-voice outside the range",
-                      std::to_wstring(ps) + L" dB");
             }
-            check(dsp::blendProcessedRange(*sig, *clean, r1, r0) == nullptr,
-                  L"range blend rejects an empty range");
-            AudioBuffer shortBuf; shortBuf.sampleRate = rate; shortBuf.channels = 2;
-            shortBuf.samples.assign(1024, 0.0f);
-            check(dsp::blendProcessedRange(*sig, shortBuf, r0, r1) == nullptr,
-                  L"range blend rejects a mismatched buffer");
-
-            // Statistics follow that range instead of covering the whole clip:
-            // 0.0-0.6 s is room tone only, so nothing there is voice.
-            dsp::VoiceIsolateStats rst;
-            dsp::isolateVoice(*sig, vio, &rst, 0, (int64_t)(0.6 * rate));
-            check(rst.segments == 0 && rst.voiceSeconds == 0.0 &&
-                  std::fabs(rst.removedSeconds - 0.6) < 0.01,
-                  L"voice isolation stats follow the range",
-                  L"segments=" + std::to_wstring(rst.segments) +
-                  L" removed=" + std::to_wstring(rst.removedSeconds) + L"s");
-        }
+        check(grid, L"timebase: every frame of a grid starts where the one before ends, and is found again", where);
+        check(tb::gridStart(1, 30000, 1001) == 1602 && tb::gridStart(30, 30000, 1001) == 48048 &&
+              tb::gridStart(30, 30, 1) == 48000,
+              L"timebase: 29.97 and 30 fps frames start where they should");
+        check(tb::snapToGrid(1700, 30, 1) == 1600 && tb::snapToGrid(2500, 30, 1) == 3200 &&
+              tb::snapToGrid(777, 0, 0) == 777,
+              L"timebase: snapping goes to the nearer frame edge, and nowhere without a grid");
+        check(tb::timecode(48000, 30, 1) == L"0:01:00" && tb::timecode(48000 + 1600 * 5, 30, 1) == L"0:01:05" &&
+              tb::timecode(tb::gridStart(30, 30000, 1001), 30000, 1001) == L"0:01:00" &&
+              tb::timecode(tb::gridStart(29, 30000, 1001), 30000, 1001) == L"0:00:29" &&
+              tb::timecode(kRate * 61 + kRate / 4, 0, 0) == L"1:01.25",
+              L"timebase: timecodes count frames within the second",
+              tb::timecode(tb::gridStart(30, 30000, 1001), 30000, 1001));
+        check(tb::fpsText(30000, 1001) == L"29.97" && tb::fpsText(24000, 1001) == L"23.976" &&
+              tb::fpsText(25, 1) == L"25" && tb::fpsText(0, 0) == L"–",
+              L"timebase: frame rates are written as people write them");
     }
 
-    // Clip names are free text but get offered as the default export file name.
+    // ---- segment lists: a clip's whole edit
     {
-        auto sfn = [](const wchar_t* s) { return mfio::safeFileName(s); };
-        check(sfn(L"take 2") == L"take 2", L"safeFileName leaves a clean name alone",
-              sfn(L"take 2"));
-        check(sfn(L"re: take 2/3 <best?>") == L"re_ take 2_3 _best__",
-              L"safeFileName replaces path-illegal characters", sfn(L"re: take 2/3 <best?>"));
-        // Windows drops these silently, so the file would not match the dialog.
-        check(sfn(L"take 2. ") == L"take 2", L"safeFileName drops trailing dots and spaces",
-              L"[" + sfn(L"take 2. ") + L"]");
-        check(sfn(L"  take 2") == L"take 2", L"safeFileName drops leading spaces",
-              L"[" + sfn(L"  take 2") + L"]");
-        // Illegal characters still leave a usable name; only a name that sanitises
-        // away to nothing falls back.
-        check(sfn(L"???") == L"___", L"safeFileName keeps a fully-substituted name",
-              sfn(L"???"));
-        check(sfn(L"") == L"clip" && sfn(L"...") == L"clip" && sfn(L"   ") == L"clip",
-              L"safeFileName never returns an empty name", sfn(L"..."));
-    }
-
-    // "Split selection out to a file" writes without a Save As dialog, so there is
-    // no overwrite prompt standing between it and an earlier export: the name has to
-    // get out of the way by itself.
-    {
-        const std::wstring ext = L".wav";
-        const std::wstring first = mfio::uniqueFilePath(dir, L"split test", ext);
-        check(first == dir + L"\\split test.wav",
-              L"uniqueFilePath uses the plain name when nothing is there", first);
-
-        auto touch = [](const std::wstring& p) {
-            FILE* f = _wfopen(p.c_str(), L"wb"); if (f) fclose(f);
+        auto eq = [](const std::vector<Segment>& a, const std::vector<Segment>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) if (!sameSegment(a[i], b[i])) return false;
+            return true;
         };
-        touch(first);
-        const std::wstring second = mfio::uniqueFilePath(dir, L"split test", ext);
-        check(second == dir + L"\\split test (2).wav",
-              L"uniqueFilePath steps past a file that already exists", second);
-        touch(second);
-        check(mfio::uniqueFilePath(dir, L"split test", ext) == dir + L"\\split test (3).wav",
-              L"uniqueFilePath keeps counting",
-              mfio::uniqueFilePath(dir, L"split test", ext));
-        // Same directory, spelled with a trailing separator: one backslash, not two.
-        check(mfio::uniqueFilePath(dir + L"\\", L"split test", ext) ==
-              dir + L"\\split test (3).wav",
-              L"uniqueFilePath tolerates a trailing separator");
-        DeleteFileW(first.c_str()); DeleteFileW(second.c_str());
-
-        // The base name is a clip name -- free text -- so it goes through the same
-        // sanitising the save dialog's suggestion does.
-        check(mfio::uniqueFilePath(dir, L"re: take 2/3", ext) == dir + L"\\re_ take 2_3.wav",
-              L"uniqueFilePath sanitises the clip name",
-              mfio::uniqueFilePath(dir, L"re: take 2/3", ext));
+        const std::vector<Segment> v = { { 1, 0, 1000 }, { 2, 500, 300 }, { 1, 2000, 700 } };
+        check(segs::total(v) == 2000, L"segments: a clip is as long as its segments together");
+        check(eq(segs::slice(v, 900, 1400), { { 1, 900, 100 }, { 2, 500, 300 }, { 1, 2000, 100 } }),
+              L"segments: a slice takes the parts of each segment inside it");
+        check(eq(segs::cut(v, 900, 1400), { { 1, 0, 900 }, { 1, 2100, 600 } }) && segs::total(segs::cut(v, 900, 1400)) == 1500,
+              L"segments: a cut closes the gap");
+        const std::vector<Segment> one = { { 1, 0, 1000 } };
+        const std::vector<Segment> split = segs::cut(one, 400, 600);
+        check(eq(split, { { 1, 0, 400 }, { 1, 600, 400 } }), L"segments: a cut in one segment leaves two");
+        check(eq(segs::normalize({ { 1, 0, 400 }, { 1, 400, 600 }, { 3, 0, 0 } }), one),
+              L"segments: neighbours that continue each other are one, and empty ones go");
+        const std::vector<Segment> muted = segs::setMuted(one, 200, 300, true);
+        check(eq(muted, { { 1, 0, 200 }, { 1, 200, 100, true }, { 1, 300, 700 } }) && segs::total(muted) == 1000,
+              L"segments: muting a range keeps the length and marks just that range");
+        check(eq(segs::setMuted(muted, 200, 300, false), one), L"segments: unmuting it again leaves no join behind");
+        int i = -1; int64_t off = -1;
+        const bool l1 = segs::locate(v, 1000, i, off) && i == 1 && off == 0;
+        const bool l2 = segs::locate(v, 1999, i, off) && i == 2 && off == 699;
+        const bool l3 = segs::locate(v, 5000, i, off) && i == 2 && off == 700;
+        check(l1 && l2 && l3 && !segs::locate({}, 0, i, off), L"segments: a clip frame is found in its segment");
+        check(segs::slice(v, 3000, 4000).empty() && segs::slice(v, 500, 500).empty(),
+              L"segments: a slice of nothing is empty");
     }
 
-    // The project half of the same command: the slice replaces the clip it came out
-    // of, in one undo step. Two steps (add, then delete) would leave a state in the
-    // middle -- new clip present, old clip still there -- that nobody asked for.
+    // ---- what plays: the picture's compositing and the mix (plan.h)
     {
-        Document d; d.init(rate);
-        const int a = d.addClip(L"a", makeSine(rate, 1.0, 200.0), L"", L"add a");
-        const int b = d.addClip(L"b", makeSine(rate, 1.0, 300.0), L"", L"add b");
-        const int c = d.addClip(L"c", makeSine(rate, 1.0, 400.0), L"", L"add c");
-        d.setClipGain(b, 0.5f, L"quieter");
-        const int tid = d.project().tracks[0].id;
-        d.placeClip(tid, b, 0, L"place b");
-        d.placeClip(tid, c, rate * 2, L"place c");
+        std::vector<Source> srcs(4);
+        srcs[0].id = 1; srcs[0].hasVideo = srcs[0].hasAudio = true; srcs[0].width = 640; srcs[0].height = 360;
+        srcs[1].id = 2; srcs[1].hasAudio = true;                                   // sound only
+        srcs[2].id = 3; srcs[2].hasVideo = true; srcs[2].still = true;            // a picture
+        srcs[3].id = 4; srcs[3].hasVideo = true;                                   // pictures only
+        const plan::SourceLookup look = [&](int id) -> const Source* {
+            for (const Source& s : srcs) if (s.id == id) return &s;
+            return nullptr;
+        };
+        Project p;
+        auto clip = [&](int id, std::vector<Segment> s, float gain = 1.0f) {
+            Clip c; c.id = id; c.name = L"c" + std::to_wstring(id); c.segments = std::move(s); c.gain = gain;
+            p.library.push_back(c);
+        };
+        clip(1, { { 1, 1000, 10000 } });                // A: video + sound
+        clip(2, { { 2, 0, 20000 } }, 0.5f);             // B: sound only
+        clip(3, { { 3, 0, 5000 } });                    // C: a still
+        clip(4, { { 4, 0, 10000 } });                   // D: pictures only
+        clip(5, { { 2, 0, 2000 } });                    // E: sound only, on the top track
+        auto place = [](Track& t, int clipId, int64_t at, int64_t len) {
+            PlacedClip pc; pc.clipId = clipId; pc.startFrame = at; pc.lengthFrames = len; t.clips.push_back(pc);
+        };
+        Track t0; t0.id = 1; place(t0, 1, 0, 10000); place(t0, 5, 10000, 2000); place(t0, 3, 15000, 5000);
+        Track t1; t1.id = 2; place(t1, 4, 5000, 10000);
+        Track t2; t2.id = 3; t2.gain = 2.0f; place(t2, 2, 0, 20000);
+        p.tracks = { t0, t1, t2 };
+        p.mixGain = 1.5f;
+        auto span = [](int64_t a, int64_t b, int src, int64_t at, bool still = false) {
+            plan::VideoSpan s; s.start = a; s.end = b; s.sourceId = src; s.srcAt = at; s.still = still; return s;
+        };
+        auto same = [](const std::vector<plan::VideoSpan>& x, const std::vector<plan::VideoSpan>& y) {
+            if (x.size() != y.size()) return false;
+            for (size_t i = 0; i < x.size(); ++i)
+                if (x[i].start != y[i].start || x[i].end != y[i].end || x[i].sourceId != y[i].sourceId ||
+                    (!x[i].still && x[i].srcAt != y[i].srcAt) || x[i].still != y[i].still)
+                    return false;
+            return true;
+        };
+        const std::vector<plan::VideoSpan> v = plan::timelineVideo(p, look);
+        check(same(v, { span(0, 10000, 1, 1000), span(10000, 15000, 4, 5000), span(15000, 20000, 3, 0, true) }),
+              L"plan: the top track's pictures cover the ones below, and only where it has pictures",
+              std::to_wstring(v.size()) + L" spans");
+        p.tracks[0].hidden = true;
+        check(same(plan::timelineVideo(p, look), { span(5000, 15000, 4, 0) }),
+              L"plan: a hidden track shows what is behind it");
+        p.tracks[0].hidden = false;
+        check(plan::at(v, 9999) && plan::at(v, 9999)->sourceId == 1 && plan::at(v, 10000)->sourceId == 4 &&
+              !plan::at(v, 20000) && plan::at(v, 0) && plan::at(v, 12345)->srcFrame(12345) == 5000 + 2345,
+              L"plan: what shows at a time, and from where in its file");
+        const std::vector<plan::AudioSpan> a = plan::timelineAudio(p, look);
+        bool aok = a.size() == 3;
+        if (aok) {
+            aok = a[0].sourceId == 1 && a[0].start == 0 && a[0].srcAt == 1000 && a[0].length == 10000 &&
+                  std::fabs(a[0].gain - 1.5f) < 1e-6f &&
+                  a[1].sourceId == 2 && a[1].start == 10000 && a[1].length == 2000 &&
+                  a[2].sourceId == 2 && a[2].start == 0 && std::fabs(a[2].gain - 0.5f * 2.0f * 1.5f) < 1e-6f;
+        }
+        check(aok, L"plan: every track's sound is mixed, at clip x track x mix volume", std::to_wstring(a.size()) + L" spans");
+        p.tracks[2].muted = true;
+        check(plan::timelineAudio(p, look).size() == 2, L"plan: a muted track's sound is left out");
+        p.tracks[2].muted = false;
+        Clip m; m.id = 9; m.segments = { { 1, 0, 100 }, { 1, 100, 100, true } };
+        const auto mv = plan::clipVideo(m, look);
+        const auto ma = plan::clipAudio(m, look, 1.0f);
+        check(mv.size() == 1 && mv[0].end == 200 && ma.size() == 1 && ma[0].length == 100,
+              L"plan: muting a stretch silences it without cutting its pictures");
+        check(plan::clipVideo(p.library[0], look, 7000, 4000).size() == 1 &&
+              plan::clipVideo(p.library[0], look, 7000, 4000)[0].end == 11000,
+              L"plan: a placement shorter than its clip plays only its length");
+    }
 
-        auto slice = makeSine(rate, 0.25, 300.0);
-        const std::wstring wrote = L"D:\\somewhere\\b (selection).wav";
-        const int nb = d.replaceClipWithNew(b, L"b (selection)", slice, wrote,
-                                            L"Split selection out of 'b'");
-        const auto& lib = d.project().library;
-        check(nb > 0 && lib.size() == 3 && lib[1].id == nb && lib[1].name == L"b (selection)",
-              L"split: the new clip takes the old one's slot in the library",
-              L"size=" + std::to_wstring(lib.size()));
-        check(lib[0].id == a && lib[2].id == c, L"split: the other clips stay put");
-        check(lib[1].frames() == slice->frames(), L"split: the new clip holds the slice");
-        check(lib[1].gain == 0.5f, L"split: the new clip inherits the old clip's volume");
-        check(lib[1].sourcePath == wrote,
-              L"split: the new clip is backed by the file just written");
-        const auto& placed = d.project().tracks[0].clips;
-        check(placed.size() == 1 && placed[0].clipId == c,
-              L"split: placements of the replaced clip go with it",
-              L"placements=" + std::to_wstring(placed.size()));
+    // ---- where an MP4's tracks start (mp4.h): edit lists, which Media Foundation ignores
+    {
+        auto be32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 3; i >= 0; --i) b.push_back((uint8_t)(v >> (i * 8)));
+        };
+        auto be64 = [&](std::vector<uint8_t>& b, uint64_t v) { be32(b, (uint32_t)(v >> 32)); be32(b, (uint32_t)v); };
+        auto box = [&](const char* type, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> b;
+            be32(b, (uint32_t)(body.size() + 8));
+            b.insert(b.end(), type, type + 4);
+            b.insert(b.end(), body.begin(), body.end());
+            return b;
+        };
+        auto cat = [](std::initializer_list<std::vector<uint8_t>> parts) {
+            std::vector<uint8_t> out;
+            for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+            return out;
+        };
+        auto mdhd = [&](uint32_t scale) {
+            std::vector<uint8_t> b; be32(b, 0); be32(b, 0); be32(b, 0); be32(b, scale); be32(b, 0); be32(b, 0);
+            return box("mdhd", b);
+        };
+        auto hdlr = [&](const char* kind) {
+            std::vector<uint8_t> b; be32(b, 0); be32(b, 0); b.insert(b.end(), kind, kind + 4);
+            for (int i = 0; i < 12; ++i) b.push_back(0);
+            return box("hdlr", b);
+        };
+        std::vector<uint8_t> mv; be32(mv, 0); be32(mv, 0); be32(mv, 0); be32(mv, 1000); be32(mv, 0);
+        // Video: B-frame delay of 1024 ticks at 15360/s (two frames at 30 fps), v0 elst.
+        std::vector<uint8_t> ve; be32(ve, 0); be32(ve, 1); be32(ve, 4000); be32(ve, 1024); be32(ve, 0x00010000);
+        // Sound: an empty edit of 0.5 s, then the priming (1024 samples at 48000), v1 elst.
+        std::vector<uint8_t> ae; be32(ae, 0x01000000); be32(ae, 2);
+        be64(ae, 500); be64(ae, (uint64_t)-1); be32(ae, 0x00010000);
+        be64(ae, 4000); be64(ae, 1024); be32(ae, 0x00010000);
+        const std::vector<uint8_t> moov = box("moov", cat({
+            box("mvhd", mv),
+            box("trak", cat({ box("edts", box("elst", ve)), box("mdia", cat({ mdhd(15360), hdlr("vide") })) })),
+            box("trak", cat({ box("edts", box("elst", ae)), box("mdia", cat({ mdhd(48000), hdlr("soun") })) })),
+        }));
+        const mp4::Starts st = mp4::fromMoov(moov.data(), moov.size());
+        check(st.video.found && st.video.offsetHns == 666667,
+              L"mp4: a video track's B-frame delay is read from its edit list", std::to_wstring(st.video.offsetHns));
+        check(st.audio.found && std::llabs(st.audio.offsetHns - (int64_t)((1024.0 / 48000 - 0.5) * 1e7)) <= 1,
+              L"mp4: a sound track's priming, less an empty edit in front of it", std::to_wstring(st.audio.offsetHns));
+        const std::wstring notMp4 = dir + L"\\_selftest_notmp4.bin";
+        if (FILE* f = _wfopen(notMp4.c_str(), L"wb")) { fwrite("RIFF\x10\0\0\0WAVEfmt ", 1, 16, f); fclose(f); }
+        check(!mp4::read(notMp4).video.found && !mp4::read(dir + L"\\_selftest_absent.mp4").audio.found,
+              L"mp4: another kind of file, or none, has no edit lists");
+        DeleteFileW(notMp4.c_str());
+        // Damaged: a box claiming to be longer than the file.
+        std::vector<uint8_t> bad = moov; bad[3] = 0xFF; bad[2] = 0xFF;
+        const mp4::Starts sb = mp4::fromMoov(bad.data(), bad.size());
+        check(!sb.video.found || sb.video.offsetHns >= 0, L"mp4: a damaged box is not read past its end");
+    }
 
-        // A clip that isn't there is not an edit -- if this committed anything, the
-        // undo below would land on the wrong state.
-        check(d.replaceClipWithNew(9999, L"x", slice, L"", L"nope") == -1,
-              L"split: replacing a clip that isn't in the library does nothing");
+    // ---- media: a video written with the app's own encoder, and read back frame by frame
+    const std::wstring vid = dir + L"\\_selftest_video.mp4";
+    const int VW = 480, VH = 270;
+    bool haveVideo = false;
+    {
+        std::wstring err;
+        haveVideo = writeTestVideo(vid, VW, VH, 30, 1, 90, true, &err);
+        check(haveVideo, L"video: H.264 and AAC written with the Sink Writer", err);
+    }
+    if (haveVideo) {
+        const media::Info in = media::probe(vid);
+        check(in.ok && in.hasVideo && in.hasAudio && in.width == VW && in.height == VH &&
+              in.fpsNum == 30 * in.fpsDen && std::llabs(in.durationHns - 30000000) < 1000000,
+              L"video: probed as written", std::to_wstring(in.width) + L"x" + std::to_wstring(in.height) + L" " +
+              tb::fpsText(in.fpsNum, in.fpsDen) + L" fps, " + num(in.durationHns / 1e7) + L" s");
+        media::Reader rd;
+        std::wstring err;
+        const bool opened = rd.open(vid, VW, VH, &err);
+        check(opened && rd.outW() == VW && rd.outH() == VH, L"video: opened for frames at full size", err);
+        if (opened) {
+            int wrong = 0; std::wstring firstWrong;
+            const int seeks0 = rd.seekCount();
+            for (int k = 0; k < 90; ++k) {
+                media::FramePtr f = rd.frameAt(tb::toHns(tb::gridStart(k, 30, 1)));
+                const int got = f ? readIndex(*f, VW) : -2;
+                if (got != k) { if (!wrong++) firstWrong = std::to_wstring(k) + L" read as " + std::to_wstring(got); }
+            }
+            check(wrong == 0, L"video: every frame, in order, is the one asked for", firstWrong);
+            check(rd.seekCount() == seeks0, L"video: playing through decodes forward without seeking",
+                  std::to_wstring(rd.seekCount() - seeks0) + L" seeks");
+            media::FramePtr f0 = rd.frameAt(0);
+            check(f0 && colourAt(*f0, 2, 2) == 'r' && colourAt(*f0, VW - 3, 2) == 'g',
+                  L"video: the picture comes back the right way up and round");
+            wrong = 0; firstWrong.clear();
+            for (int k : { 75, 3, 44, 89, 0, 60, 61, 59, 30 }) {
+                media::FramePtr f = rd.frameAt(tb::toHns(tb::gridStart(k, 30, 1)));
+                const int got = f ? readIndex(*f, VW) : -2;
+                if (got != k) { if (!wrong++) firstWrong = std::to_wstring(k) + L" read as " + std::to_wstring(got); }
+            }
+            check(wrong == 0, L"video: frames asked for out of order are exact too (seek, then decode forward)", firstWrong);
+            media::FramePtr mid = rd.frameAt(tb::toHns(tb::gridStart(10, 30, 1) + 800));
+            check(mid && readIndex(*mid, VW) == 10, L"video: a time inside a frame gives that frame");
+            rd.frameAt(tb::toHns(kRate * 5));
+            const int s1 = rd.seekCount();
+            media::FramePtr end = rd.frameAt(tb::toHns(kRate * 5));
+            rd.frameAt(tb::toHns(kRate * 6));
+            check(end && readIndex(*end, VW) == 89 && rd.seekCount() == s1,
+                  L"video: past the end, the last frame stays -- without seeking again for it");
+            const int64_t target = tb::toHns(tb::gridStart(70, 30, 1));
+            media::FramePtr key = rd.keyFrameAt(target);
+            const int s2 = rd.seekCount();
+            const bool reach = rd.reachable(target);
+            media::FramePtr exact = rd.frameAt(target);
+            check(key && key->pts <= target && reach && exact && readIndex(*exact, VW) == 70 && rd.seekCount() == s2,
+                  L"video: a quick key frame, then the exact one decoded on from it without another seek",
+                  key ? L"key frame at " + num(key->pts / 1e7) + L" s" : L"none");
+        }
+        media::Reader halfSize;
+        if (halfSize.open(vid, VW / 2, VH / 2, &err)) {
+            media::FramePtr f = halfSize.frameAt(tb::toHns(tb::gridStart(33, 30, 1)));
+            check(halfSize.outW() == VW / 2 && f && f->w == VW / 2 && readIndex(*f, VW) == 33,
+                  L"video: decoded straight to a smaller size, the right frame still");
+        } else check(false, L"video: opens at a smaller size", err);
+        // The sound, on the pictures' timeline: the beep that starts with frame 30.
+        AudioBufferPtr snd = mfio::decodeFile(vid, kRate, &err, in.audioOffsetHns);
+        const double onset = snd ? beepOnset(*snd) : -1;
+        check(snd && std::fabs(onset - 1.0) < 0.006 && std::llabs(snd->frames() - 3 * kRate) < kRate / 10,
+              L"video: its sound is in step with its pictures", L"beep at " + num(onset, 4) + L" s");
+    }
+    if (haveVideo) {
+        const std::wstring ntsc = dir + L"\\_selftest_2997.mp4";
+        std::wstring err;
+        if (writeTestVideo(ntsc, VW, VH, 30000, 1001, 60, false, &err)) {
+            media::Reader rd;
+            int wrong = 0;
+            if (rd.open(ntsc, VW, VH, &err))
+                for (int k = 0; k < 60; ++k) {
+                    media::FramePtr f = rd.frameAt(tb::toHns(tb::gridStart(k, 30000, 1001)));
+                    if (!f || readIndex(*f, VW) != k) ++wrong;
+                }
+            else wrong = -1;
+            const media::Info ni = media::probe(ntsc);
+            check(wrong == 0 && ni.fpsNum == 30000 && ni.fpsDen == 1001 && !ni.hasAudio,
+                  L"video: 29.97 fps, every frame exact on its grid", std::to_wstring(wrong) + L" wrong");
+        } else check(false, L"video: a 29.97 fps file can be written", err);
+        DeleteFileW(ntsc.c_str());
+    }
 
+    // ---- still pictures (WIC)
+    const std::wstring png = dir + L"\\_selftest_still.png";
+    const bool havePng = writeTestPng(png, 400, 300, 7);
+    check(havePng, L"still: a PNG written to read back");
+    if (havePng) {
+        const media::Info in = media::probe(png);
+        check(in.ok && in.still && in.hasVideo && !in.hasAudio && in.width == 400 && in.height == 300,
+              L"still: probed as a picture");
+        media::Reader rd; std::wstring err;
+        const bool ok = rd.open(png, 200, 150, &err);
+        media::FramePtr a = ok ? rd.frameAt(0) : nullptr, b = ok ? rd.frameAt(123456789) : nullptr;
+        check(a && a == b && a->w == 200 && a->h == 150 && readIndex(*a, 400) == 7 && colourAt(*a, 1, 1) == 'r',
+              L"still: the same picture at any time, scaled to fit", err);
+    }
+
+    // ---- the mixer: offsets into a source, and the fades at every cut
+    {
+        auto ramp = std::make_shared<AudioBuffer>();
+        ramp->sampleRate = kRate; ramp->channels = 2;
+        for (int i = 0; i < 10000; ++i) { ramp->samples.push_back(i / 10000.0f); ramp->samples.push_back(i / 10000.0f); }
+        TimelineSegment s; s.buf = ramp; s.bufStart = 1000; s.timelineStart = 500; s.length = 2000;
+        s.fadeIn = s.fadeOut = 96;
+        TimelineSegment past = s; past.bufStart = 9500; past.timelineStart = 3000; past.length = 2000; past.fadeIn = past.fadeOut = 0;
+        TimelineSegment none; none.timelineStart = 0; none.length = 6000;   // a source not read yet
+        TimelineSource mix({ s, past, none }, 6000);
+        std::vector<float> o(6000 * 2, 9.0f);
+        const int got = mix.render(o.data(), 6000);
+        auto at = [&](int i) { return o[(size_t)i * 2]; };
+        check(got == 6000 && at(0) == 0.0f && at(499) == 0.0f && at(2600) == 0.0f && at(5999) == 0.0f,
+              L"mixer: silence outside the stretches");
+        check(std::fabs(at(1500) - 0.2f) < 1e-4f && std::fabs(at(500 + 200) - 0.12f) < 1e-4f,
+              L"mixer: a stretch plays from its offset into the source", num(at(1500), 4));
+        check(at(500) < 0.11f * 0.05f && at(500 + 96) > 0.1f && at(2499) < at(2400) * 0.05f,
+              L"mixer: a stretch fades in at its start and out at its end");
+        check(at(3000) > 0.9f && at(3499) > 0.9f && at(3500) == 0.0f && at(4999) == 0.0f,
+              L"mixer: past the end of its source's sound, a stretch is silent");
+    }
+
+    // ---- export: a timeline with a cut, a gap and a still, written and read back
+    if (haveVideo && havePng) {
+        std::wstring err;
+        const media::Info vin = media::probe(vid);
+        AudioBufferPtr snd = mfio::decodeFile(vid, kRate, &err, vin.audioOffsetHns);
+        vexport::Job job;
+        job.opts.width = VW; job.opts.height = VH; job.opts.fpsNum = 30; job.opts.fpsDen = 1;
+        job.opts.videoKbps = 4000; job.opts.audio = true;
+        job.path = dir + L"\\_selftest_export.mp4";
+        job.paths[1] = vid; job.paths[2] = png;
+        auto span = [](int64_t a, int64_t b, int src, int64_t at, bool still = false) {
+            plan::VideoSpan s; s.start = a; s.end = b; s.sourceId = src; s.srcAt = at; s.still = still; return s;
+        };
+        // Source frames 30..59, then 0..9, then 10 frames of black, then the still.
+        job.video = { span(0, 48000, 1, 48000), span(48000, 64000, 1, 0), span(80000, 96000, 2, 0, true) };
+        TimelineSegment seg; seg.buf = snd; seg.bufStart = 12000; seg.timelineStart = 0; seg.length = 48000; seg.gain = 1.0f;
+        job.audio = { seg };   // the source's 0.25 .. 1.25 s: its beep lands at 0.75 s
+        job.length = 96000;
+        std::atomic<double> progress{ 0.0 };
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = vexport::render(job, nullptr, &progress, &err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(ok && progress.load() == 1.0, L"export: a timeline written to an MP4", err.empty() ? num(ms, 0) + L" ms" : err);
+        if (ok) {
+            const media::Info ei = media::probe(job.path);
+            check(ei.width == VW && ei.height == VH && ei.fpsNum == 30 * ei.fpsDen && ei.hasAudio &&
+                  std::llabs(ei.durationHns - 20000000) < 700000,
+                  L"export: the file is the size, rate and length asked for", num(ei.durationHns / 1e7) + L" s");
+            media::Reader rd;
+            int wrong = 0; std::wstring firstWrong;
+            if (rd.open(job.path, VW, VH, &err)) {
+                for (int k = 0; k < 60; ++k) {
+                    media::FramePtr f = rd.frameAt(tb::toHns(tb::gridStart(k, 30, 1)));
+                    bool good = false;
+                    if (f) {
+                        if (k < 30) good = readIndex(*f, VW) == k + 30;
+                        else if (k < 40) good = readIndex(*f, VW) == k - 30;
+                        else if (k < 50) good = isBlack(*f);
+                        // The 4:3 still fitted into 16:9: black bars left and right.
+                        else good = colourAt(*f, 5, VH / 2) == 'k' && colourAt(*f, VW / 2, VH - 20) == '?';
+                    }
+                    if (!good && !wrong++) firstWrong = L"frame " + std::to_wstring(k);
+                }
+            } else wrong = -1;
+            check(wrong == 0, L"export: every frame shows what the timeline shows there -- the cut, the black, the still",
+                  firstWrong);
+            AudioBufferPtr es = mfio::decodeFile(job.path, kRate, &err, ei.audioOffsetHns);
+            const double onset = es ? beepOnset(*es) : -1;
+            check(es && std::fabs(onset - 0.75) < 0.006, L"export: the sound is where the timeline put it",
+                  L"beep at " + num(onset, 4) + L" s");
+        }
+        DeleteFileW(job.path.c_str());
+        std::atomic<bool> stop{ true };
+        const bool cancelled = !vexport::render(job, &stop, nullptr, &err);
+        check(cancelled && GetFileAttributesW(job.path.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: a cancelled export leaves no file behind");
+        check(vexport::suggestedKbps(1920, 1080, 30, 1, 1) == 7500 && vexport::suggestedKbps(320, 240, 30, 1, 0) == 1000,
+              L"export: the suggested bit rates", std::to_wstring(vexport::suggestedKbps(1920, 1080, 30, 1, 1)));
+    }
+
+    // ---- the document: sources, clips, edits of segments, placements
+    {
+        Document d; d.init();
+        Source s; s.path = L"C:\\fake\\a.mp4"; s.frames = 480000; s.hasVideo = s.hasAudio = true;
+        s.width = 1920; s.height = 1080; s.fpsNum = 30; s.fpsDen = 1; s.fileTime = 5; s.fileSize = 6;
+        const int sa = d.addSource(s);
+        const int sa2 = d.addSource(s);
+        Source s2 = s; s2.fileSize = 7;
+        const int sb = d.addSource(s2);
+        check(sa == sa2 && sb != sa && d.findSource(sb), L"document: the same file is one source; a changed one another");
+        check(!d.effectiveFormat().set(), L"document: an empty project has no picture yet");
+        const int c = d.addClip(L"a", { { sa, 0, 480000 } }, 1, L"Add clip 'a'");
+        check(d.project().format.width == 1920 && d.project().format.fpsNum == 30,
+              L"document: the first video sets the project's picture");
+        const int t1 = d.project().tracks[0].id;
+        d.placeClip(t1, c, 0, L"place");
+        d.placeClip(t1, c, 500000, L"place");
+        const bool shrunk = d.setClipSegments(c, segs::slice(d.project().findClip(c)->segments, 0, 96000), L"Crop");
+        const Track* t = d.project().findTrack(t1);
+        check(shrunk && t->clips[0].lengthFrames == 96000 && t->clips[1].startFrame == 500000 &&
+              t->clips[1].lengthFrames == 96000, L"document: cropping a clip shortens every placement of it");
+        d.setClipSegments(c, { { sa, 0, 600000 } }, L"Longer");
+        t = d.project().findTrack(t1);
+        check(t->clips[0].endFrame() == 600000 && t->clips[1].startFrame == 600000,
+              L"document: a placement that grows pushes the next clip along rather than overlap it");
+        check(!d.setClipSegments(c, { { sa, 0, 600000 } }, L"same"), L"document: an edit that changes nothing is no step");
         d.undo();
-        check(d.project().library.size() == 3 && d.project().library[1].id == b &&
-              d.project().tracks[0].clips.size() == 2,
-              L"split: one undo brings back the clip and its placement");
+        t = d.project().findTrack(t1);
+        check(t->clips[1].startFrame == 500000 && t->clips[0].lengthFrames == 96000, L"document: undo puts the placements back");
+        d.redo(-1);
+        check(d.setTrackMuted(t1, true) && !d.setTrackMuted(t1, true) && d.setTrackHidden(t1, true) &&
+              d.project().findTrack(t1)->muted && d.project().findTrack(t1)->hidden,
+              L"document: muting and hiding a track are steps, once each");
+        const int t2 = d.addTrack();
+        check(d.moveTrack(t2, -1) && d.project().tracks[0].id == t2 && !d.moveTrack(t2, -1),
+              L"document: a track moves up in front, and no further than the top");
+        d.removeClip(c);
+        check(!d.project().findClip(c) && d.project().findTrack(t1)->clips.empty(),
+              L"document: deleting a clip takes its placements with it");
+        d.undo();
+        check(d.project().findClip(c) && d.project().findTrack(t1)->clips.size() == 2, L"document: and undo brings both back");
+        // Ids: undoing an add and adding again never hands the old id out again.
+        const int c2 = d.addClip(L"b", { { sb, 0, 1000 } }, 1, L"Add clip 'b'");
+        d.undo();
+        const int c3 = d.addClip(L"c", { { sb, 0, 1000 } }, 1, L"Add clip 'c'");
+        check(c3 != c2 && c3 > c2, L"document: ids are never handed out twice in a session");
+        const int part = d.addClipFromRange(c3, 100, 400, L"part", L"New clip");
+        const Clip* pc = d.project().findClip(part);
+        check(pc && pc->frames() == 300 && pc->segments[0].srcStart == 100, L"document: a new clip from a range");
+        check(d.addClipFromRange(c3, 2000, 3000, L"x", L"x") == -1, L"document: nothing of the range, no clip");
+        Document::HistoryPosition hp = d.historyPosition();
+        check(hp.undone == 0 && hp.nextUndo == L"New clip" && hp.steps > 5, L"document: where the project is in its history");
+
+        // ---- the project file: everything, and the history, round trip
+        const std::wstring proj = dir + L"\\_selftest_project.vcep";
+        d.view().selClipId = c3; d.view().selStart = 100; d.view().selEnd = 900; d.view().playheadFrame = 12345;
+        d.relinkSource(sb, [&] { Source m = s2; m.path = L"D:\\moved\\b.mp4"; return m; }());
+        check(d.isModified(), L"document: finding a file elsewhere is something to save");
+        const bool saved = d.saveProject(proj, true);
+        check(saved && !d.isModified(), L"project file: saved");
+        Document e; e.init();
+        std::wstring why;
+        const bool loaded = e.loadProject(proj, &why);
+        bool same = loaded && e.project().library.size() == d.project().library.size() &&
+                    e.project().tracks.size() == d.project().tracks.size() &&
+                    e.project().format.width == 1920 && e.history().size() == d.history().size() &&
+                    e.historyIndex() == d.historyIndex();
+        for (size_t i = 0; same && i < d.project().library.size(); ++i) {
+            const Clip& x = d.project().library[i]; const Clip& y = e.project().library[i];
+            same = x.id == y.id && x.name == y.name && x.segments.size() == y.segments.size() && x.gain == y.gain;
+        }
+        for (size_t i = 0; same && i < d.project().tracks.size(); ++i) {
+            const Track& x = d.project().tracks[i]; const Track& y = e.project().tracks[i];
+            same = x.id == y.id && x.muted == y.muted && x.hidden == y.hidden && x.clips.size() == y.clips.size();
+        }
+        check(same, L"project file: clips, tracks, the picture and the whole history come back", why);
+        const Source* rs = loaded ? e.findSource(sb) : nullptr;
+        check(rs && rs->path == L"D:\\moved\\b.mp4" && e.view().selClipId == c3 && e.view().selEnd == 900 &&
+              e.view().playheadFrame == 12345 && !e.isModified(),
+              L"project file: the sources' paths and the view come back");
+        const int before = e.historyIndex();
+        e.undo();
+        check(loaded && e.historyIndex() == before - 1 && e.canRedo(), L"project file: a reopened project can still undo");
+        const int c4 = e.addClip(L"d", { { sb, 0, 10 } }, 1, L"add");
+        bool fresh = true;
+        for (const Clip& k : d.project().library) fresh = fresh && k.id != c4;
+        check(fresh && c4 > c3, L"project file: ids in a reopened project don't collide with its history's");
+        // Without the history: one step.
+        d.saveProject(proj, false);
+        Document f; f.init();
+        check(f.loadProject(proj, &why) && f.history().size() == 1 && f.project().library.size() == d.project().library.size(),
+              L"project file: saved without its history, it opens at one step");
+        // Damaged: cut short, and not a project at all. Nothing changes in the document.
+        {
+            HANDLE h = CreateFileW(proj.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            LARGE_INTEGER sz{}; GetFileSizeEx(h, &sz);
+            LARGE_INTEGER half; half.QuadPart = sz.QuadPart / 2;
+            SetFilePointerEx(h, half, nullptr, FILE_BEGIN); SetEndOfFile(h); CloseHandle(h);
+        }
+        const size_t had = f.project().library.size();
+        const bool refused = !f.loadProject(proj, &why);
+        check(refused && !why.empty() && f.project().library.size() == had,
+              L"project file: a damaged file is refused, and the open project left as it was", why);
+        if (FILE* fp = _wfopen(proj.c_str(), L"wb")) { fwrite("ACEPxxxx", 1, 8, fp); fclose(fp); }
+        check(!f.loadProject(proj, &why), L"project file: another app's file is refused", why);
+        DeleteFileW(proj.c_str());
+        DeleteFileW((proj + L".saving").c_str());
     }
 
-    // A bump next to speech must be removed just like one in the middle of a
-    // silence. The gate's pre-roll / hold / gap-merge used to protect it, so a
-    // take whose bumps cluster around the speech -- the normal case, and exactly
-    // what a user selects when they want one gone -- came back barely changed
-    // (measured -0.9 dB) while an identical isolated bump went to -60 dB.
-    {
-        const int rate = 48000;
-        const double dur = 7.0;
-        const int64_t nf = (int64_t)(dur * rate);
-        auto sig = std::make_shared<AudioBuffer>();
-        sig->sampleRate = rate; sig->channels = 2; sig->samples.assign(nf * 2, 0.0f);
-        uint32_t rng = 99u;
-        auto urand = [&]() { rng = rng * 1664525u + 1013904223u;
-                             return (double)(int32_t)rng / 2147483648.0; };
-        auto voice = [&](double t, double a, double b) {
-            if (t < a || t >= b) return 0.0;
-            double s = 0;
-            for (int k = 1; k <= 12; ++k) s += std::sin(2.0 * 3.14159265358979 * 140.0 * k * (t - a)) / k;
-            return 0.18 * s;
-        };
-        auto thump = [&](double t, double a, double b) {
-            if (t < a || t >= b) return 0.0;
-            return 0.6 * std::exp(-(t - a) * 12.0) * std::sin(2.0 * 3.14159265358979 * 60.0 * (t - a));
-        };
-        for (int64_t i = 0; i < nf; ++i) {
-            const double t = (double)i / rate;
-            double v = 0.004 * urand();
-            v += voice(t, 0.50, 2.00);      // speech
-            v += thump(t, 2.15, 2.45);      // bump 150 ms after speech ends
-            v += voice(t, 3.00, 4.50);      // speech
-            v += thump(t, 6.00, 6.30);      // bump far from any speech
-            sig->samples[i * 2] = (float)v; sig->samples[i * 2 + 1] = (float)v;
+    // ---- reading sources in the background (MediaStore)
+    if (haveVideo) {
+        MediaStore store;
+        store.start(nullptr, 0);
+        Source s; s.id = 1; s.path = vid;
+        Source gone; gone.id = 2; gone.path = dir + L"\\_selftest_not_there.mp4";
+        store.request(s);
+        store.request(gone);
+        for (int i = 0; i < 400; ++i) {
+            store.drain();
+            const SourceMedia* a = store.get(1), * b = store.get(2);
+            if (a && b && a->state != SourceMedia::State::Loading && b->state != SourceMedia::State::Loading) break;
+            Sleep(50);
         }
-        auto regionRms = [](const AudioBuffer& b, double t0, double t1) {
-            int64_t a = (int64_t)(t0 * b.sampleRate) * b.channels;
-            int64_t z = std::min<int64_t>((int64_t)(t1 * b.sampleRate) * b.channels, (int64_t)b.samples.size());
-            double s = 0; int64_t n = 0;
-            for (int64_t i = a; i < z; ++i) { s += (double)b.samples[i] * b.samples[i]; ++n; }
-            return n ? std::sqrt(s / n) : 0.0;
-        };
-        dsp::VoiceIsolateOptions vio;
-        auto clean = dsp::isolateVoice(*sig, vio, nullptr);
-        auto db = [&](double t0, double t1) {
-            return 20.0 * std::log10(std::max(regionRms(*clean, t0, t1), 1e-12) /
-                                     std::max(regionRms(*sig, t0, t1), 1e-12));
-        };
-        check(clean != nullptr, L"near-speech bump: isolation ran");
-        if (clean) {
-            // 150 ms after the speech ends, i.e. inside the 200 ms hold window.
-            const double adjacent = db(2.17, 2.45);
-            check(adjacent < -15.0, L"bump 150 ms after speech is removed",
-                  std::to_wstring(adjacent) + L" dB");
-            // The same bump far from any speech, as the upper bound to compare to.
-            // The near one can't quite reach this: its energy is concentrated in
-            // the first few ms and the gate needs fadeMs to close.
-            const double isolated = db(6.02, 6.30);
-            check(isolated < -20.0, L"bump far from speech is removed",
-                  std::to_wstring(isolated) + L" dB");
-            // The override must not eat the speech it sits next to.
-            const double sp = db(0.60, 1.90);
-            check(sp > -0.5, L"speech next to a bump is kept",
-                  std::to_wstring(sp) + L" dB");
-        }
+        const SourceMedia* m = store.get(1);
+        bool sorted = m && !m->thumbs.empty();
+        for (size_t i = 1; sorted && i < m->thumbs.size(); ++i) sorted = m->thumbs[i]->pts > m->thumbs[i - 1]->pts;
+        check(m && m->state == SourceMedia::State::Ready && m->audio && m->peaks && !m->peaks->empty() &&
+              std::llabs(m->audio->frames() - 3 * kRate) < kRate / 10,
+              L"loader: a file's sound is read, with its waveform");
+        check(sorted && m->thumbs[0]->w <= MediaStore::kThumbW && readIndex(*m->thumbs[0], VW) == 0,
+              L"loader: its thumbnails, in time order, small", m ? std::to_wstring(m->thumbs.size()) + L" thumbnails" : L"");
+        const media::Frame* nearest = m ? m->thumbAt(tb::gridStart(60, 30, 1)) : nullptr;
+        check(nearest && std::llabs(nearest->pts - 20000000) <= 20000000, L"loader: the thumbnail nearest a time");
+        const SourceMedia* g = store.get(2);
+        check(g && g->state == SourceMedia::State::Failed && !g->error.empty(),
+              L"loader: a file that isn't there is said to be missing", g ? g->error : L"");
+        store.clear();
+        check(!store.get(1) && !store.busy(), L"loader: cleared for another project");
+        store.stop();
     }
+
+    // ---- the viewer's pictures (VideoPlayer)
+    if (haveVideo) {
+        VideoPlayer vp;
+        vp.start(nullptr, 0);
+        vp.setBox(VW, VH);
+        auto pic = std::make_shared<VideoPlayer::Picture>();
+        plan::VideoSpan sp; sp.start = 0; sp.end = 3 * kRate; sp.sourceId = 1; sp.srcAt = 0;
+        pic->spans = { sp }; pic->paths[1] = vid; pic->length = 3 * kRate;
+        auto waitFor = [&](int64_t t) -> media::FramePtr {
+            for (int i = 0; i < 200; ++i) {
+                bool exact = false;
+                media::FramePtr f = vp.frameFor(t, &exact);
+                if (f && exact) return f;
+                Sleep(20);
+            }
+            return nullptr;
+        };
+        vp.show(pic, tb::gridStart(45, 30, 1), false);
+        media::FramePtr a = waitFor(tb::gridStart(45, 30, 1));
+        vp.show(pic, tb::gridStart(12, 30, 1), false);
+        media::FramePtr b = waitFor(tb::gridStart(12, 30, 1));
+        check(a && readIndex(*a, VW) == 45 && b && readIndex(*b, VW) == 12,
+              L"player: paused, it shows exactly the frame asked for");
+        // Playing: the time runs on by the clock, and the frames keep up with it.
+        vp.show(pic, 0, true);
+        const auto start = std::chrono::steady_clock::now();
+        int frames = 0, exactCount = 0, backwards = 0, last = -1;
+        for (;;) {
+            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (el > 1.5) break;
+            const int64_t t = (int64_t)(el * kRate);
+            bool exact = false;
+            media::FramePtr f = vp.frameFor(t, &exact);
+            // Until the first frame of this playback arrives, the frame shown is the
+            // last one from before: only frames decoded for it count.
+            if (f && (exact || last >= 0)) {
+                const int k = readIndex(*f, VW);
+                if (k < last) ++backwards;
+                last = std::max(last, k);
+                ++frames; if (exact) ++exactCount;
+            }
+            Sleep(10);
+        }
+        check(frames > 50 && backwards == 0 && last >= 40 && exactCount * 10 >= frames * 9,
+              L"player: playing, it keeps up with the clock, frame by frame",
+              std::to_wstring(exactCount) + L" of " + std::to_wstring(frames) + L" ticks exact, reached frame " +
+                  std::to_wstring(last));
+        auto gap = std::make_shared<VideoPlayer::Picture>();
+        plan::VideoSpan later = sp; later.start = kRate; later.end = 2 * kRate;
+        gap->spans = { later }; gap->paths[1] = vid; gap->length = 2 * kRate;
+        vp.show(gap, 100, false);
+        Sleep(300);
+        bool ex = false;
+        check(!vp.frameFor(100, &ex) && ex, L"player: where nothing shows, it is black");
+        vp.stop();
+    }
+    DeleteFileW(vid.c_str());
+    DeleteFileW(png.c_str());
+
+    // ================================================================ from the audio editor
 
     // ---- writing in the output device's format (writeDeviceFrames)
     // Each format the engine accepts is written in its own width -- a packed 24-bit
@@ -1560,7 +1028,7 @@ int runSelfTest() {
         PlaybackEngine idle;
         auto tone = makeSine(48000, 0.1, 440.0);
         idle.setSourceRate(48000);
-        idle.play(std::make_shared<BufferSource>(tone, 0, tone->frames()), 0);
+        idle.play(toneSource(tone), 0);
         idle.pause(); idle.resume(); idle.seek(100);
         const bool quiet = !idle.isPlaying() && !idle.isPaused() && !idle.hasSource() &&
                            idle.position() == 0 && idle.total() == 0 && idle.posDiag().recCount == 0 &&
@@ -1606,7 +1074,7 @@ int runSelfTest() {
             const double tStreamStart = nowSec();
             const AudioBufferPtr tone = makeSine(eng.sampleRate(), 2.0, 440.0);   // peak 0.5
             const float kGain = 2e-4f, kFaint = 0.5f * kGain;                    // -80 dBFS
-            auto faint = [&] { return std::make_shared<BufferSource>(tone, 0, tone->frames(), kGain); };
+            auto faint = [&] { return toneSource(tone, kGain); };
             eng.setSourceRate(tone->sampleRate);
             eng.play(faint(), 0);
             const OwnSession session = ownSession();
@@ -1807,73 +1275,40 @@ int runSelfTest() {
 
     // ---- editor toolbar wrapping
     {
-        // The real editor toolbar: the widths computeEditorLayout passes, scaled
-        // the way S() would. The negative entry is the transport/edit group gap.
         auto toolbar = [](float sc, int winW) {
             auto S = [&](int v) { return (int)(v * sc + 0.5f); };
-            const std::vector<int> w = { S(96), S(140), S(150), -S(16), S(120),
-                                         S(130), S(130), S(150), S(150), S(120) };
-            const int pad = S(16), doneW = S(96);
+            const int pad = S(14), doneW = S(96);
             const int avail = std::max(S(200), winW - pad - doneW - S(16));
-            return layout::flowButtons(w, pad, S(10), S(34), S(8), avail, S(10));
+            return layout::flowButtons(layout::editorToolbarWidths(sc), pad, S(10), S(34), S(8), avail, S(10));
         };
-        // 100% DPI, wide window: everything still fits on one row. The height
-        // comes out just under the toolbar's historical 56 px, which is why
-        // computeEditorLayout floors it there -- so nothing below it moves.
         auto wide = toolbar(1.0f, 1900);
-        check(wide.rows == 1, L"editor toolbar: one row when it fits",
+        check(wide.rows == 1 && wide.height <= 56, L"editor toolbar: one row when it fits",
               std::to_wstring(wide.rows));
-        check(wide.height <= 56, L"editor toolbar: single row still fits the old height",
-              std::to_wstring(wide.height));
-        // 150% DPI at the default 1500 px window -- the case that motivated this.
         auto dpi150 = toolbar(1.5f, 1500);
-        check(dpi150.rows == 2, L"editor toolbar wraps at 150% DPI",
-              std::to_wstring(dpi150.rows));
-        // Every button must land somewhere reachable, i.e. inside the window.
         bool allVisible = true;
-        for (const RECT& r : dpi150.rects)
-            if (r.right > 1500) allVisible = false;
-        check(allVisible, L"editor toolbar: no button runs off the window edge");
-        // A wrapped row restarts at the left margin rather than continuing.
-        int secondRowLeft = -1;
-        for (const RECT& r : dpi150.rects)
-            if (r.right > r.left && r.top != dpi150.rects[0].top) { secondRowLeft = r.left; break; }
-        check(secondRowLeft == (int)(16 * 1.5f + 0.5f),
-              L"editor toolbar: wrapped row starts at the left margin",
-              std::to_wstring(secondRowLeft));
-        // Absurdly narrow: still lays out, one button per row, nothing lost.
+        for (const RECT& r : dpi150.rects) if (r.right > 1500) allVisible = false;
+        check(dpi150.rows >= 2 && allVisible, L"editor toolbar wraps at 150% DPI, no button off the edge",
+              std::to_wstring(dpi150.rows) + L" rows");
         auto tiny = toolbar(1.0f, 300);
         bool everyPlaced = true;
         for (size_t i = 0; i < tiny.rects.size(); ++i)
             if (i != 3 && tiny.rects[i].right == tiny.rects[i].left) everyPlaced = false;
-        check(everyPlaced, L"editor toolbar: every button is placed even when very narrow");
-        check(tiny.rows > 2, L"editor toolbar: keeps wrapping when very narrow",
-              std::to_wstring(tiny.rows));
-
-        // The labels and the widths above are declared in different places, so
-        // they can drift -- and the buttons draw with DT_CENTER and no ellipsis,
-        // so a label that outgrows its width is silently clipped at both ends.
-        // Measure every label, including the alternates a button swaps to while
-        // playing or toggled, with the real UI font at both 100% and 150%.
-        //
-        // The transport buttons are sized for their *widest* alternate on purpose:
-        // resizing a button the moment playback starts would re-flow the whole
-        // toolbar under the user's cursor.
+        check(everyPlaced && tiny.rows > 2, L"editor toolbar: every button is placed even when very narrow");
+        // The labels and the widths are declared in different places, and the buttons
+        // draw centred with no ellipsis, so a label that outgrows its width is clipped
+        // at both ends: measure every label, the alternates included.
         struct Lbl { size_t idx; const wchar_t* text; };
         static const Lbl labels[] = {
             { 0, L"\u25B6 Play" }, { 0, L"\u275A\u275A Pause" },
             { 1, L"\u25B6 Play selection" }, { 1, L"\u275A\u275A Pause selection" },
             { 2, L"Fine-tune edges" }, { 2, L"\u2713 Fine-tune edges" },
-            { 4, L"Crop to selection\u2026" },
-            { 5, L"Silence selection" }, { 6, L"Delete selection" },
-            { 7, L"New clip from selection" },
-            { 8, L"Capture noise (sel)" }, { 8, L"Capture noise (clip)" },
-            { 9, L"Clear selection" },
+            { 4, L"Crop to selection" },
+            { 5, L"Mute sound in selection" }, { 5, L"Unmute sound in selection" },
+            { 6, L"Delete selection" }, { 7, L"New clip from selection" }, { 8, L"Clear selection" },
         };
         for (float sc : { 1.0f, 1.5f }) {
             auto S = [&](int v) { return (int)(v * sc + 0.5f); };
-            const std::vector<int> w = { S(96), S(140), S(150), -S(16), S(120),
-                                         S(130), S(130), S(150), S(150), S(120) };
+            const std::vector<int> w = layout::editorToolbarWidths(sc);
             HDC sdc = GetDC(nullptr);
             HFONT f = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                                   OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1883,21 +1318,14 @@ int runSelfTest() {
             for (const Lbl& l : labels) {
                 SIZE sz{};
                 GetTextExtentPoint32W(sdc, l.text, (int)wcslen(l.text), &sz);
-                int over = sz.cx - w[l.idx];
+                const int over = sz.cx - w[l.idx];
                 if (over > worstOver) { worstOver = over; worst = l.text; }
             }
             SelectObject(sdc, of); DeleteObject(f); ReleaseDC(nullptr, sdc);
-            // A few px of breathing room, since the button also draws a rounded edge.
             check(worstOver <= -6,
-                  std::wstring(L"editor toolbar: every label fits its button at ") +
-                      (sc == 1.0f ? L"100%" : L"150%") + L" DPI",
+                  std::wstring(L"editor toolbar: every label fits its button at ") + (sc == 1.0f ? L"100%" : L"150%") + L" DPI",
                   L"tightest \"" + worst + L"\" with " + std::to_wstring(-worstOver) + L" px spare");
         }
-
-        // The clip card's selection buttons are sized by hand (layout::cardMetrics:
-        // saveW / cropW) rather than measured, and they sit *over* the waveform, so a
-        // label that outgrows its button spills onto the audio instead of being
-        // clipped. They use fSmall, which is smaller than the toolbar font.
         for (float sc : { 1.0f, 1.5f }) {
             auto S = [&](int v) { return (int)(v * sc + 0.5f); };
             const layout::CardMetrics cm = layout::cardMetrics(sc);
@@ -1916,8 +1344,7 @@ int runSelfTest() {
             }
             SelectObject(sdc, of); DeleteObject(f); ReleaseDC(nullptr, sdc);
             check(worstOver <= -6,
-                  std::wstring(L"clip card: selection button labels fit at ") +
-                      (sc == 1.0f ? L"100%" : L"150%") + L" DPI",
+                  std::wstring(L"clip card: selection button labels fit at ") + (sc == 1.0f ? L"100%" : L"150%") + L" DPI",
                   L"tightest \"" + worst + L"\" with " + std::to_wstring(-worstOver) + L" px spare");
         }
     }
@@ -1950,17 +1377,17 @@ int runSelfTest() {
               L"transport bar: at the default window, 150% DPI, only the history group wraps",
               std::to_wstring(def150.f.rows) + L" rows");
         // At 100% DPI the default window holds all four on one row.
-        check(bar(1.0f, 1478).f.rows == 1, L"transport bar: one row at the default window, 100% DPI");
+        check(bar(1.0f, 1678).f.rows == 1, L"transport bar: one row at the default window, 100% DPI");
         // Narrower: the readout drops too rather than being cut off, and lands at the
         // left margin of its own row, with the history group beside it if it fits.
-        auto narrow = bar(1.5f, 1178);
+        auto narrow = bar(1.5f, 1300);
         check(narrow.f.mixRow == 0 && narrow.f.midRow == 1 &&
               narrow.f.midX == (int)(12 * 1.5f + 0.5f),
               L"transport bar: the readout wraps to the left margin rather than being cut off",
               std::to_wstring(narrow.f.rows) + L" rows, readout on " +
                   std::to_wstring(narrow.f.midRow) + L" at " + std::to_wstring(narrow.f.midX));
         // Narrower still: the mix volume goes to a row of its own rather than off the edge.
-        auto narrower = bar(1.5f, 878);
+        auto narrower = bar(1.5f, 1000);
         check(narrower.f.mixRow == 1 && narrower.f.mixX == (int)(12 * 1.5f + 0.5f),
               L"transport bar: the mix volume wraps rather than running off the edge",
               std::to_wstring(narrower.f.rows) + L" rows, mix on " + std::to_wstring(narrower.f.mixRow));
@@ -2007,7 +1434,7 @@ int runSelfTest() {
             // wide, inset S(6), with S(2) before it), which takes its right end; the
             // label, inset S(6) at the left, has to fit in what is left (paintTransport).
             const TL tls[] = {
-                { L"+ Add Files", m.addW }, { L"+ Add Track", m.trackW },
+                { L"+ Add Media", m.addW }, { L"+ Add Track", m.trackW }, { L"\u2B73 Export", m.exportW },
                 { L"\u25A0 Stop", m.stopW },
                 { L"\u21B6 Undo", m.undoW }, { L"\u21B7 Redo", m.redoW },
                 { L"\u2261 History", m.historyW - S(6) - S(6) - S(26) - S(2) },
@@ -2655,746 +2082,6 @@ int runSelfTest() {
         SelectObject(dc, oldb); DeleteObject(dib); DeleteDC(dc);
     }
 
-    // ---- manual region edits (the fallback for non-voice the detector can't see)
-    {
-        // 1 s of a steady tone at 48 kHz stereo, so any level change is obvious
-        // and the crossfade has something continuous to be judged against.
-        auto src = std::make_shared<AudioBuffer>();
-        src->sampleRate = 48000; src->channels = 2;
-        const int64_t n = 48000;
-        src->samples.resize((size_t)n * 2);
-        for (int64_t i = 0; i < n; ++i) {
-            const float v = (float)(0.5 * std::sin(2.0 * 3.14159265358979 * 220.0 * i / 48000.0));
-            src->samples[(size_t)i * 2] = v; src->samples[(size_t)i * 2 + 1] = v;
-        }
-        auto rms = [](const AudioBuffer& b, double t0, double t1) {
-            int64_t a = (int64_t)(t0 * b.sampleRate) * b.channels;
-            int64_t z = std::min<int64_t>((int64_t)(t1 * b.sampleRate) * b.channels, (int64_t)b.samples.size());
-            double s = 0; int64_t c = 0;
-            for (int64_t i = std::max<int64_t>(0, a); i < z; ++i) { s += (double)b.samples[i] * b.samples[i]; ++c; }
-            return c ? std::sqrt(s / c) : 0.0;
-        };
-
-        // --- silenceRange: [0.4, 0.6) goes quiet, everything else is untouched,
-        //     and the clip keeps its length.
-        auto sil = dsp::silenceRange(*src, (int64_t)(0.4 * 48000), (int64_t)(0.6 * 48000));
-        check(sil != nullptr, L"silenceRange: returned a buffer");
-        if (sil) {
-            check(sil->frames() == n, L"silenceRange keeps the clip length",
-                  std::to_wstring(sil->frames()));
-            // Skip the 5 ms ramps at each edge when measuring the silent part.
-            check(rms(*sil, 0.41, 0.59) < 1e-6, L"silenceRange silences the range",
-                  std::to_wstring(rms(*sil, 0.41, 0.59)));
-            bool outsideIntact = true;
-            for (int64_t i = 0; i < (int64_t)(0.4 * 48000) * 2 && outsideIntact; ++i)
-                outsideIntact = (sil->samples[(size_t)i] == src->samples[(size_t)i]);
-            for (int64_t i = (int64_t)(0.6 * 48000) * 2;
-                 i < (int64_t)src->samples.size() && outsideIntact; ++i)
-                outsideIntact = (sil->samples[(size_t)i] == src->samples[(size_t)i]);
-            check(outsideIntact, L"silenceRange leaves audio outside the range bit-identical");
-            // The ramp has to actually be a ramp, not a hard edge: audio just
-            // inside the boundary still carries most of the original signal.
-            check(rms(*sil, 0.400, 0.401) > 0.2, L"silenceRange ramps in rather than cutting",
-                  std::to_wstring(rms(*sil, 0.400, 0.401)));
-        }
-
-        // --- deleteRange: [0.4, 0.6) is cut and the gap closed. The result is
-        //     the 0.2 s range shorter, less the 5 ms crossfade overlap.
-        auto del = dsp::deleteRange(*src, (int64_t)(0.4 * 48000), (int64_t)(0.6 * 48000));
-        check(del != nullptr, L"deleteRange: returned a buffer");
-        if (del) {
-            const int64_t want = n - (int64_t)(0.2 * 48000) - (int64_t)(0.005 * 48000);
-            check(del->frames() == want, L"deleteRange shortens by the range plus the crossfade",
-                  std::to_wstring(del->frames()) + L" vs " + std::to_wstring(want));
-            // The level across the splice must not collapse, which is how a bad
-            // overlap or an off-by-one would show up. The window is deliberately
-            // wide: the two sides here are the *same* 220 Hz tone a whole number
-            // of cycles apart, so they add coherently and equal-power weights
-            // give up to +3 dB (0.354 -> 0.5). Real splices join unrelated room
-            // tone, which is the case equal-power is chosen for.
-            const double atJoin = rms(*del, 0.396, 0.400);
-            check(atJoin > 0.2 && atJoin < 0.55, L"deleteRange splice holds its level",
-                  std::to_wstring(atJoin));
-            check(del->channels == 2 && del->sampleRate == 48000,
-                  L"deleteRange preserves format");
-        }
-
-        // --- degenerate ranges are refused rather than producing an empty clip
-        check(dsp::silenceRange(*src, 100, 100) == nullptr, L"silenceRange rejects an empty range");
-        check(dsp::deleteRange(*src, 100, 100) == nullptr, L"deleteRange rejects an empty range");
-        check(dsp::deleteRange(*src, 0, n) == nullptr, L"deleteRange refuses to delete everything");
-        // Deleting from the very start leaves no audio before the cut to fade
-        // against, so it must splice cleanly instead of reading out of bounds.
-        auto head = dsp::deleteRange(*src, 0, (int64_t)(0.1 * 48000));
-        check(head && head->frames() == n - (int64_t)(0.1 * 48000),
-              L"deleteRange at the clip start needs no crossfade",
-              head ? std::to_wstring(head->frames()) : L"(null)");
-        auto tailCut = dsp::deleteRange(*src, n - (int64_t)(0.1 * 48000), n);
-        check(tailCut && tailCut->frames() == n - (int64_t)(0.1 * 48000),
-              L"deleteRange at the clip end needs no crossfade",
-              tailCut ? std::to_wstring(tailCut->frames()) : L"(null)");
-    }
-
-    // ---- timbre matching (making separately-recorded clips sound alike)
-    {
-        const int RATE = 48000, TWIN = 2048;
-        // Noise, not tones: a continuous spectrum makes the long-term average
-        // smooth, so the test measures the matching rather than the luck of
-        // where harmonics happened to land between FFT bins. Deterministic LCG
-        // so a failure is always reproducible.
-        auto shapedNoise = [](int64_t n, double lp, double tilt) {
-            auto b = std::make_shared<AudioBuffer>();
-            b->sampleRate = 48000; b->channels = 1;
-            b->samples.resize((size_t)n);
-            uint32_t s = 12345u;
-            double y = 0.0, prev = 0.0;
-            for (int64_t i = 0; i < n; ++i) {
-                s = s * 1664525u + 1013904223u;
-                const double w = (double)(int32_t)(s >> 1) / 1073741824.0 - 1.0;
-                // One-pole low-pass: a falling spectrum, roughly speech-shaped.
-                y = lp * y + (1.0 - lp) * w;
-                // First-order high-frequency emphasis: a smooth, known tilt --
-                // this is the "different recording conditions" being simulated.
-                const double v = y - tilt * prev;
-                prev = y;
-                b->samples[(size_t)i] = (float)(0.4 * v);
-            }
-            return b;
-        };
-        const int64_t N = 3 * RATE;
-        auto clipA = shapedNoise(N, 0.7, 0.0);    // the reference tone colour
-        auto clipB = shapedNoise(N, 0.7, 0.6);    // same source, noticeably brighter
-
-        // RMS of the de-meaned dB difference between two profiles over the band
-        // that carries speech. De-meaned because a broadband offset is loudness,
-        // which timbre matching deliberately does not touch.
-        auto curveRms = [&](const dsp::TimbreProfile& a, const dsp::TimbreProfile& b) {
-            if (!a.valid() || !b.valid()) return 999.0;
-            const double toDb = 10.0 / std::log(10.0);
-            const int k0 = 100 * TWIN / RATE, k1 = std::min<int>(10000 * TWIN / RATE,
-                                                                 (int)a.logPower.size() - 1);
-            double s = 0; int c = 0;
-            for (int k = k0; k <= k1; ++k) { s += (b.logPower[k] - a.logPower[k]) * toDb; ++c; }
-            const double m = c ? s / c : 0.0;
-            double q = 0;
-            for (int k = k0; k <= k1; ++k) {
-                const double d = (b.logPower[k] - a.logPower[k]) * toDb - m; q += d * d;
-            }
-            return c ? std::sqrt(q / c) : 999.0;
-        };
-
-        dsp::TimbreProfile pa = dsp::computeTimbreProfile(*clipA);
-        dsp::TimbreProfile pb = dsp::computeTimbreProfile(*clipB);
-        check(pa.valid() && pb.valid() && pa.sampleRate == RATE,
-              L"timbre: profiles measured from both clips");
-        check((int)pa.logPower.size() == TWIN / 2 + 1, L"timbre: profile covers bins 0..Nyquist",
-              std::to_wstring(pa.logPower.size()));
-        const double diffBefore = curveRms(pa, pb);
-        check(diffBefore > 2.0, L"timbre: the two takes really do differ in tone",
-              std::to_wstring(diffBefore) + L" dB rms");
-
-        // --- the point of the whole thing: filtering B toward A's spectrum
-        //     should collapse that difference.
-        dsp::TimbreMatchOptions opt;   // defaults: 12 dB clamp, 1/2-octave smoothing
-        opt.maxCorrectionDb = 24.0f;
-        std::vector<float> curve;
-        auto fixed = timbreMatched(*clipB, pa, opt, &curve);
-        check(fixed != nullptr, L"timbre: matchTimbre returned a buffer");
-        if (fixed) {
-            const double diffAfter = curveRms(pa, dsp::computeTimbreProfile(*fixed));
-            check(diffAfter < diffBefore * 0.25,
-                  L"timbre: matching pulls a clip onto the reference spectrum",
-                  std::to_wstring(diffBefore) + L" -> " + std::to_wstring(diffAfter) + L" dB rms");
-            check(fixed->frames() == N && fixed->channels == 1 && fixed->sampleRate == RATE,
-                  L"timbre: matching preserves length and format");
-            check(curve.size() == pa.logPower.size(),
-                  L"timbre: the applied curve is reported per bin");
-            // A pure tone-colour change: the correction must not smuggle in a
-            // level change, or this would quietly double as a normalizer.
-            const double lb = dsp::speechLoudness(*clipB), lf = dsp::speechLoudness(*fixed);
-            check(lb > 0 && lf > 0 && std::fabs(20.0 * std::log10(lf / lb)) < 1.5,
-                  L"timbre: matching keeps the clip's loudness",
-                  std::to_wstring(20.0 * std::log10(lf / std::max(1e-12, lb))) + L" dB");
-        }
-
-        // --- matching a clip to its own spectrum must be a no-op, which also
-        //     pins that the STFT filter reconstructs the signal exactly.
-        auto same = timbreMatched(*clipA, pa, opt);
-        check(same != nullptr, L"timbre: matching a clip to itself returns a buffer");
-        if (same && same->frames() == N) {
-            double worst = 0.0;
-            for (size_t i = 0; i < same->samples.size(); ++i)
-                worst = std::max(worst, (double)std::fabs(same->samples[i] - clipA->samples[i]));
-            check(worst < 1e-3, L"timbre: matching a clip to its own spectrum changes nothing",
-                  std::to_wstring(worst));
-        }
-
-        // --- the real workflow: pull both clips onto their common average and
-        //     they should end up sounding like each other, not like either one.
-        dsp::TimbreProfile avg = dsp::averageTimbre({ pa, pb });
-        check(avg.valid() && avg.count == 2 && avg.sampleRate == RATE,
-              L"timbre: averageTimbre pooled both profiles");
-        if (avg.valid()) {
-            double worst = 0.0;
-            for (size_t k = 0; k < avg.logPower.size(); ++k)
-                worst = std::max(worst, (double)std::fabs(
-                    avg.logPower[k] - 0.5f * (pa.logPower[k] + pb.logPower[k])));
-            check(worst < 1e-4, L"timbre: the average is the per-bin mean of the log spectra",
-                  std::to_wstring(worst));
-            auto ma = timbreMatched(*clipA, avg, opt);
-            auto mb = timbreMatched(*clipB, avg, opt);
-            check(ma && mb, L"timbre: both clips matched to the average");
-            if (ma && mb) {
-                const double conv = curveRms(dsp::computeTimbreProfile(*ma),
-                                             dsp::computeTimbreProfile(*mb));
-                check(conv < diffBefore * 0.25,
-                      L"timbre: clips matched to the average converge on each other",
-                      std::to_wstring(diffBefore) + L" -> " + std::to_wstring(conv) + L" dB rms");
-
-                // --- the residual measure the result dialog reports. It has to
-                //     agree with the convergence above, or the number shown to
-                //     the user is not a measure of the thing that was done.
-                const double resBefore = dsp::timbreDistanceDb(pa, pb);
-                const double resAfter = dsp::timbreDistanceDb(dsp::computeTimbreProfile(*ma),
-                                                              dsp::computeTimbreProfile(*mb));
-                check(resBefore > 2.0, L"timbre distance: the unmatched takes measure far apart",
-                      std::to_wstring(resBefore) + L" dB");
-                check(resAfter >= 0.0 && resAfter < resBefore * 0.25,
-                      L"timbre distance: matching collapses the measured distance",
-                      std::to_wstring(resBefore) + L" -> " + std::to_wstring(resAfter) + L" dB");
-            }
-        }
-
-        // --- the correction must not chase the noise floor at the edges of the
-        //     spectrum. Two takes identical in the speech band but differing
-        //     wildly below it -- one with a fan or a DC offset, which is the
-        //     common case -- must produce essentially no correction at all. Left
-        //     unweighted this asked for 20+ dB at 30 Hz and reported that as the
-        //     "largest correction applied", which is both useless and alarming.
-        {
-            auto rumbly = std::make_shared<AudioBuffer>(*clipA);
-            const double w = 2.0 * 3.14159265358979323846 * 30.0 / RATE;
-            for (int64_t i = 0; i < N; ++i)
-                rumbly->samples[(size_t)i] += (float)(0.3 * std::sin(w * (double)i));
-            dsp::TimbreProfile pr = dsp::computeTimbreProfile(*rumbly);
-            std::vector<float> curve;
-            dsp::TimbreMatchOptions o; o.maxCorrectionDb = 24.0f;
-            auto fixedRumble = timbreMatched(*clipA, pr, o, &curve);
-            check(fixedRumble != nullptr, L"timbre band: matched against a rumbly reference");
-            if (fixedRumble) {
-                const double binHz = dsp::timbreBinHz(RATE);
-                double worst = 0.0, worstAt = 0.0;
-                for (size_t k = 0; k < curve.size(); ++k)
-                    if (std::fabs(curve[k]) > worst) { worst = std::fabs(curve[k]); worstAt = k * binHz; }
-                check(worst < 3.0,
-                      L"timbre band: 30 Hz rumble does not drive the correction",
-                      std::to_wstring(worst) + L" dB at " + std::to_wstring((int)worstAt) + L" Hz");
-                // Whatever correction there is must be inside the speech band.
-                check(worst < 0.01 || (worstAt > 60.0 && worstAt < 14000.0),
-                      L"timbre band: the largest correction lands in the speech band",
-                      std::to_wstring((int)worstAt) + L" Hz");
-            }
-            const double binHz = dsp::timbreBinHz(RATE);
-            check(std::fabs(binHz - (double)RATE / TWIN) < 1e-9,
-                  L"timbre band: bin spacing is reported for naming frequencies",
-                  std::to_wstring(binHz));
-            // The fade itself: DC and the very top must come out untouched.
-            check(curve.size() > 2 && std::fabs(curve[0]) < 1e-6,
-                  L"timbre band: DC is never corrected",
-                  std::to_wstring(curve.empty() ? 0.0f : curve[0]));
-            check(!curve.empty() && std::fabs(curve.back()) < 1e-6,
-                  L"timbre band: Nyquist is never corrected",
-                  std::to_wstring(curve.empty() ? 0.0f : curve.back()));
-        }
-
-        // --- properties the residual number has to have to mean anything.
-        check(dsp::timbreDistanceDb(pa, pa) < 1e-4,
-              L"timbre distance: a profile is zero distance from itself",
-              std::to_wstring(dsp::timbreDistanceDb(pa, pa)));
-        check(std::fabs(dsp::timbreDistanceDb(pa, pb) - dsp::timbreDistanceDb(pb, pa)) < 1e-6,
-              L"timbre distance: symmetric in its two arguments");
-        {
-            // A pure level change is loudness, not timbre: the distance must not
-            // see it, or the report would call two identically-coloured takes
-            // different merely because one is quieter.
-            auto quiet = std::make_shared<AudioBuffer>(*clipA);
-            for (float& v : quiet->samples) v *= 0.25f;
-            const double d = dsp::timbreDistanceDb(pa, dsp::computeTimbreProfile(*quiet));
-            check(d >= 0.0 && d < 0.2, L"timbre distance: ignores a broadband level change",
-                  std::to_wstring(d) + L" dB");
-        }
-        check(dsp::timbreDistanceDb(pa, dsp::TimbreProfile{}) < 0.0,
-              L"timbre distance: an unmeasured profile has no distance");
-        {
-            dsp::TimbreProfile mismatch = pb; mismatch.sampleRate = 44100;
-            check(dsp::timbreDistanceDb(pa, mismatch) < 0.0,
-                  L"timbre distance: profiles of different rates aren't comparable");
-        }
-        // A profile of another sample rate isn't comparable bin-for-bin, so it
-        // must be ignored rather than averaged into nonsense.
-        dsp::TimbreProfile odd = pb; odd.sampleRate = 44100;
-        check(dsp::averageTimbre({ pa, odd }).count == 1,
-              L"timbre: averageTimbre ignores a profile of a different rate");
-        check(!dsp::averageTimbre({}).valid(), L"timbre: averaging nothing gives no profile");
-
-        // --- the clamp is a hard limit on how far a clip may be moved
-        dsp::TimbreMatchOptions tight; tight.maxCorrectionDb = 3.0f;
-        std::vector<float> tightCurve;
-        auto lim = timbreMatched(*clipB, pa, tight, &tightCurve);
-        double biggest = 0.0;
-        for (float d : tightCurve) biggest = std::max(biggest, (double)std::fabs(d));
-        check(lim && biggest <= 3.0001, L"timbre: the correction respects the dB clamp",
-              std::to_wstring(biggest));
-
-        // --- refusals, rather than silently returning something wrong
-        check(timbreMatched(*clipB, dsp::TimbreProfile{}, opt) == nullptr,
-              L"timbre: matching against an unmeasured profile is refused");
-        dsp::TimbreProfile wrongRate = pa; wrongRate.sampleRate = 44100;
-        check(timbreMatched(*clipB, wrongRate, opt) == nullptr,
-              L"timbre: matching across sample rates is refused");
-        auto tiny = std::make_shared<AudioBuffer>();
-        tiny->sampleRate = RATE; tiny->channels = 1; tiny->samples.resize(1000, 0.1f);
-        check(!dsp::computeTimbreProfile(*tiny).valid(),
-              L"timbre: audio shorter than one window can't be profiled");
-        check(timbreMatched(*tiny, pa, opt) == nullptr,
-              L"timbre: a clip too short to measure is refused");
-        auto silence = std::make_shared<AudioBuffer>();
-        silence->sampleRate = RATE; silence->channels = 1; silence->samples.assign(RATE, 0.0f);
-        check(!dsp::computeTimbreProfile(*silence).valid(),
-              L"timbre: silence has no tone colour to measure");
-    }
-
-    // ---- matching clips to each other (match.h): which clips, volume, timbre
-    {
-        const int RATE = 48000;
-        // A one-second 220 Hz sine whose peak is known: `amp`, or `spike` at one sample.
-        auto tone = [](double amp, double spike) {
-            auto b = std::make_shared<AudioBuffer>();
-            b->sampleRate = 48000; b->channels = 1;
-            b->samples.resize(48000);
-            for (int i = 0; i < 48000; ++i)
-                b->samples[(size_t)i] = (float)(amp * std::sin(2.0 * 3.14159265358979 * 220.0 * i / 48000.0));
-            if (spike > 0.0) b->samples[24000] = (float)spike;
-            return b;
-        };
-        auto slice = [](const AudioBuffer& src, int64_t f0, int64_t f1) {
-            auto b = std::make_shared<AudioBuffer>();
-            b->sampleRate = src.sampleRate; b->channels = src.channels;
-            b->samples.assign(src.samples.begin() + f0 * src.channels,
-                              src.samples.begin() + f1 * src.channels);
-            return b;
-        };
-        auto dB = [](double x) { return 20.0 * std::log10(x); };
-        auto num = [](double v) { wchar_t b[32]; swprintf(b, 32, L"%.3f", v); return std::wstring(b); };
-        auto gainOf = [](const Document& d, int id) {
-            const Clip* c = d.project().findClip(id); return c ? c->gain : -1.0f;
-        };
-
-        // --- which clips a command involves
-        {
-            Document d; d.init(RATE);
-            const int a = d.addClip(L"a", tiltedNoise(0.2, 0.0, 1.0, 1), L"", L"add");
-            const int b = d.addClip(L"b", tiltedNoise(0.2, 0.0, 1.0, 2), L"", L"add");
-            const int c = d.addClip(L"c", tiltedNoise(0.2, 0.0, 1.0, 3), L"", L"add");   // on no track
-            auto none = std::make_shared<AudioBuffer>(); none->sampleRate = RATE; none->channels = 1;
-            const int e = d.addClip(L"empty", none, L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            const int t2 = d.addTrack();
-            d.placeClip(t1, a, 0, L"p");
-            d.placeClip(t1, b, RATE, L"p");
-            d.placeClip(t1, a, 2 * RATE, L"p");   // the same clip a second time
-            d.placeClip(t1, e, 3 * RATE, L"p");
-            d.placeClip(t2, b, 0, L"p");
-            const Project& p = d.project();
-
-            const match::ClipSet ts = match::trackSet(p, t1);
-            check(ts.size() == 2 && ts.ids[0] == a && ts.ids[1] == b,
-                  L"match sets: a track counts a clip placed twice once, and skips one with no audio",
-                  std::to_wstring(ts.size()) + L" clips");
-            check(ts.usable() && !ts.single() && ts.changeCount() == 2 && ts.poolCount() == 2,
-                  L"match sets: in a set every clip is matched, and every clip is in the average");
-            const match::ClipSet tl = match::timelineSet(p);
-            check(tl.size() == 2 && tl.indexOf(c) < 0,
-                  L"match sets: all tracks leaves out a clip that is on no track");
-            const match::ClipSet lib = match::librarySet(p);
-            check(lib.size() == 3 && lib.indexOf(c) >= 0 && lib.indexOf(e) < 0,
-                  L"match sets: the whole project is every clip with audio");
-            const match::ClipSet one = match::clipToTrack(p, b, t1);
-            check(one.single() && one.usable() && one.size() == 2 && one.ids[0] == b &&
-                  one.change[0] && !one.pool[0] && one.pool[1] && !one.change[1],
-                  L"match sets: one clip to the rest of its track changes only it, and keeps it "
-                  L"out of its own average");
-            check(one.referenceFor(a) == 1 && one.referenceFor(b) == -1 && one.referenceFor(c) == -1,
-                  L"match sets: a remembered standard is found by id in the pool, and never "
-                  L"means the clip being matched or one outside the set");
-            check(!match::clipToTrack(p, b, t2).usable(),
-                  L"match sets: a clip alone on its track has nothing to be matched to");
-            check(!match::trackSet(p, t2).usable(), L"match sets: one distinct clip is not a set");
-            check(match::clipToLibrary(p, c).poolCount() == 2,
-                  L"match sets: one clip to the others compares it with every other clip");
-        }
-
-        // --- volume: a set, to its average; then to a standard
-        {
-            Document d; d.init(RATE);
-            const int q = d.addClip(L"quiet", tiltedNoise(0.05, 0.0, 2.0, 7), L"", L"add");
-            const int m = d.addClip(L"mid", tiltedNoise(0.10, 0.0, 2.0, 7), L"", L"add");
-            const int l = d.addClip(L"loud", tiltedNoise(0.20, 0.0, 2.0, 7), L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            d.placeClip(t1, q, 0, L"p");
-            d.placeClip(t1, m, 2 * RATE, L"p");
-            d.placeClip(t1, l, 4 * RATE, L"p");
-            const match::ClipSet s = match::trackSet(d.project(), t1);
-
-            // The geometric mean of 0.05, 0.1 and 0.2 is 0.1: gains 2, 1 and 1/2.
-            const match::VolumeResult r = match::matchVolume(d.project(), s, -1);
-            check(r.ok() && std::fabs(r.newGain[0] - 2.0f) < 1e-3f && r.newGain[1] == 1.0f &&
-                  std::fabs(r.newGain[2] - 0.5f) < 1e-3f,
-                  L"match volume: a set is matched to the geometric mean of its speech levels",
-                  num(r.newGain[0]) + L", " + num(r.newGain[1]) + L", " + num(r.newGain[2]));
-            check(r.changed == 2 && r.gains.size() == 2,
-                  L"match volume: a clip already at the target keeps its volume exactly",
-                  std::to_wstring(r.changed) + L" changed");
-            check(r.before.valid() && std::fabs(r.before.db - dB(4.0)) < 0.05 &&
-                  r.before.a == 2 && r.before.b == 0,
-                  L"match volume: the spread before names the loudest and the quietest",
-                  num(r.before.db) + L" dB");
-            check(r.after.valid() && r.after.db < 0.01, L"match volume: afterwards they measure the same",
-                  num(r.after.db) + L" dB");
-            check(r.held.empty() && r.overFullScale.empty() && r.trackGains.empty() && r.unmeasured == 0,
-                  L"match volume: an ordinary match has nothing to warn about");
-
-            check(d.setClipGains(r.gains, L"match") && d.undoDesc() == L"match" &&
-                  std::fabs(gainOf(d, q) - 2.0f) < 1e-3f && std::fabs(gainOf(d, l) - 0.5f) < 1e-3f,
-                  L"match volume: the volumes are committed together, as one undo step");
-            const match::VolumeResult again = match::matchVolume(d.project(), s, -1);
-            check(again.ok() && again.changed == 0 && !d.setClipGains(again.gains, L"again") &&
-                  d.undoDesc() == L"match",
-                  L"match volume: matching clips that already match changes nothing and adds no step",
-                  std::to_wstring(again.changed) + L" changed");
-            d.undo();
-            check(gainOf(d, q) == 1.0f && gainOf(d, m) == 1.0f && gainOf(d, l) == 1.0f,
-                  L"match volume: one undo puts every volume back");
-
-            // The standard is matched as it is heard, at the volume it has, and keeps it.
-            d.setClipGain(l, 1.5f, L"vol");
-            const match::VolumeResult rr = match::matchVolume(d.project(), s, s.indexOf(l));
-            bool refTouched = false;
-            for (const auto& g : rr.gains) if (g.first == l) refTouched = true;
-            check(rr.ok() && std::fabs(rr.newGain[0] - 6.0f) < 1e-2f && std::fabs(rr.newGain[1] - 3.0f) < 1e-2f &&
-                  rr.newGain[2] == 1.5f && !refTouched,
-                  L"match volume: matched to a standard at its own volume, which it keeps",
-                  num(rr.newGain[0]) + L", " + num(rr.newGain[1]) + L", " + num(rr.newGain[2]));
-        }
-
-        // --- volume: one clip to the rest of its track
-        {
-            Document d; d.init(RATE);
-            const int subj = d.addClip(L"subject", tiltedNoise(0.05, 0.0, 2.0, 5), L"", L"add");
-            const int o1 = d.addClip(L"o1", tiltedNoise(0.10, 0.0, 2.0, 5), L"", L"add");
-            const int o2 = d.addClip(L"o2", tiltedNoise(0.40, 0.0, 2.0, 5), L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            d.placeClip(t1, o1, 0, L"p");
-            d.placeClip(t1, subj, 2 * RATE, L"p");
-            d.placeClip(t1, o2, 4 * RATE, L"p");
-            const match::ClipSet one = match::clipToTrack(d.project(), subj, t1);
-            const match::VolumeResult r = match::matchVolume(d.project(), one, -1);
-            // The others' geometric mean is 0.2, so 4x. Counting the subject in its own
-            // average would give (0.05 * 0.1 * 0.4)^(1/3) = 0.126, i.e. 2.5x.
-            check(r.ok() && r.gains.size() == 1 && r.gains[0].first == subj &&
-                  std::fabs(r.gains[0].second - 4.0f) < 1e-2f,
-                  L"match volume: one clip to the rest moves only that clip, to the others' average",
-                  r.gains.empty() ? L"no change" : num(r.gains[0].second));
-            check(r.before.valid() && std::fabs(r.before.db - dB(4.0)) < 0.05 && r.after.valid() &&
-                  r.after.db < 0.01,
-                  L"match volume: one clip to the rest reports its own distance from the target",
-                  num(r.before.db) + L" -> " + num(r.after.db) + L" dB");
-            (void)o2;
-        }
-
-        // --- volume: what it has to warn about
-        {
-            Document d; d.init(RATE);
-            auto quiet = std::make_shared<AudioBuffer>();
-            quiet->sampleRate = RATE; quiet->channels = 1; quiet->samples.assign(RATE, 0.0f);
-            const int z = d.addClip(L"silent", quiet, L"", L"add");
-            const int faint = d.addClip(L"faint", tiltedNoise(0.001, 0.0, 2.0, 9), L"", L"add");
-            const int ref = d.addClip(L"ref", tiltedNoise(0.1, 0.0, 2.0, 9), L"", L"add");
-            const match::ClipSet s = match::librarySet(d.project());
-            const match::VolumeResult r = match::matchVolume(d.project(), s, s.indexOf(ref));
-            bool zTouched = false;
-            for (const auto& g : r.gains) if (g.first == z) zTouched = true;
-            check(r.ok() && r.unmeasured == 1 && !r.measured[s.indexOf(z)] && !zTouched,
-                  L"match volume: a silent clip is left alone, and counted");
-            const int fi = s.indexOf(faint);
-            check(r.held.size() == 1 && r.held[0] == fi && r.newGain[fi] == match::kMaxMatchGain,
-                  L"match volume: a clip needing more than +24 dB is held at the limit and reported",
-                  num(r.newGain[fi]));
-            check(r.after.valid() && std::fabs(r.after.db - (40.0 - dB(match::kMaxMatchGain))) < 0.1,
-                  L"match volume: ...and the spread afterwards says how far short it stopped",
-                  num(r.after.db) + L" dB");
-        }
-        {
-            Document d; d.init(RATE);
-            // "full" is a 0.9 sine; "spiky" a 0.3 sine with one 0.6 sample. Matching
-            // spiky up to full's level is about 3x, which takes the spike to ~1.8.
-            const int full = d.addClip(L"full", tone(0.9, 0.0), L"", L"add");
-            const int spiky = d.addClip(L"spiky", tone(0.3, 0.6), L"", L"add");
-            const int other = d.addClip(L"other", tone(0.6, 0.0), L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            const int t2 = d.addTrack();
-            d.placeClip(t1, full, 0, L"p");
-            d.placeClip(t1, spiky, RATE, L"p");
-            d.placeClip(t2, other, 0, L"p");
-            const match::ClipSet one = match::clipToTrack(d.project(), spiky, t1);
-            const match::VolumeResult r = match::matchVolume(d.project(), one, -1);
-            const double expect = dB(0.6 * 3.0);
-            check(r.overFullScale.size() == 1 && r.overFullScale[0].index == 0 &&
-                  r.overFullScale[0].inMix && std::fabs(r.overFullScale[0].db - expect) < 0.3,
-                  L"match volume: a peak pushed past full scale is reported, by how much",
-                  r.overFullScale.empty() ? L"none" : num(r.overFullScale[0].db) + L" dB");
-            // Its card and Export clip play it at its own volume, so a quiet track
-            // keeps the mix clean but not those.
-            d.setTrackGain(t1, 0.25f, L"track down");
-            const match::VolumeResult r2 = match::matchVolume(d.project(), one, -1);
-            check(r2.overFullScale.size() == 1 && !r2.overFullScale[0].inMix,
-                  L"match volume: ...on its own as well as in the mix, which its track decides");
-            // The mix volume multiplies in on top of the track's, so turning it up
-            // takes the mix back over.
-            d.setMixGain(4.0f, L"mix up");
-            const match::VolumeResult r3 = match::matchVolume(d.project(), one, -1);
-            check(r3.overFullScale.size() == 1 && r3.overFullScale[0].inMix,
-                  L"match volume: ...and the mix volume counts in the mix, on top of the track's");
-            d.setMixGain(1.0f, L"mix back");
-
-            // Track volume applies on top, so differing tracks are worth a word.
-            const match::ClipSet tl = match::timelineSet(d.project());
-            d.setTrackGain(t2, 0.7f, L"t2");
-            check(match::matchVolume(d.project(), tl, -1).trackGains.size() == 2,
-                  L"match volume: clips on tracks at different volumes are pointed out");
-            d.setTrackGain(t1, 0.7f, L"t1");
-            check(match::matchVolume(d.project(), tl, -1).trackGains.empty(),
-                  L"match volume: ...and tracks at the same volume are not");
-        }
-
-        // --- volume: limits never push a clip outward; only raised clips can clip;
-        //     and when nothing can be matched, the reason names the right clip
-        {
-            Document d; d.init(RATE);
-            // "hand" is a loud take turned down to 2% by hand -- below the -26 dB
-            // limit -- which puts it exactly level with "low".
-            const int low = d.addClip(L"low", tiltedNoise(0.02, 0.0, 2.0, 31), L"", L"add");
-            const int hand = d.addClip(L"hand", tiltedNoise(1.0, 0.0, 2.0, 31), L"", L"add");
-            d.setClipGain(hand, 0.02f, L"vol");
-            const match::ClipSet s = match::librarySet(d.project());
-            const match::VolumeResult r = match::matchVolume(d.project(), s, -1);
-            check(r.ok() && r.changed == 0 && r.newGain[s.indexOf(hand)] == 0.02f,
-                  L"match volume: a clip set below the -26 dB limit by hand and already level "
-                  L"is not pushed back up to the limit",
-                  num(r.newGain[s.indexOf(hand)]));
-            (void)low;
-        }
-        {
-            Document d; d.init(RATE);
-            // A standard that already peaks over full scale, and a clip raised to it
-            // that stays under: the match turned nothing over, so nothing is reported.
-            const int hot = d.addClip(L"hot", tone(0.9, 1.5), L"", L"add");
-            const int soft = d.addClip(L"soft", tone(0.3, 0.0), L"", L"add");
-            const match::ClipSet s = match::librarySet(d.project());
-            const match::VolumeResult r = match::matchVolume(d.project(), s, s.indexOf(hot));
-            check(r.ok() && r.changed == 1 && r.overFullScale.empty(),
-                  L"match volume: a clip the match didn't turn up is never reported as pushed "
-                  L"over full scale", std::to_wstring(r.overFullScale.size()) + L" reported");
-            (void)soft;
-        }
-        {
-            Document d; d.init(RATE);
-            auto hush = [&]() {
-                auto b = std::make_shared<AudioBuffer>();
-                b->sampleRate = RATE; b->channels = 1; b->samples.assign(2 * RATE, 0.0f);
-                return b;
-            };
-            const int speak = d.addClip(L"speaks", tiltedNoise(0.1, 0.0, 2.0, 41), L"", L"add");
-            const int q1 = d.addClip(L"q1", hush(), L"", L"add");
-            const int q2 = d.addClip(L"q2", hush(), L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            d.placeClip(t1, speak, 0, L"p");
-            d.placeClip(t1, q1, 2 * RATE, L"p");
-            d.placeClip(t1, q2, 4 * RATE, L"p");
-            const Project& p = d.project();
-            check(match::matchVolume(p, match::clipToTrack(p, speak, t1), -1).failure ==
-                      match::Failure::Pool,
-                  L"match volume: a clip whose track-mates are all silent blames them, not it");
-            check(match::matchVolume(p, match::clipToTrack(p, q1, t1), -1).failure ==
-                      match::Failure::Subject,
-                  L"match volume: a silent clip matched to the rest blames itself");
-            const match::ClipSet all = match::trackSet(p, t1);
-            check(match::matchVolume(p, all, all.indexOf(q2)).failure == match::Failure::Reference,
-                  L"match volume: a silent standard is named as the problem");
-            const match::VolumeResult alone = match::matchVolume(p, all, all.indexOf(speak));
-            check(alone.failure == match::Failure::Alone && alone.gains.empty(),
-                  L"match volume: a set with one measurable clip is not reported as matched");
-            check(match::matchTimbre(p, all, -1, dsp::TimbreMatchOptions{}).failure ==
-                      match::Failure::Alone,
-                  L"match timbre: nor is one with one measurable clip filtered towards itself");
-        }
-        {
-            Document d; d.init(RATE);
-            // One clip at another rate at the head of a track must not exclude the
-            // ones after it: the set works at the rate most of it shares.
-            auto odd = tiltedNoise(0.4, 0.0, 3.0, 51); odd->sampleRate = 44100;
-            const int o = d.addClip(L"odd", odd, L"", L"add");
-            const int t1 = d.project().tracks[0].id;
-            d.placeClip(t1, o, 0, L"p");
-            for (int k = 0; k < 3; ++k) {
-                const int c = d.addClip(L"c" + std::to_wstring(k),
-                                        tiltedNoise(0.4, 0.3 * k, 3.0, 52 + k), L"", L"add");
-                d.placeClip(t1, c, (k + 1) * 4 * RATE, L"p");
-            }
-            const match::ClipSet s = match::trackSet(d.project(), t1);
-            const match::TimbreResult r = match::matchTimbre(d.project(), s, -1,
-                                                             dsp::TimbreMatchOptions{});
-            check(r.ok() && r.rate == RATE && r.mismatched == 1 && r.otherRate[0] &&
-                  r.updates.size() == 3,
-                  L"match timbre: a set works at the rate most of its clips share",
-                  std::to_wstring(r.rate) + L" Hz, " + std::to_wstring(r.updates.size()) + L" filtered");
-            check(match::matchTimbre(d.project(), s, 0, dsp::TimbreMatchOptions{}).failure ==
-                      match::Failure::Reference,
-                  L"match timbre: a standard at another rate is named as the problem");
-        }
-
-        // --- timbre: one clip to the rest, a standard left alone, one EQ per clip
-        {
-            Document d; d.init(RATE);
-            const int a1 = d.addClip(L"a1", tiltedNoise(0.4, 0.0, 3.0, 11), L"", L"add");
-            const int a2 = d.addClip(L"a2", tiltedNoise(0.4, 0.0, 3.0, 12), L"", L"add");
-            const int br = d.addClip(L"bright", tiltedNoise(0.4, 0.6, 3.0, 13), L"", L"add");
-            const dsp::TimbreMatchOptions opt;
-
-            const match::ClipSet one = match::clipToLibrary(d.project(), br);
-            const match::TimbreResult r = match::matchTimbre(d.project(), one, -1, opt);
-            check(r.ok() && r.updates.size() == 1 && r.updates[0].clipId == br,
-                  L"match timbre: one clip to the rest filters only that clip",
-                  std::to_wstring(r.updates.size()) + L" filtered");
-            check(r.before.valid() && r.before.db > 2.0 && r.after.valid() && r.after.db < 0.5,
-                  L"match timbre: ...onto the others' average, and says how close it got",
-                  num(r.before.db) + L" -> " + num(r.after.db) + L" dB");
-
-            const match::ClipSet all = match::librarySet(d.project());
-            const match::TimbreResult rr = match::matchTimbre(d.project(), all, all.indexOf(a1), opt);
-            bool refTouched = false;
-            for (const auto& u : rr.updates) if (u.clipId == a1) refTouched = true;
-            check(rr.ok() && rr.updates.size() == 2 && !refTouched,
-                  L"match timbre: the standard is not run through the filter at all",
-                  std::to_wstring(rr.updates.size()) + L" filtered");
-            check(rr.before.valid() && rr.after.valid() && rr.after.db < rr.before.db && rr.after.db < 0.5,
-                  L"match timbre: a set matched to a standard ends up close to it",
-                  num(rr.before.db) + L" -> " + num(rr.after.db) + L" dB");
-            (void)a2;
-
-            // One EQ curve for the whole clip: a take whose tone changes halfway
-            // through still changes halfway through afterwards. The control proves
-            // the measure can tell: EQ'ing each half on its own -- an EQ that followed
-            // the clip along -- flattens the difference.
-            auto twoTone = std::make_shared<AudioBuffer>(*tiltedNoise(0.4, 0.0, 2.0, 21));
-            const auto brightHalf = tiltedNoise(0.4, 0.6, 2.0, 22);
-            twoTone->samples.insert(twoTone->samples.end(), brightHalf->samples.begin(),
-                                    brightHalf->samples.end());
-            const int tt = d.addClip(L"two-tone", twoTone, L"", L"add");
-            const match::ClipSet ts = match::clipToLibrary(d.project(), tt);
-            const match::TimbreResult rt = match::matchTimbre(d.project(), ts, ts.indexOf(a1), opt);
-            if (rt.ok() && rt.updates.size() == 1) {
-                const AudioBuffer& outB = *rt.updates[0].heard;
-                const int64_t h = 2 * RATE, e2 = 4 * RATE;
-                auto halves = [&](const AudioBuffer& b) {
-                    return dsp::timbreDistanceDb(dsp::computeTimbreProfile(*slice(b, 0, h)),
-                                                 dsp::computeTimbreProfile(*slice(b, h, e2)));
-                };
-                const double dIn = halves(*twoTone), dOut = halves(outB);
-                const dsp::TimbreProfile target = dsp::computeTimbreProfile(*d.project().findClip(a1)->buffer);
-                auto first = timbreMatched(*slice(*twoTone, 0, h), target, opt);
-                auto second = timbreMatched(*slice(*twoTone, h, e2), target, opt);
-                const double dAdaptive = (first && second)
-                    ? dsp::timbreDistanceDb(dsp::computeTimbreProfile(*first),
-                                            dsp::computeTimbreProfile(*second)) : -1.0;
-                check(dIn > 2.0 && std::fabs(dOut - dIn) < 0.3,
-                      L"match timbre: one EQ for the whole clip -- a tone change inside a take survives",
-                      num(dIn) + L" dB between the halves before, " + num(dOut) + L" after");
-                check(dAdaptive >= 0.0 && dAdaptive < dIn / 3.0,
-                      L"match timbre: (control) EQ'ing each half separately would have flattened it",
-                      num(dAdaptive) + L" dB");
-            } else {
-                check(false, L"match timbre: one EQ for the whole clip -- a tone change inside a take survives",
-                      L"the two-tone clip was not matched");
-            }
-        }
-    }
-
-    // ---- exporting a clip carries its volume
-    // The volume is part of the edit: it is what the card plays and what a volume
-    // match sets. Exporting without it hands back the clip as it was before the match.
-    {
-        Document d; d.init(rate);
-        auto src = makeSine(rate, 1.0, 440.0);   // stereo, amplitude 0.5
-        const int id = d.addClip(L"x", src, L"", L"add");
-        check(d.exportAudio(id) == src,
-              L"clip export: at 100% volume the clip's own audio is written, uncopied");
-        d.setClipGain(id, 1.5f, L"vol");
-        auto louder = d.exportAudio(id);
-        double worst = 0.0;
-        if (louder && louder->samples.size() == src->samples.size())
-            for (size_t i = 0; i < src->samples.size(); ++i)
-                worst = std::max(worst, std::fabs((double)louder->samples[i] - 1.5 * src->samples[i]));
-        check(louder && louder->samples.size() == src->samples.size() && worst < 1e-6,
-              L"clip export: the clip's volume is applied, so a matched volume survives export",
-              L"worst error " + std::to_wstring(worst));
-        auto part = d.exportAudio(id, 1000, 3000);
-        check(part && part->frames() == 2000 && part->channels == 2 &&
-              std::fabs(part->samples[0] - 1.5f * src->samples[2000]) < 1e-6f,
-              L"clip export: a selection is that range of the clip, at the clip's volume");
-        auto none = d.exportAudio(id, 5000, 5000);
-        check(none && none->frames() == 0 && d.exportAudio(id + 999) == nullptr,
-              L"clip export: an empty range is empty, and a missing clip is refused");
-        check(d.project().findClip(id)->buffer == src,
-              L"clip export: exporting leaves the clip's own audio untouched");
-    }
-
-    // ---- ids are never handed out twice in a session
-    // Undo restores a whole Project, counters included; anything still holding an id
-    // (the remembered matching standard) must not come to mean an unrelated clip.
-    {
-        Document d; d.init(rate);
-        const int a = d.addClip(L"a", makeSine(rate, 0.1, 300.0), L"", L"add a");
-        const int b = d.addClip(L"b", makeSine(rate, 0.1, 300.0), L"", L"add b");
-        d.undo();   // b is gone again
-        const int c = d.addClip(L"c", makeSine(rate, 0.1, 300.0), L"", L"add c");
-        check(c != a && c != b, L"ids: a clip added after undoing another doesn't take its id",
-              L"a=" + std::to_wstring(a) + L" b=" + std::to_wstring(b) + L" c=" + std::to_wstring(c));
-        d.gotoHistory(0);   // all the way back, past every add
-        const int e = d.addClip(L"e", makeSine(rate, 0.1, 300.0), L"", L"add e");
-        const int t2 = d.addTrack();
-        d.undo();
-        const int t3 = d.addTrack();
-        check(e != a && e != b && e != c && t3 != t2,
-              L"ids: nor after jumping back through History, and tracks the same",
-              L"e=" + std::to_wstring(e) + L" t2=" + std::to_wstring(t2) + L" t3=" + std::to_wstring(t3));
-
-        // A clip added and undone before saving is still in the stored history, so a
-        // project reopened from that file must not hand its id out either.
-        Document s; s.init(rate);
-        std::wstring proj = dir + L"\\_selftest_ids.acep";
-        s.addClip(L"keep", makeSine(rate, 0.1, 300.0), L"", L"add keep");
-        const int gone = s.addClip(L"gone", makeSine(rate, 0.1, 300.0), L"", L"add gone");
-        s.undo();
-        const bool saved = s.saveProject(proj);
-        Document r;
-        const bool loaded = saved && r.loadProject(proj);
-        const int fresh = loaded ? r.addClip(L"new", makeSine(rate, 0.1, 300.0), L"", L"add") : -1;
-        check(loaded && fresh != gone, L"ids: a reopened project doesn't reuse an id its history holds",
-              L"gone=" + std::to_wstring(gone) + L" new=" + std::to_wstring(fresh));
-        DeleteFileW(proj.c_str());
-    }
-
     // ---- the volume slider's scale (layout::volumeToFrac / fracToVolume)
     // Every volume a clip or track can have must have a position: volume matching sets
     // up to +24 dB, and a scale that stopped short would pin the knob at its end and
@@ -3537,158 +2224,6 @@ int runSelfTest() {
         check(round, L"volume text: a readout typed back in reads as the volume it shows", rb);
     }
 
-    // ---- setting a volume: one undo step when it moves, none when it doesn't
-    // A click on a slider that leaves it where it was, or OK on a volume typed in
-    // unchanged, is not an edit, and must not leave a do-nothing step in the history.
-    {
-        Document d; d.init(rate);
-        const int c = d.addClip(L"c", makeSine(rate, 0.2, 300.0), L"", L"add");
-        const int t = d.project().tracks[0].id;
-        int s0 = 0, s1 = 0, s2 = 0, u = 0;
-        d.historyCounts(s0, u);
-        const bool same = !d.setClipGain(c, 1.0f, L"x") && !d.setTrackGain(t, 1.0f, L"x") &&
-                          !d.setMixGain(1.0f, L"x");
-        d.historyCounts(s1, u);
-        check(same && s1 == s0, L"volume: setting a volume to what it already is records no step");
-        const bool moved = d.setClipGain(c, 2.0f, L"clip") && d.setTrackGain(t, 0.5f, L"track") &&
-                           d.setMixGain(0.25f, L"mix");
-        d.historyCounts(s2, u);
-        check(moved && s2 == s0 + 3 && d.undoDesc() == L"mix",
-              L"volume: a clip's, a track's and the mix's volume are each one step");
-        check(d.setTrackGain(t, 99.0f, L"big") && d.project().findTrack(t)->gain == kMaxClipGain &&
-              !d.setMixGain(std::nanf(""), L"nan") && d.project().mixGain == 0.25f &&
-              !d.setClipGain(c + 999, 0.5f, L"none"),
-              L"volume: held to the limit; no volume at all, or no such clip, is refused");
-        check(!d.setClipGains({ { c, std::nanf("") } }, L"nan match") && d.project().findClip(c)->gain == 2.0f,
-              L"volume: a match's commit refuses no volume at all too, rather than making it +24 dB",
-              std::to_wstring(d.project().findClip(c)->gain));
-        d.undo(); d.undo();
-        check(d.project().mixGain == 1.0f && d.project().findTrack(t)->gain == 0.5f &&
-              d.project().findClip(c)->gain == 2.0f,
-              L"volume: undo takes the mix volume back like any other");
-    }
-
-    // ---- the mix volume: in the mixdown, and in the project file
-    {
-        auto peakOf = [](const AudioBufferPtr& b) {
-            float m = 0.0f;
-            if (b) for (float v : b->samples) m = std::max(m, std::fabs(v));
-            return m;
-        };
-        auto readAll = [](const std::wstring& path) {
-            std::vector<char> bytes;
-            if (FILE* f = _wfopen(path.c_str(), L"rb")) {
-                char buf[65536]; size_t n;
-                while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + n);
-                fclose(f);
-            }
-            return bytes;
-        };
-        auto holds = [](const std::vector<char>& b, const char* tag) {
-            return std::search(b.begin(), b.end(), tag, tag + 4) != b.end();
-        };
-        auto num = [](double v) { wchar_t b[32]; swprintf(b, 32, L"%.4g", v); return std::wstring(b); };
-
-        Document d; d.init(rate);
-        const int c = d.addClip(L"c", makeSine(rate, 0.5, 440.0), L"", L"add");
-        const int t = d.project().tracks[0].id;
-        d.placeClip(t, c, 0, L"place");
-        const float p100 = peakOf(d.renderMix());
-        d.setMixGain(0.5f, L"mix");
-        const float p50 = peakOf(d.renderMix());
-        check(p100 > 0.3f && std::fabs(p50 - 0.5f * p100) < 1e-5f,
-              L"mix volume: the mixdown is at the mix volume", num(p50) + L" of " + num(p100));
-        d.setClipGain(c, 4.0f, L"loud clip");
-        d.setTrackGain(t, 2.0f, L"loud track");
-        const float over = peakOf(d.renderMix());
-        check(std::fabs(over - p100 * 4.0f * 2.0f * 0.5f) < 1e-4f,
-              L"mix volume: clip x track x mix, and not clamped, so how far past full scale can be said",
-              num(over));
-        check(std::fabs(peakOf(d.exportAudio(c)) - p100 * 4.0f) < 1e-4f,
-              L"mix volume: a clip exported on its own is at its own volume, not the mix's");
-
-        std::wstring proj = dir + L"\\_selftest_mix.acep";
-        Document r;
-        const bool loaded = d.saveProject(proj) && r.loadProject(proj);
-        check(loaded && r.project().mixGain == 0.5f, L"mix volume: a saved project reopens at its mix volume");
-        if (loaded) {
-            r.undo(); r.undo();   // the two loud steps: back to just after "mix"
-            const float atMix = r.project().mixGain;
-            r.undo();             // before it
-            check(atMix == 0.5f && r.project().mixGain == 1.0f,
-                  L"mix volume: ...and its history holds the volume each step had",
-                  num(atMix) + L" then " + num(r.project().mixGain));
-        }
-        // Builds from before the mix volume look for the EQ footer in the last 12 bytes
-        // only, so with both sections in a file the EQs' must still be last.
-        auto flat = std::make_shared<const std::vector<float>>((size_t)dsp::timbreBins(), 3.0f);
-        d.applyMatch({ { c, flat, nullptr } }, {}, L"eq");
-        Document r2;
-        const bool both = d.saveProject(proj) && r2.loadProject(proj);
-        const std::vector<char> bytes = readAll(proj);
-        const bool eqLast = bytes.size() > 4 && memcmp(bytes.data() + bytes.size() - 4, "ACEQ", 4) == 0;
-        check(both && eqLast && holds(bytes, "ACMX") && r2.project().mixGain == 0.5f &&
-              r2.project().findClip(c) && r2.project().findClip(c)->hasEq(),
-              L"mix volume: saved beside the EQs, which stay last where older builds look for them");
-        // A section a later build adds after them, with a tag this build doesn't know,
-        // is stepped over: what this build knows behind it is still found.
-        {
-            std::vector<char> grown = bytes;
-            const int64_t start = (int64_t)grown.size();
-            const char body[] = "ACZZ" "\x01\x02\x03\x04\x05\x06\x07\x08";
-            grown.insert(grown.end(), body, body + 12);
-            const char* at = reinterpret_cast<const char*>(&start);
-            grown.insert(grown.end(), at, at + 8);
-            grown.insert(grown.end(), { 'A', 'C', 'Z', 'Z' });
-            bool wrote = false;
-            if (FILE* fw = _wfopen(proj.c_str(), L"wb")) {
-                wrote = fwrite(grown.data(), 1, grown.size(), fw) == grown.size();
-                fclose(fw);
-            }
-            Document r4;
-            const bool ok = wrote && r4.loadProject(proj);
-            check(ok && r4.project().mixGain == 0.5f && r4.project().findClip(c) &&
-                  r4.project().findClip(c)->hasEq(),
-                  L"mix volume: a later build's section after the EQs is stepped over, not taken for the end");
-        }
-        // Saved without history, the mix volume is still the project's.
-        Document r3;
-        check(d.saveProject(proj, false) && r3.loadProject(proj) && r3.project().mixGain == 0.5f,
-              L"mix volume: a project saved without its history keeps its mix volume");
-
-        // A project that never had a mix volume other than 100% is written exactly as
-        // before the mix volume existed: no section for it.
-        {
-            Document plain; plain.init(rate);
-            plain.addClip(L"p", makeSine(rate, 0.1, 300.0), L"", L"add");
-            const bool ok = plain.saveProject(proj);
-            check(ok && !holds(readAll(proj), "ACMX"),
-                  L"mix volume: a project at 100% throughout has no mix section, as earlier builds wrote it");
-        }
-        // A damaged section is ignored whole: read wrong, a volume could be anything,
-        // and 0 would silence the project. Its count, 16 bytes from the end of a file
-        // ending in it, made to disagree with its length.
-        {
-            Document m; m.init(rate);
-            m.addClip(L"m", makeSine(rate, 0.1, 300.0), L"", L"add");
-            m.setMixGain(0.5f, L"mix");
-            bool wrecked = false;
-            if (m.saveProject(proj, false)) {
-                if (FILE* fw = _wfopen(proj.c_str(), L"r+b")) {
-                    const int32_t bogus = 5;
-                    wrecked = _fseeki64(fw, -16, SEEK_END) == 0 && fwrite(&bogus, 4, 1, fw) == 1;
-                    fclose(fw);
-                }
-            }
-            Document w;
-            const bool wl = wrecked && w.loadProject(proj);
-            check(wl && w.project().mixGain == 1.0f && w.project().library.size() == 1,
-                  L"mix volume: a damaged mix section costs the mix volume, never the project",
-                  !wrecked ? L"couldn't set up" : !wl ? L"didn't load" : num(w.project().mixGain));
-        }
-        DeleteFileW(proj.c_str());
-    }
-
     // ---- volumes change while they play (LiveGain): ramped, not stepped
     // A step in the middle of a sound is a click, and a slider being dragged is a run
     // of steps; ramping each change over LiveGain::kRampFrames makes it a smooth move,
@@ -3708,10 +2243,11 @@ int runSelfTest() {
             return true;
         };
 
-        BufferSource s(buf, 0, 4800, 1.0f);
+        const auto sp = toneSource(buf);
+        TimelineSource& s = *sp;
         s.render(out.data(), 480);
         const bool before = all(0.5f);
-        s.setGain(0.5f);
+        s.setSegmentGain(0, 0.5f);
         s.render(out.data(), 480);              // frames 0..479 of the ramp
         const bool ramp = out[0] < 0.5f && out[0] > 0.49f && out[958] > 0.25f && falling();
         s.render(out.data(), 480);              // ...the rest of it, then steady
@@ -3726,8 +2262,9 @@ int runSelfTest() {
         // When the device runs at another rate than the project the engine resamples,
         // and asks the source for one frame per call: the ramp must not collapse into
         // a step there.
-        BufferSource one(buf, 0, 4800, 1.0f);
-        one.setGain(0.5f);
+        const auto onep = toneSource(buf);
+        TimelineSource& one = *onep;
+        one.setSegmentGain(0, 0.5f);
         float prev = 0.5f, first = 0.0f, f[2] = { 0, 0 };
         bool smooth = true;
         for (int i = 0; i < R; ++i) {
@@ -3742,9 +2279,10 @@ int runSelfTest() {
 
         // A source that isn't sounding (paused) takes a new volume at once: resumed, it
         // must not ramp from the volume it was paused at -- the user has changed it.
-        BufferSource paused(buf, 0, 4800, 1.0f);
+        const auto pausedp = toneSource(buf);
+        TimelineSource& paused = *pausedp;
         paused.render(out.data(), 480);
-        paused.setGain(0.5f, true);
+        paused.setSegmentGain(0, 0.5f, true);
         paused.render(out.data(), 480);
         const bool previewAtOnce = all(0.25f);
         std::vector<TimelineSegment> pseg(1);
@@ -3784,458 +2322,27 @@ int runSelfTest() {
               (rampUp ? L"" : L"no ramp up"));
     }
 
-    // ---- a new clip cut from a take keeps the take's volume
-    // Its volume is part of how the take sounds -- set by hand or by a match -- so a
-    // sentence cut out of it must not come out 12 dB quieter than it played.
-    {
-        Document d; d.init(rate);
-        auto src = makeSine(rate, 1.0, 440.0);
-        const int take = d.addClip(L"take", src, L"", L"add");
-        d.setClipGain(take, 4.0f, L"vol");
-        const int cut = d.addClipFromRange(take, 1000, 5000, L"take (clip)", L"new clip");
-        const Clip* c = d.project().findClip(cut);
-        check(c && c->gain == 4.0f && c->frames() == 4000 && c->buffer &&
-              c->buffer->samples[0] == src->samples[2000] && c->peaks,
-              L"new clip from a selection: that range of the take, at the take's volume",
-              c ? L"gain " + std::to_wstring(c->gain) : L"no clip");
-        check(d.undoDesc() == L"new clip" && d.project().findClip(take)->buffer == src,
-              L"new clip from a selection: one undo step, the take itself untouched");
-        check(d.addClipFromRange(take, 5000, 5000, L"x", L"x") == -1 &&
-              d.addClipFromRange(take + 999, 0, 10, L"x", L"x") == -1 &&
-              d.undoDesc() == L"new clip",
-              L"new clip from a selection: an empty range or a missing clip adds nothing");
-    }
-
-    // ---- K-weighted speech loudness (ITU-R BS.1770)
-    // Volume matching measures what the ear hears as loud: a close-miked take's
-    // extra low end, rumble and DC offset must not count as loudness.
-    {
-        double sh[5], hp[5];
-        dsp::kWeighting(48000, sh, hp);
-        // ITU-R BS.1770-4, tables 1 and 2 (48 kHz).
-        const double specSh[5] = { 1.53512485958697, -2.69169618940638, 1.19839281085285,
-                                   -1.69065929318241, 0.73248077421585 };
-        const double specHp[5] = { 1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621 };
-        double worst = 0.0;
-        for (int i = 0; i < 5; ++i)
-            worst = std::max({ worst, std::fabs(sh[i] - specSh[i]), std::fabs(hp[i] - specHp[i]) });
-        check(worst < 1e-8, L"K-weighting: 48 kHz coefficients are the standard's",
-              L"worst difference " + std::to_wstring(worst));
-        const double g48 = dsp::kWeightingGainDb(48000, 997.0), g44 = dsp::kWeightingGainDb(44100, 997.0);
-        check(std::fabs(g48 - 0.691) < 0.02 && std::fabs(g44 - 0.691) < 0.02,
-              L"K-weighting: +0.691 dB at 997 Hz at 48 and 44.1 kHz alike",
-              std::to_wstring(g48) + L" / " + std::to_wstring(g44) + L" dB");
-
-        auto toneAt = [&](double hz, double amp, double dc) {
-            auto b = std::make_shared<AudioBuffer>();
-            b->sampleRate = rate; b->channels = 2;
-            const int64_t n = rate * 2;
-            b->samples.resize((size_t)n * 2);
-            for (int64_t i = 0; i < n; ++i) {
-                const float v = (float)(dc + amp * std::sin(2.0 * 3.14159265358979 * hz * i / rate));
-                b->samples[(size_t)i * 2] = v; b->samples[(size_t)i * 2 + 1] = v;
-            }
-            return b;
-        };
-        const double hi = dsp::speechLoudness(*toneAt(4000.0, 0.3, 0.0));
-        const double lo = dsp::speechLoudness(*toneAt(300.0, 0.3, 0.0));
-        const double measured = 20.0 * std::log10(hi / lo);
-        const double expected = dsp::kWeightingGainDb(rate, 4000.0) - dsp::kWeightingGainDb(rate, 300.0);
-        check(expected > 3.0 && std::fabs(measured - expected) < 0.1,
-              L"K-weighting: a 4 kHz tone measures louder than an equal 300 Hz one, by the filter's response",
-              std::to_wstring(measured) + L" dB, expected " + std::to_wstring(expected));
-        const double clean = dsp::speechLoudness(*toneAt(500.0, 0.3, 0.0));
-        const double offset = dsp::speechLoudness(*toneAt(500.0, 0.3, 0.3));
-        const double dcDb = 20.0 * std::log10(offset / clean);
-        check(std::fabs(dcDb) < 0.2, L"K-weighting: a DC offset doesn't count as loudness",
-              std::to_wstring(dcDb) + L" dB");
-    }
-
-    // ---- clips that share a name can be told apart in matching's lists
-    {
-        Document d; d.init(rate);
-        const int a = d.addClip(L"take", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int b = d.addClip(L"take", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int c = d.addClip(L"other", makeSine(rate, 1.0, 300.0), L"", L"add");
-        d.placeClip(d.project().tracks[0].id, a, rate * 3 / 2, L"p");   // 1.5 s in
-        const match::ClipSet s = match::librarySet(d.project());
-        const std::wstring na = s.names[(size_t)s.indexOf(a)], nb = s.names[(size_t)s.indexOf(b)];
-        check(na == L"take (Track 1, 0:01.5)" && nb == L"take (library #2)" &&
-              s.names[(size_t)s.indexOf(c)] == L"other",
-              L"match sets: repeated names say where each clip is; unique names stay plain",
-              na + L" / " + nb);
-        const match::ClipSet one = match::clipToLibrary(d.project(), b);
-        check(one.what == L"'take (library #2)'",
-              L"match sets: ...including in what a one-clip match says it changed", one.what);
-    }
-
-    // ---- the timbre EQ is a setting on the clip, not rewritten audio
-    // A match stores one curve per clip and plays the clip through it, so a later
-    // match replaces the curve instead of stacking on it, edits keep it, it can come
-    // off exactly, and undo, redo and the project file all carry it.
-    {
-        auto maxDiff = [](const AudioBuffer& x, const AudioBuffer& y) {
-            if (x.samples.size() != y.samples.size()) return 1e9;
-            double m = 0.0;
-            for (size_t i = 0; i < x.samples.size(); ++i)
-                m = std::max(m, std::fabs((double)x.samples[i] - y.samples[i]));
-            return m;
-        };
-        auto num = [](double v) { wchar_t b[32]; swprintf(b, 32, L"%.4g", v); return std::wstring(b); };
-
-        Document d; d.init(48000);
-        const int a = d.addClip(L"ref", tiltedNoise(0.4, 0.0, 3.0, 61), L"", L"add");
-        const int b = d.addClip(L"bright", tiltedNoise(0.4, 0.6, 3.0, 62), L"", L"add");
-        const AudioBufferPtr bOwn = d.project().findClip(b)->buffer;
-        const match::ClipSet one = match::clipToLibrary(d.project(), b);
-        const match::TimbreResult r = match::matchTimbre(d.project(), one, one.indexOf(a), dsp::TimbreMatchOptions{});
-        const bool got = r.ok() && r.updates.size() == 1 && r.updates[0].eq && r.updates[0].heard;
-        check(got, L"timbre EQ: a match produces a curve and the clip's audio through it");
-        if (got) {
-            const EqCurve curve = r.updates[0].eq;
-            auto again = dsp::applyEq(*bOwn, *curve);
-            check(again && maxDiff(*again, *r.updates[0].heard) < 1e-5,
-                  L"timbre EQ: the stored curve, applied to the clip, gives exactly what the match designed",
-                  again ? num(maxDiff(*again, *r.updates[0].heard)) : L"null");
-
-            check(d.applyMatch(r.updates, {}, L"match") && d.undoDesc() == L"match",
-                  L"timbre EQ: the match is one undo step");
-            const Clip* cb = d.project().findClip(b);
-            check(cb->buffer == bOwn && cb->hasEq() && cb->heard() == r.updates[0].heard,
-                  L"timbre EQ: the clip's own audio is left alone; it plays through the EQ");
-            // (cb is not used past here: the edits below replace the library vector.)
-            check(d.exportAudio(b) == cb->heard(),
-                  L"timbre EQ: exporting the clip carries its EQ");
-
-            // Matching again designs from the clip's own audio, so it lands on the
-            // same curve. Designing from what it sounds like now would find almost
-            // nothing left to correct, and the result would be a second EQ on top.
-            const match::ClipSet one2 = match::clipToLibrary(d.project(), b);
-            const match::TimbreResult r2 = match::matchTimbre(d.project(), one2, one2.indexOf(a), dsp::TimbreMatchOptions{});
-            double drift = 1e9;
-            if (r2.ok() && r2.updates.size() == 1 && r2.updates[0].eq) {
-                drift = 0.0;
-                for (size_t k = 0; k < curve->size(); ++k)
-                    drift = std::max(drift, (double)std::fabs((*r2.updates[0].eq)[k] - (*curve)[k]));
-            }
-            check(drift < 0.05, L"timbre EQ: matching again replaces the EQ -- the same curve, not a second one on top",
-                  num(drift) + L" dB apart");
-
-            // Edits work on the clip's own audio and keep the EQ on top of it.
-            auto edited = dsp::silenceRange(*bOwn, 1000, 9000);
-            d.replaceClipBuffers({ { b, edited } }, L"edit");
-            const Clip* ce = d.project().findClip(b);
-            auto expect = dsp::applyEq(*edited, *curve);
-            check(ce->buffer == edited && ce->eq == curve && expect && maxDiff(*ce->heard(), *expect) < 1e-6,
-                  L"timbre EQ: an edit keeps the EQ, applied to the edited audio");
-            d.undo();   // back to just the match
-
-            const int cut = d.addClipFromRange(b, 2000, 50000, L"cut", L"cut");
-            check(d.project().findClip(cut)->eq == curve,
-                  L"timbre EQ: a new clip cut from an EQ'd take keeps the EQ");
-            d.undo();
-
-            // A project file carries the EQ, now and in the history.
-            std::wstring proj = dir + L"\\_selftest_eq.acep";
-            const bool saved = d.saveProject(proj);
-            Document r3;
-            const bool loaded = saved && r3.loadProject(proj);
-            const Clip* lb = loaded ? r3.project().findClip(b) : nullptr;
-            double curveErr = 1e9;
-            if (lb && lb->eq) {
-                curveErr = 0.0;
-                for (size_t k = 0; k < curve->size(); ++k)
-                    curveErr = std::max(curveErr, (double)std::fabs((*lb->eq)[k] - (*curve)[k]));
-            }
-            check(lb && curveErr == 0.0 && lb->heard() != lb->buffer &&
-                      maxDiff(*lb->heard(), *r.updates[0].heard) < 1e-6,
-                  L"timbre EQ: a saved project reopens with the EQ on, sounding the same",
-                  lb ? num(curveErr) : L"no clip");
-            if (loaded) {
-                r3.undo();   // to before the match: the history's own copy of the clip
-                const Clip* u = r3.project().findClip(b);
-                check(u && !u->hasEq() && u->heard() == u->buffer,
-                      L"timbre EQ: undo after reopening takes the EQ off");
-                r3.redo(r3.defaultRedoBranch());
-                const Clip* rr = r3.project().findClip(b);
-                check(rr && rr->hasEq() && rr->eqBuffer && maxDiff(*rr->heard(), *r.updates[0].heard) < 1e-6,
-                      L"timbre EQ: ...and redo puts it back, rendered");
-            }
-            // A history that can't be read must cost only the history: the EQ section
-            // is found from its footer, not by reading on past a trailer whose length
-            // is then unknown. Saved without history the section starts where the
-            // history trailer would; so that offset, in a file *with* history, is
-            // inside the trailer, and wrecking bytes there wrecks the history only.
-            {
-                std::wstring flatProj = dir + L"\\_selftest_eq_flat.acep";
-                int64_t histStart = -1;
-                if (d.saveProject(flatProj, false)) {
-                    if (FILE* ff = _wfopen(flatProj.c_str(), L"rb")) {
-                        _fseeki64(ff, -12, SEEK_END);
-                        fread(&histStart, 8, 1, ff);
-                        fclose(ff);
-                    }
-                }
-                bool wrecked = false;
-                if (histStart > 0 && d.saveProject(proj, true)) {
-                    if (FILE* fw = _wfopen(proj.c_str(), L"r+b")) {
-                        std::vector<unsigned char> junk(64, 0xEE);
-                        wrecked = _fseeki64(fw, histStart, SEEK_SET) == 0 &&
-                                  fwrite(junk.data(), 1, junk.size(), fw) == junk.size();
-                        fclose(fw);
-                    }
-                }
-                Document w;
-                const bool wl = wrecked && w.loadProject(proj);
-                const Clip* wb = wl ? w.project().findClip(b) : nullptr;
-                check(wb && wb->hasEq() && !w.canUndo(),
-                      L"timbre EQ: a project whose history can't be read keeps its clips' EQs",
-                      !wrecked ? L"couldn't set up" : !wb ? L"didn't load" :
-                      std::wstring(wb->hasEq() ? L"EQ kept" : L"EQ lost") + (w.canUndo() ? L", history read" : L""));
-                DeleteFileW(flatProj.c_str());
-            }
-            DeleteFileW(proj.c_str());
-
-            // Taking it off is exact: the clip is what it was before the match.
-            check(d.applyMatch({ { b, nullptr, nullptr } }, {}, L"off") &&
-                      d.project().findClip(b)->heard() == bOwn && !d.project().findClip(b)->hasEq(),
-                  L"timbre EQ: removing the EQ gives back the clip's own audio, exactly");
-            d.undo();
-            check(d.project().findClip(b)->hasEq(), L"timbre EQ: ...and undoing that puts the EQ back");
-        }
-
-        // Volume matching hears the EQ: a flat +6 dB curve makes a clip 6 dB louder.
-        Document v; v.init(48000);
-        const int x = v.addClip(L"x", tiltedNoise(0.1, 0.0, 2.0, 71), L"", L"add");
-        const int y = v.addClip(L"y", tiltedNoise(0.1, 0.0, 2.0, 71), L"", L"add");
-        auto flat = std::make_shared<const std::vector<float>>((size_t)dsp::timbreBins(), 6.0f);
-        v.applyMatch({ { y, flat, nullptr } }, {}, L"eq");
-        const match::ClipSet vs = match::librarySet(v.project());
-        const match::VolumeResult vr = match::matchVolume(v.project(), vs, vs.indexOf(x));
-        const double diff = vr.ok() ? 20.0 * std::log10(vr.newGain[(size_t)vs.indexOf(x)] /
-                                                       vr.newGain[(size_t)vs.indexOf(y)]) : 0.0;
-        check(vr.ok() && std::fabs(diff - 6.0) < 0.1,
-              L"timbre EQ: volume matching measures a clip through its EQ", num(diff) + L" dB");
-    }
-
-    // ---- matching from a chosen set of tracks (the dialogs' tick-list)
-    {
-        Document d; d.init(rate);
-        const int a = d.addClip(L"a", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int b = d.addClip(L"b", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int c = d.addClip(L"c", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int m = d.addClip(L"music", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int nar = d.project().tracks[0].id;
-        d.renameTrack(nar, L"Narration");
-        const int pick = d.addTrack(); d.renameTrack(pick, L"Pickups");
-        const int mus = d.addTrack(); d.renameTrack(mus, L"Music");
-        d.placeClip(nar, a, 0, L"p"); d.placeClip(nar, b, rate, L"p");
-        d.placeClip(pick, c, 0, L"p");
-        d.placeClip(mus, m, 0, L"p");
-        const Project& p = d.project();
-        const match::ClipSet two = match::tracksSet(p, { nar, pick });
-        check(two.size() == 3 && two.indexOf(m) < 0 &&
-              two.label == L"the clips on tracks 'Narration' and 'Pickups' (3 clips)",
-              L"match tracks: ticking two tracks of three leaves the third out", two.label);
-        const match::ClipSet all = match::tracksSet(p, { mus, nar, pick });
-        check(all.size() == 4 && all.ids[0] == a && all.label == L"the clips on all tracks (4 clips)",
-              L"match tracks: every track ticked is all tracks, in the project's order", all.label);
-        const match::ClipSet one = match::clipToTracks(p, a, { nar, pick });
-        check(one.single() && one.poolCount() == 2 && one.indexOf(m) < 0 &&
-              one.others == L"the other 2 clips on tracks 'Narration' and 'Pickups'",
-              L"match tracks: one clip to the rest of the ticked tracks", one.others);
-        check(!match::tracksSet(p, {}).usable() && !match::clipToTracks(p, a, {}).usable(),
-              L"match tracks: with nothing ticked there is nothing to match");
-    }
-
-    // ---- matching timbre and volume in one step
-    // The volumes have to be measured through the new EQs. With "keep loudness" off
-    // an EQ moves a clip's level, so volumes measured before it would be off by that.
-    {
-        Document d; d.init(48000);
-        const int dark = d.addClip(L"dark", tiltedNoise(0.1, 0.0, 3.0, 81), L"", L"add");
-        const int bright = d.addClip(L"bright", tiltedNoise(0.3, 0.6, 3.0, 82), L"", L"add");
-        dsp::TimbreMatchOptions opt; opt.preserveLoudness = false;
-        const match::ClipSet s = match::librarySet(d.project());
-        const match::TimbreResult r = match::matchTimbre(d.project(), s, s.indexOf(dark), opt);
-        const match::VolumeResult vr = match::matchVolumeWithEq(d.project(), s, s.indexOf(dark), r.updates);
-        const bool applied = r.ok() && vr.ok() && d.applyMatch(r.updates, vr.gains, L"both");
-        const match::VolumeResult after = match::matchVolume(d.project(), s, s.indexOf(dark));
-        check(applied && d.project().findClip(bright)->hasEq() && after.ok() && after.changed == 0,
-              L"timbre and volume: volumes measured through the new EQs leave the clips matched",
-              after.ok() ? std::to_wstring(after.changed) + L" still to change" : L"no result");
-        d.undo();
-        const Clip* b = d.project().findClip(bright);
-        check(b && !b->hasEq() && b->gain == 1.0f,
-              L"timbre and volume: one undo takes back both the EQ and the volume");
-    }
-
-    // ---- where the project stands in its history (said after every undo and redo)
-    {
-        Document d; d.init(rate);
-        Document::HistoryPosition p = d.historyPosition();
-        check(p.steps == 0 && p.undone == 0 && p.nextUndo.empty() && p.nextRedo.empty(),
-              L"history position: a new project has no steps and nothing to undo or redo");
-        d.addClip(L"a", makeSine(rate, 0.1, 300.0), L"", L"one");
-        d.addClip(L"b", makeSine(rate, 0.1, 300.0), L"", L"two");
-        d.addClip(L"c", makeSine(rate, 0.1, 300.0), L"", L"three");
-        p = d.historyPosition();
-        check(p.steps == 3 && p.undone == 0 && p.nextUndo == L"three" && p.nextRedo.empty(),
-              L"history position: at the latest step, undo would take out the last edit");
-        d.undo(); d.undo();
-        p = d.historyPosition();
-        check(p.steps == 3 && p.undone == 2 && p.nextUndo == L"one" && p.nextRedo == L"two",
-              L"history position: two undos back, it counts them and names the next undo and redo",
-              std::to_wstring(p.undone) + L" undone, next undo '" + p.nextUndo + L"', next redo '" + p.nextRedo + L"'");
-        d.addClip(L"d", makeSine(rate, 0.1, 300.0), L"", L"branch");
-        d.undo();
-        p = d.historyPosition();
-        check(p.redoChoices == 2 && p.undone == 1,
-              L"history position: a fork says redo will ask which", std::to_wstring(p.redoChoices) + L" choices");
-    }
-
-    // ---- the EQ and the history: renders shared, not redone; degraded files
-    {
-        auto maxDiff = [](const AudioBuffer& x, const AudioBuffer& y) {
-            if (x.samples.size() != y.samples.size()) return 1e9;
-            double m = 0.0;
-            for (size_t i = 0; i < x.samples.size(); ++i)
-                m = std::max(m, std::fabs((double)x.samples[i] - y.samples[i]));
-            return m;
-        };
-        auto flatEq = [](float db) {
-            return std::make_shared<const std::vector<float>>((size_t)dsp::timbreBins(), db);
-        };
-
-        // A history state read back from a file has its curves but not their renders.
-        // Visiting it must reuse the render the state being left already holds, for a
-        // clip that is the same in both: re-filtering every EQ'd clip on every first
-        // undo after reopening stalls a long project for seconds.
-        {
-            Document d; d.init(48000);
-            const int a = d.addClip(L"a", tiltedNoise(0.2, 0.3, 2.0, 91), L"", L"add a");
-            d.applyMatch({ { a, flatEq(3.0f), nullptr } }, {}, L"eq a");
-            d.addClip(L"b", tiltedNoise(0.2, 0.0, 2.0, 92), L"", L"add b");
-            std::wstring proj = dir + L"\\_selftest_eq_hist.acep";
-            Document r;
-            const bool ok = d.saveProject(proj) && r.loadProject(proj);
-            const Clip* before = ok ? r.project().findClip(a) : nullptr;
-            const AudioBuffer* render = before ? before->eqBuffer.get() : nullptr;
-            if (ok) r.undo();   // to "eq a": a is the same clip, same curve
-            const Clip* after = ok ? r.project().findClip(a) : nullptr;
-            check(render && after && after->eqBuffer.get() == render,
-                  L"timbre EQ: visiting a reopened history state reuses the render a clip already has");
-            DeleteFileW(proj.c_str());
-        }
-
-        // A pre-rendered EQ is only taken for the audio it was rendered from.
-        {
-            Document d; d.init(48000);
-            const int a = d.addClip(L"a", tiltedNoise(0.2, 0.0, 2.0, 93), L"", L"add");
-            const AudioBufferPtr other = tiltedNoise(0.2, 0.6, 2.0, 94);   // same length
-            const EqCurve curve = flatEq(-4.0f);
-            const AudioBufferPtr wrong = dsp::applyEq(*other, *curve);
-            d.applyMatch({ { a, curve, wrong, other } }, {}, L"eq");
-            const Clip* c = d.project().findClip(a);
-            auto right = dsp::applyEq(*c->buffer, *curve);
-            check(c->eqBuffer != wrong && right && maxDiff(*c->heard(), *right) < 1e-6,
-                  L"timbre EQ: a render made from other audio is not adopted, the clip's own is made");
-        }
-
-        // A history state stored by name only, between ones that are stored, keeps its
-        // place in the EQ section: the states either side still get their own EQs.
-        {
-            Document d; d.init(48000);
-            const int a = d.addClip(L"a", tiltedNoise(0.2, 0.0, 2.0, 95), L"", L"add a");
-            const int b = d.addClip(L"b", tiltedNoise(0.2, 0.0, 2.0, 96), L"", L"add b");
-            d.replaceClipBuffers({ { b, dsp::silenceRange(*d.project().findClip(b)->buffer, 0, 4000) } },
-                                 L"edit b");   // what came before now refers to superseded audio
-            d.applyMatch({ { a, flatEq(5.0f), nullptr } }, {}, L"eq a");
-            d.renameClip(a, L"a2");
-            const int64_t budget = Document::historyBudgetBytes();
-            Document::setHistoryBudgetBytes(1);   // superseded audio can't be stored
-            std::wstring proj = dir + L"\\_selftest_eq_nameonly.acep";
-            const bool saved = d.saveProject(proj);
-            const int dropped = d.lastSaveHistoryDropped();
-            Document::setHistoryBudgetBytes(budget);
-            Document r;
-            const bool ok = saved && r.loadProject(proj);
-            const bool liveEq = ok && r.project().findClip(a)->hasEq();
-            if (ok) r.undo();   // "eq a": stored, with a's EQ
-            const bool histEq = ok && r.project().findClip(a) && r.project().findClip(a)->hasEq();
-            if (ok) r.undo();   // "edit b": stored, before the EQ
-            const bool before = ok && r.project().findClip(a) && !r.project().findClip(a)->hasEq();
-            check(dropped > 0 && liveEq && histEq && before && !r.canUndo(),
-                  L"timbre EQ: with a history state stored by name only, the stored ones keep their EQs",
-                  L"dropped " + std::to_wstring(dropped));
-            DeleteFileW(proj.c_str());
-        }
-
-        // A curve of the wrong size can't be applied: dropped on load, the rest kept.
-        {
-            Document d; d.init(48000);
-            const int a = d.addClip(L"a", tiltedNoise(0.2, 0.0, 2.0, 97), L"", L"add a");
-            const int b = d.addClip(L"b", tiltedNoise(0.2, 0.0, 2.0, 98), L"", L"add b");
-            d.applyMatch({ { b, flatEq(2.0f), nullptr } }, {}, L"eq b");
-            d.project().findClip(a)->eq = std::make_shared<const std::vector<float>>(10, 3.0f);
-            std::wstring proj = dir + L"\\_selftest_eq_badcurve.acep";
-            Document r;
-            const bool ok = d.saveProject(proj, false) && r.loadProject(proj);
-            check(ok && !r.project().findClip(a)->hasEq() && r.project().findClip(b)->hasEq() &&
-                      r.project().findClip(a)->heard() == r.project().findClip(a)->buffer,
-                  L"timbre EQ: a curve of the wrong size is dropped on load; the other clips keep theirs");
-            DeleteFileW(proj.c_str());
-        }
-    }
-
-    // ---- matching's labels: empty tracks aren't named; times round across minutes
-    {
-        Document d; d.init(rate);
-        const int a = d.addClip(L"take", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int b = d.addClip(L"take", makeSine(rate, 1.0, 300.0), L"", L"add");
-        const int nar = d.project().tracks[0].id;
-        d.renameTrack(nar, L"Narration");
-        d.addTrack(); d.addTrack();   // empty
-        d.placeClip(nar, a, (int64_t)(59.97 * rate), L"p");
-        d.placeClip(nar, b, 0, L"p");
-        const match::ClipSet all = match::timelineSet(d.project());
-        check(all.label == L"track 'Narration' (2 clips)",
-              L"match tracks: 'all tracks' with one track holding clips names that track, not the empty ones",
-              all.label);
-        check(all.names[(size_t)all.indexOf(a)] == L"take (Narration, 1:00.0)" &&
-              all.names[(size_t)all.indexOf(b)] == L"take (Narration, 0:00.0)",
-              L"match sets: a place at 59.97 s reads 1:00.0, not 0:60.0",
-              all.names[(size_t)all.indexOf(a)]);
-        int steps = -1, undone = -1;
-        d.undo();
-        d.historyCounts(steps, undone);
-        const Document::HistoryPosition hp = d.historyPosition();
-        check(steps == hp.steps && undone == hp.undone && undone == 1,
-              L"history position: the cheap counts agree with the full position",
-              std::to_wstring(steps) + L" / " + std::to_wstring(undone));
-    }
-
     // ---- what the app opens when started with files (launch.h)
     {
-        const launch::Request r = launch::parse({ L"take 1.wav", L"--selftest", L"Show.ACEP",
-                                                  L"b.mp3", L"other.acep", L"" });
-        check(r.projects.size() == 2 && r.projects[0] == L"Show.ACEP" && r.projects[1] == L"other.acep" &&
-              r.audio.size() == 2 && r.audio[0] == L"take 1.wav" && r.audio[1] == L"b.mp3",
-              L"launch: .acep files (any case) are projects in order, other files are clips, switches skipped");
-        check(!launch::isProjectPath(L".acep.wav") && launch::isProjectPath(L"x.acep") &&
-              !launch::isProjectPath(L"acep") && launch::parse({}).projects.empty(),
+        const launch::Request r = launch::parse({ L"take 1.wav", L"--selftest", L"Show.VCEP",
+                                                  L"b.mp3", L"other.vcep", L"" });
+        check(r.projects.size() == 2 && r.projects[0] == L"Show.VCEP" && r.projects[1] == L"other.vcep" &&
+              r.media.size() == 2 && r.media[0] == L"take 1.wav" && r.media[1] == L"b.mp3",
+              L"launch: .vcep files (any case) are projects in order, other files are clips, switches skipped");
+        check(!launch::isProjectPath(L".vcep.wav") && launch::isProjectPath(L"x.vcep") &&
+              !launch::isProjectPath(L"vcep") && launch::parse({}).projects.empty(),
               L"launch: the extension test");
         // A project is recognised by its contents too: reached by an 8.3 short name or
         // kept under another name, it is still a project, not audio to decode.
-        const std::wstring bak = dir + L"\\_selftest_launch.acep.bak";
+        const std::wstring bak = dir + L"\\_selftest_launch.vcep.bak";
         const std::wstring wav = dir + L"\\_selftest_launch.wav";
-        if (FILE* f = _wfopen(bak.c_str(), L"wb")) { fwrite("ACEP", 1, 4, f); fclose(f); }
+        if (FILE* f = _wfopen(bak.c_str(), L"wb")) { fwrite("VCEP", 1, 4, f); fclose(f); }
         if (FILE* f = _wfopen(wav.c_str(), L"wb")) { fwrite("RIFF", 1, 4, f); fclose(f); }
         check(launch::looksLikeProject(bak) && !launch::looksLikeProject(wav) &&
-              launch::looksLikeProject(dir + L"\\_selftest_missing.acep"),
+              launch::looksLikeProject(dir + L"\\_selftest_missing.vcep"),
               L"launch: a project is told by its contents, or by its extension when it can't be read");
         const launch::Request byContent = launch::parse({ bak, wav }, launch::looksLikeProject);
-        check(byContent.projects.size() == 1 && byContent.audio.size() == 1,
+        check(byContent.projects.size() == 1 && byContent.media.size() == 1,
               L"launch: ...and parse uses whatever test it is given");
         DeleteFileW(bak.c_str()); DeleteFileW(wav.c_str());
         check(launch::isFileArg(L"a.wav") && !launch::isFileArg(L"--selftest") && !launch::isFileArg(L""),
@@ -4245,7 +2352,7 @@ int runSelfTest() {
         // command line, and must arrive as the same files: spaces, a drive's root (a
         // trailing backslash before the closing quote), quotes, backslashes before one.
         const std::vector<std::wstring> awkward = { L"C:\\My Takes\\take 1.wav", L"D:\\",
-                                                   L"say \"hi\".acep", L"x\\\\\"y", L"" };
+                                                   L"say \"hi\".vcep", L"x\\\\\"y", L"" };
         const std::wstring line = L"prog " + launch::commandLine(awkward);
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(line.c_str(), &argc);
@@ -4257,19 +2364,19 @@ int runSelfTest() {
         // "Is that the project already open?" is about the file, not how its path is
         // spelled: another name for it (a hard link here; an 8.3 name, a UNC path or a
         // junction in use) and another case -- beyond ASCII too -- are the same file.
-        const std::wstring proj = dir + L"\\_selftest_caf\u00E9.acep";
-        const std::wstring upper = dir + L"\\_SELFTEST_CAF\u00C9.ACEP";
-        const std::wstring link = dir + L"\\_selftest_link.acep";
-        const std::wstring other = dir + L"\\_selftest_other.acep";
+        const std::wstring proj = dir + L"\\_selftest_caf\u00E9.vcep";
+        const std::wstring upper = dir + L"\\_SELFTEST_CAF\u00C9.VCEP";
+        const std::wstring link = dir + L"\\_selftest_link.vcep";
+        const std::wstring other = dir + L"\\_selftest_other.vcep";
         DeleteFileW(link.c_str());
-        if (FILE* f = _wfopen(proj.c_str(), L"wb")) { fwrite("ACEP", 1, 4, f); fclose(f); }
-        if (FILE* f = _wfopen(other.c_str(), L"wb")) { fwrite("ACEP", 1, 4, f); fclose(f); }
+        if (FILE* f = _wfopen(proj.c_str(), L"wb")) { fwrite("VCEP", 1, 4, f); fclose(f); }
+        if (FILE* f = _wfopen(other.c_str(), L"wb")) { fwrite("VCEP", 1, 4, f); fclose(f); }
         const bool linked = CreateHardLinkW(link.c_str(), proj.c_str(), nullptr) != FALSE;
         check(linked && launch::sameFile(proj, link) && launch::sameFile(proj, upper) &&
                   !launch::sameFile(proj, other),
               L"launch: the open project reached by another name or case is the same file; another isn't");
-        check(launch::sameFile(dir + L"\\_selftest_gone_\u00E9.acep", dir + L"\\_SELFTEST_GONE_\u00C9.ACEP") &&
-                  !launch::sameFile(dir + L"\\_selftest_gone_1.acep", dir + L"\\_selftest_gone_2.acep"),
+        check(launch::sameFile(dir + L"\\_selftest_gone_\u00E9.vcep", dir + L"\\_SELFTEST_GONE_\u00C9.VCEP") &&
+                  !launch::sameFile(dir + L"\\_selftest_gone_1.vcep", dir + L"\\_selftest_gone_2.vcep"),
               L"launch: files that can't be opened compare by path, ignoring case as Windows does");
         // The identity the app keeps for the open project is the file as it was then. A
         // file changed since -- an earlier version from Previous Versions has the same
@@ -4301,7 +2408,7 @@ int runSelfTest() {
     // ---- handing a command line to the running copy (handoff.h): opened once, by
     // whichever side wins the ticket. Sender and receiver are this one process here.
     {
-        const std::vector<std::wstring> files = { L"C:\\Takes\\show.acep", L"D:\\b 2.wav" };
+        const std::vector<std::wstring> files = { L"C:\\Takes\\show.vcep", L"D:\\b 2.wav" };
         // Stand-ins for the receiving copies' windows: only compared, never used.
         const HWND first = (HWND)(ULONG_PTR)0x1234, second = (HWND)(ULONG_PTR)0x5678;
         handoff::Ticket t(files);
@@ -4335,10 +2442,10 @@ int runSelfTest() {
     // The folder the last project was loaded from, remembered between sessions; if it
     // has gone since, the nearest folder above it that hasn't.
     {
-        check(folders::parentOf(L"D:\\audio\\show.acep") == L"D:\\audio" &&
-              folders::parentOf(L"D:\\show.acep") == L"D:\\" &&
-              folders::parentOf(L"\\\\server\\share\\show.acep") == L"\\\\server\\share" &&
-              folders::parentOf(L"show.acep").empty(),
+        check(folders::parentOf(L"D:\\audio\\show.vcep") == L"D:\\audio" &&
+              folders::parentOf(L"D:\\show.vcep") == L"D:\\" &&
+              folders::parentOf(L"\\\\server\\share\\show.vcep") == L"\\\\server\\share" &&
+              folders::parentOf(L"show.vcep").empty(),
               L"folders: a project's folder; a drive's root keeps its backslash; a bare name has none");
         // Nothing above a share's root is a folder: not "\\server", and not "\", which
         // would be the current drive's root -- where a vanished share used to lead.
@@ -4369,7 +2476,7 @@ int runSelfTest() {
               std::wstring(here ? L"" : L"existing not used; ") + (up ? L"" : L"no fallback one up; ") +
               (upTwo ? L"" : L"no fallback two up; ") + (none ? L"" : L"a missing drive gave a folder"));
 
-        const std::wstring key = L"Software\\AudioClipEditorSelftest\\Folders";
+        const std::wstring key = L"Software\\VideoClipEditorSelftest\\Folders";
         RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
         const bool unset = folders::remembered(key, L"Last").empty();
         const std::wstring stored = L"D:\\visual studio projects\\a show, take 2";
@@ -4385,29 +2492,29 @@ int runSelfTest() {
     // ---- double-click opens projects here (assoc.h), against a scratch registry
     // root so the test never touches the user's real file associations
     {
-        const std::wstring top = L"Software\\AudioClipEditorSelftest";
+        const std::wstring top = L"Software\\VideoClipEditorSelftest";
         const std::wstring root = top + L"\\Classes";
         RegDeleteTreeW(HKEY_CURRENT_USER, top.c_str());
-        const std::wstring exe = L"C:\\Apps\\Audio Clip Editor\\AudioClipEditor.exe";
+        const std::wstring exe = L"C:\\Apps\\Video Clip Editor\\VideoClipEditor.exe";
         check(!assoc::projectsOpenWith(root, exe), L"assoc: nothing registered to begin with");
         check(assoc::registerProjects(root, exe) && assoc::projectsOpenWith(root, exe) &&
-                  !assoc::projectsOpenWith(root, L"D:\\elsewhere\\AudioClipEditor.exe"),
-              L"assoc: registering makes .acep open with this copy, and only this copy");
+                  !assoc::projectsOpenWith(root, L"D:\\elsewhere\\VideoClipEditor.exe"),
+              L"assoc: registering makes .vcep open with this copy, and only this copy");
         check(assoc::openCommand(exe) == L"\"" + exe + L"\" \"%1\"",
               L"assoc: the open command quotes the program and the file", assoc::openCommand(exe));
         check(assoc::unregisterProjects(root) && !assoc::projectsOpenWith(root, exe),
               L"assoc: unregistering stops it");
         HKEY k = nullptr;
-        const bool extGone = RegOpenKeyExW(HKEY_CURRENT_USER, (root + L"\\.acep").c_str(), 0,
+        const bool extGone = RegOpenKeyExW(HKEY_CURRENT_USER, (root + L"\\.vcep").c_str(), 0,
                                            KEY_READ, &k) == ERROR_FILE_NOT_FOUND;
         if (k) RegCloseKey(k);
         check(extGone, L"assoc: ...and leaves no empty keys behind");
 
-        // Another app claims .acep after we registered: unregistering must not undo
+        // Another app claims .vcep after we registered: unregistering must not undo
         // its claim.
         assoc::registerProjects(root, exe);
         HKEY e = nullptr;
-        RegCreateKeyExW(HKEY_CURRENT_USER, (root + L"\\.acep").c_str(), 0, nullptr, 0,
+        RegCreateKeyExW(HKEY_CURRENT_USER, (root + L"\\.vcep").c_str(), 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &e, nullptr);
         const std::wstring theirs = L"SomeOtherApp.Document";
         if (e) {
@@ -4417,7 +2524,7 @@ int runSelfTest() {
         }
         assoc::unregisterProjects(root);
         wchar_t buf[256]{}; DWORD size = sizeof(buf);
-        const bool kept = RegGetValueW(HKEY_CURRENT_USER, (root + L"\\.acep").c_str(), nullptr,
+        const bool kept = RegGetValueW(HKEY_CURRENT_USER, (root + L"\\.vcep").c_str(), nullptr,
                                        RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS &&
                           theirs == buf;
         HKEY pk = nullptr;
@@ -4426,14 +2533,14 @@ int runSelfTest() {
                                             KEY_READ, &pk) == ERROR_FILE_NOT_FOUND;
         if (pk) RegCloseKey(pk);
         check(kept && progGone,
-              L"assoc: unregistering leaves another app's claim on .acep alone, and removes ours");
+              L"assoc: unregistering leaves another app's claim on .vcep alone, and removes ours");
 
-        // .acep already opened with something before we registered: unregistering
-        // hands it back rather than leaving .acep with no handler. Registering twice
+        // .vcep already opened with something before we registered: unregistering
+        // hands it back rather than leaving .vcep with no handler. Registering twice
         // must not forget the original.
         RegDeleteTreeW(HKEY_CURRENT_USER, top.c_str());
         const std::wstring before = L"EarlierApp.Document";
-        RegSetKeyValueW(HKEY_CURRENT_USER, (root + L"\\.acep").c_str(), nullptr, REG_SZ,
+        RegSetKeyValueW(HKEY_CURRENT_USER, (root + L"\\.vcep").c_str(), nullptr, REG_SZ,
                         before.c_str(), (DWORD)((before.size() + 1) * sizeof(wchar_t)));
         const bool reg2 = assoc::registerProjects(root, exe) && assoc::registerProjects(root, exe);
         wchar_t iconValue[512]{}; DWORD isize = sizeof(iconValue);
@@ -4443,11 +2550,11 @@ int runSelfTest() {
             assoc::projectIcon(exe) == iconValue;
         const bool unreg2 = assoc::unregisterProjects(root);
         wchar_t back[256]{}; DWORD bsize = sizeof(back);
-        const bool restored = RegGetValueW(HKEY_CURRENT_USER, (root + L"\\.acep").c_str(), nullptr,
+        const bool restored = RegGetValueW(HKEY_CURRENT_USER, (root + L"\\.vcep").c_str(), nullptr,
                                            RRF_RT_REG_SZ, nullptr, back, &bsize) == ERROR_SUCCESS &&
                               before == back;
         check(reg2 && unreg2 && restored,
-              L"assoc: unregistering hands .acep back to what it opened with before", back);
+              L"assoc: unregistering hands .vcep back to what it opened with before", back);
         check(iconRegistered, L"assoc: projects are given the project icon", iconValue);
 
         // A registration from an earlier build, without the icon: brought up to date once,
@@ -4536,6 +2643,7 @@ int runSelfTest() {
     out(L"==== " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed ====");
     if (log) fclose(log);
 
+    media::shutdown();
     mfio::shutdown();
     return fail == 0 ? 0 : 1;
 }

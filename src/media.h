@@ -1,0 +1,106 @@
+#pragma once
+#include <windows.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Reading pictures out of media files: what a file holds (probe), and its frames at
+// a given time, scaled to a given size (Reader). Video goes through Media
+// Foundation's Source Reader, on the GPU when there is one that will decode it;
+// still pictures through WIC. Audio is decoded separately (decoder.h).
+namespace media {
+
+// Set up what every Reader shares: a Direct3D 11 device for hardware decoding,
+// when the machine has one that can do video. Call once, after Media Foundation has
+// started (mfio::startup), and shutdown() before it stops. Without the device --
+// none, or `allowHardware` false -- readers decode in software.
+void startup(bool allowHardware = true);
+void shutdown();
+// Whether readers decode on the GPU.
+bool hardwareDecoding();
+
+// What a file holds, as far as the editor cares.
+struct Info {
+    bool ok = false;
+    std::wstring error;            // when !ok: what went wrong, for the user
+    bool hasVideo = false;         // a video stream, or a still picture
+    bool hasAudio = false;
+    bool still = false;            // a single picture (WIC), not a stream
+    int codedW = 0, codedH = 0;    // the frame as stored
+    int parNum = 1, parDen = 1;    // its pixel shape
+    int rotation = 0;              // degrees clockwise the stored frame turns to stand upright
+    int width = 0, height = 0;     // the picture as shown: upright, square pixels
+    int fpsNum = 0, fpsDen = 0;    // nominal frame rate; 0/0 when unknown or a still
+    int64_t durationHns = 0;       // 0 for a still
+    // What to subtract from Media Foundation's sample times to get the times the
+    // file shows them at (its edit lists, which Media Foundation ignores: mp4.h).
+    // Every time this module hands out is already corrected.
+    int64_t videoOffsetHns = 0, audioOffsetHns = 0;
+};
+Info probe(const std::wstring& path);
+
+// A decoded picture: top-down rows of 32-bit pixels, 0xFFRRGGBB (what GDI's
+// BI_RGB DIBs take).
+struct Frame {
+    int w = 0, h = 0;
+    std::vector<uint32_t> px;
+    int64_t pts = -1;              // when it starts showing, in source hns; -1 for a still
+    int64_t dur = 0;               // how long it shows (0 if unknown)
+};
+using FramePtr = std::shared_ptr<const Frame>;
+
+// The largest (w', h') with w's shape that fits in (boxW, boxH), never larger than
+// (w, h) itself unless `upscale`; both even, at least 2. Even, because the video
+// processor and the encoders work in 2x2 chroma blocks.
+void fitSize(int w, int h, int boxW, int boxH, bool upscale, int& outW, int& outH);
+
+// `src` scaled into a new w x h frame (area-averaged going down, bilinear going up).
+FramePtr scaled(const Frame& src, int w, int h);
+// Draw `src` into the `dw` x `dh` canvas `dst`, scaled to fit and centred; what it
+// doesn't cover is left as it was (the caller clears to black first).
+void blitFit(const Frame& src, uint32_t* dst, int dw, int dh);
+
+// The pictures of one file, decoded at a fixed size. Not thread-safe: one thread
+// uses a reader at a time (each worker keeps its own).
+class Reader {
+public:
+    Reader();
+    ~Reader();
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+
+    // Open `path` for frames that fit in boxW x boxH (shape kept, upright, never
+    // enlarged). False, with the reason in `err`, if there are no pictures to read.
+    bool open(const std::wstring& path, int boxW, int boxH, std::wstring* err = nullptr);
+    bool isOpen() const;
+    const Info& info() const;
+    int outW() const;
+    int outH() const;
+
+    // The frame showing at source time `hns`: the last one starting at or before it
+    // (the first, before the first). Exact: seeks to the key frame before it and
+    // decodes forward when it has to, and only decodes forward when the time is just
+    // ahead of where it is, so calls at increasing times -- playback, an export --
+    // cost one decoded frame each. Null when nothing can be decoded at all.
+    FramePtr frameAt(int64_t hns);
+    // The frame a seek to `hns` lands on -- the key frame at or before it, usually --
+    // without decoding the frames between it and `hns`. One decode instead of up to
+    // a key-frame interval's worth, which on 4K footage is the difference between
+    // ~20 ms and ~2 s; its own time (pts) says how near it is. For thumbnails.
+    FramePtr keyFrameAt(int64_t hns);
+    // Whether frameAt(hns) gets there without a seek (decoding forward a little, or
+    // not at all) -- when it does, the quick key frame is no quicker.
+    bool reachable(int64_t hns) const;
+
+    // Counters for the selftest and diagnostics: frames decoded, seeks made.
+    int decodedCount() const;
+    int seekCount() const;
+    bool onGpu() const;            // this reader decodes in hardware
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
+
+} // namespace media

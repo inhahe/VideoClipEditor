@@ -1,0 +1,223 @@
+#include "videoplayer.h"
+#include "timebase.h"
+#include <objbase.h>
+#include <algorithm>
+
+namespace {
+// How far ahead playback decodes: a few frames, enough to ride out a slow one.
+constexpr size_t kAheadFrames = 6;
+// No more than this ahead of the playhead, whatever the frame count (a still or a
+// long gap is one entry).
+constexpr int64_t kAheadTime = kRate / 2;
+// Files kept open at once. Each holds a decoder; a timeline cutting between many
+// files reopens the oldest when it comes back to it.
+constexpr size_t kMaxOpen = 6;
+}
+
+VideoPlayer::VideoPlayer() = default;
+VideoPlayer::~VideoPlayer() { stop(); }
+
+void VideoPlayer::start(HWND notify, UINT msg) {
+    if (thread_.joinable()) return;
+    notify_ = notify;
+    msg_ = msg;
+    quit_ = false;
+    thread_ = std::thread([this] { run(); });
+}
+
+void VideoPlayer::stop() {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        quit_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    readers_.clear();
+}
+
+void VideoPlayer::show(PicturePtr pic, int64_t t, bool playing) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        // Asked again for exactly what is shown (a repaint): nothing to do.
+        if (pic == pic_ && t == target_ && playing == playing_) return;
+        pic_ = std::move(pic);
+        target_ = t;
+        playing_ = playing;
+        ++request_;
+        queue_.clear();
+    }
+    cv_.notify_all();
+}
+
+void VideoPlayer::setBox(int w, int h) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        w = std::max(16, w); h = std::max(16, h);
+        if (w == boxW_ && h == boxH_) return;
+        boxW_ = w; boxH_ = h;
+        ++boxGen_;
+        ++request_;            // what is shown is decoded again, at the new size
+        queue_.clear();
+    }
+    cv_.notify_all();
+}
+
+media::FramePtr VideoPlayer::frameFor(int64_t t, bool* exact) {
+    bool wake = false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (playing_ && t != target_) { target_ = t; wake = true; }
+    // Frames whose time has passed make room for more.
+    while (queue_.size() > 1 && queue_[1].start <= t) { queue_.pop_front(); wake = true; }
+    if (!queue_.empty() && queue_.front().end <= t && playing_) { queue_.pop_front(); wake = true; }
+    bool ok = false;
+    if (!queue_.empty() && queue_.front().start <= t && t < queue_.front().end) {
+        lastShown_ = queue_.front().frame;
+        ok = queue_.front().exact;
+    }
+    if (exact) *exact = ok;
+    if (wake) cv_.notify_all();
+    return lastShown_;
+}
+
+std::wstring VideoPlayer::problem(int sourceId) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = problems_.find(sourceId);
+    return it == problems_.end() ? std::wstring() : it->second;
+}
+
+media::Reader* VideoPlayer::reader(int sourceId, const std::wstring& path) {
+    uint64_t box; int bw, bh;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        box = boxGen_; bw = boxW_; bh = boxH_;
+    }
+    if (box != readersBox_) { readers_.clear(); readersBox_ = box; }
+    for (auto it = readers_.begin(); it != readers_.end(); ++it) {
+        if (it->sourceId != sourceId) continue;
+        Open o = std::move(*it);
+        readers_.erase(it);
+        readers_.push_back(std::move(o));   // most recently used at the back
+        return readers_.back().rd.get();
+    }
+    auto rd = std::make_unique<media::Reader>();
+    std::wstring err;
+    const bool ok = rd->open(path, bw, bh, &err);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (ok) problems_.erase(sourceId);
+        else problems_[sourceId] = err;
+    }
+    // A file that won't open is remembered as such (a null reader) until the box
+    // changes or it is asked for afresh, rather than tried again every frame.
+    if (readers_.size() >= kMaxOpen) readers_.pop_front();
+    readers_.push_back({ sourceId, ok ? std::move(rd) : nullptr });
+    return readers_.back().rd.get();
+}
+
+VideoPlayer::Out VideoPlayer::produce(const Picture& pic, int64_t t, bool quick) {
+    Out o;
+    const plan::VideoSpan* span = plan::at(pic.spans, t);
+    // At the very end -- where a played-out timeline rests -- the last frame stays
+    // up rather than the picture going black.
+    if (!span && t >= pic.length && !pic.spans.empty() && pic.spans.back().end >= pic.length &&
+        pic.spans.back().end > pic.spans.back().start) {
+        Out last = produce(pic, pic.spans.back().end - 1, quick);
+        last.start = std::min(last.start, t);
+        last.end = std::max(last.end, t + 1);
+        return last;
+    }
+    if (!span) {
+        // Black until the next span starts.
+        int64_t next = std::max(pic.length, t + 1);
+        for (const plan::VideoSpan& s : pic.spans)
+            if (s.start > t) { next = std::min(next, s.start); break; }
+        o.start = t; o.end = next;
+        return o;
+    }
+    auto p = pic.paths.find(span->sourceId);
+    media::Reader* rd = p == pic.paths.end() ? nullptr : reader(span->sourceId, p->second);
+    o.start = t; o.end = span->end;
+    if (!rd) return o;
+    const int64_t src = tb::toHns(span->srcFrame(t));
+    if (quick && rd->reachable(src)) quick = false;   // the exact frame is as near
+    media::FramePtr f = quick ? rd->keyFrameAt(src) : rd->frameAt(src);
+    if (!f) return o;
+    o.frame = f;
+    if (span->still) { o.start = span->start; o.end = span->end; return o; }
+    int64_t fs = span->start + (tb::fromHns(f->pts) - span->srcAt);
+    int64_t fe = f->dur > 0 ? fs + std::max<int64_t>(1, tb::fromHns(f->dur)) : t + 1;
+    o.exact = fs <= t && t < fe;
+    if (!quick && fe <= t) fe = span->end;   // the source's last frame holds to the span's end
+    o.start = std::max(span->start, std::min(fs, t));
+    o.end = std::min(span->end, std::max(fe, t + 1));
+    if (!quick) o.exact = true;
+    return o;
+}
+
+void VideoPlayer::run() {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    uint64_t stillDone = 0;            // the paused request whose exact frame is out
+    for (;;) {
+        PicturePtr pic;
+        int64_t t = 0, cursor = 0;
+        bool playing = false;
+        uint64_t req = 0;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            auto needsWork = [&] {
+                if (quit_ || !pic_) return quit_;
+                if (!playing_) return stillDone != request_;
+                if (queue_.size() >= kAheadFrames) return false;
+                const int64_t from = queue_.empty() ? target_ : queue_.back().end;
+                return from < pic_->length && from < target_ + kAheadTime;
+            };
+            cv_.wait(lk, needsWork);
+            if (quit_) break;
+            pic = pic_; t = target_; playing = playing_; req = request_;
+            cursor = queue_.empty() ? t : queue_.back().end;
+            // Fallen behind the sound: skip to where it is.
+            if (playing && cursor < t) { queue_.clear(); cursor = t; }
+        }
+        if (!playing) {
+            // The key frame first when the exact one is a seek and a decode away, so
+            // scrubbing shows something at once; then the exact frame.
+            Out quick = produce(*pic, t, true);
+            bool newer;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                newer = request_ != req;
+                if (!newer) { queue_.clear(); queue_.push_back(quick); }
+            }
+            if (notify_) PostMessageW(notify_, msg_, 0, 0);
+            if (newer) continue;
+            if (!quick.exact) {
+                Out exact = produce(*pic, t, false);
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (request_ != req) continue;
+                queue_.clear();
+                queue_.push_back(exact);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (request_ == req) stillDone = req;
+            }
+            if (notify_) PostMessageW(notify_, msg_, 0, 0);
+            continue;
+        }
+        Out o = produce(*pic, cursor, false);
+        o.start = cursor;                          // the queue stays contiguous
+        if (o.end <= cursor) o.end = cursor + 1;
+        bool first;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (request_ != req) continue;         // something else is shown now
+            const int64_t expect = queue_.empty() ? target_ : queue_.back().end;
+            if (cursor != expect && !(queue_.empty() && cursor >= target_)) continue;
+            first = queue_.empty();
+            queue_.push_back(o);
+        }
+        if (first && notify_) PostMessageW(notify_, msg_, 0, 0);
+    }
+    readers_.clear();
+    if (SUCCEEDED(co)) CoUninitialize();
+}

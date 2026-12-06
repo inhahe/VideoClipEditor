@@ -17,38 +17,6 @@
 
 using Microsoft::WRL::ComPtr;
 
-// ---------------- BufferSource ----------------
-BufferSource::BufferSource(AudioBufferPtr buf, int64_t begin, int64_t end, float gain)
-    : buf_(std::move(buf)), begin_(begin), end_(end), pos_(begin), gain_(gain) {
-    if (buf_) {
-        int64_t nf = buf_->frames();
-        begin_ = std::max<int64_t>(0, std::min(begin_, nf));
-        end_   = std::max(begin_, std::min(end_, nf));
-        pos_   = begin_;
-    }
-}
-void BufferSource::seek(int64_t frame) {
-    pos_ = begin_ + std::max<int64_t>(0, frame);
-    if (pos_ > end_) pos_ = end_;
-}
-int BufferSource::render(float* out, int frames) {
-    if (!buf_) return 0;
-    const int ch = buf_->channels;
-    const float* s = buf_->samples.data();
-    const int n = (int)std::max<int64_t>(0, std::min<int64_t>(frames, end_ - pos_));
-    gain_.begin();
-    const bool steady = gain_.steady();
-    const float flat = gain_.value();
-    for (int i = 0; i < n; ++i) {
-        const float* fr = s + pos_ * ch;
-        const float g = steady ? flat : gain_.next();
-        out[i * 2]     = fr[0] * g;
-        out[i * 2 + 1] = (ch > 1 ? fr[1] : fr[0]) * g;
-        ++pos_;
-    }
-    return n;
-}
-
 // ---------------- TimelineSource ----------------
 TimelineSource::TimelineSource(std::vector<TimelineSegment> segs, int64_t totalFrames)
     : segs_(std::move(segs)), gains_(new LiveGain[segs_.size()]), total_(totalFrames) {
@@ -71,16 +39,23 @@ int TimelineSource::render(float* out, int frames) {
         int64_t b = std::min<int64_t>(pos_ + n, segEnd);
         // A segment silent in this call takes a new volume at once: nothing is
         // playing that a step could click.
-        if (a >= b) { lg.snap(); continue; }
+        if (a >= b || !seg.buf) { lg.snap(); continue; }
         const bool steady = lg.steady();
         const float flat = lg.value();
         const int ch = seg.buf->channels;
         const float* s = seg.buf->samples.data();
+        const int64_t have = seg.buf->frames();
         for (int64_t p = a; p < b; ++p) {
-            int64_t src = p - seg.timelineStart;
+            const int64_t into = p - seg.timelineStart;
+            const int64_t src = seg.bufStart + into;
+            const int oi = (int)(p - pos_);
+            float g = steady ? flat : lg.next();
+            // A source's sound may end before its pictures do: past it is silence.
+            if (src < 0 || src >= have) continue;
+            if (into < seg.fadeIn) g *= (float)(into + 1) / (float)(seg.fadeIn + 1);
+            const int64_t left = seg.length - into;
+            if (left <= seg.fadeOut) g *= (float)left / (float)(seg.fadeOut + 1);
             const float* fr = s + src * ch;
-            int oi = (int)(p - pos_);
-            const float g = steady ? flat : lg.next();
             out[oi * 2]     += fr[0] * g;
             out[oi * 2 + 1] += (ch > 1 ? fr[1] : fr[0]) * g;
         }

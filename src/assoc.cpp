@@ -8,7 +8,7 @@ namespace assoc {
 namespace {
 
 std::wstring progKey(const std::wstring& root) { return root + L"\\" + kProgId; }
-std::wstring extKey(const std::wstring& root) { return root + L"\\.acep"; }
+std::wstring extKey(const std::wstring& root) { return root + L"\\.vcep"; }
 
 // One value, creating the key (and any missing parents) as needed.
 bool setValue(const std::wstring& sub, const wchar_t* name, DWORD type, const void* data, DWORD bytes) {
@@ -71,11 +71,11 @@ std::wstring effectiveOpenCommand() {
     // ProgID, and the one Windows makes when the exe is picked under "Open with", each
     // have "open" as their only verb.
     DWORD n = 0;
-    if (AssocQueryStringW(ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, L".acep",
+    if (AssocQueryStringW(ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, L".vcep",
                           L"open", nullptr, &n) != S_FALSE || n == 0) return std::wstring();
     std::wstring s(n, L'\0');
     if (FAILED(AssocQueryStringW(ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND,
-                                 L".acep", L"open", &s[0], &n))) return std::wstring();
+                                 L".vcep", L"open", &s[0], &n))) return std::wstring();
     s.resize(wcslen(s.c_str()));
     return s;
 }
@@ -85,10 +85,10 @@ bool projectsOpenHere(const std::wstring& exe) {
 }
 
 bool registerProjects(const std::wstring& root, const std::wstring& exe) {
-    // What .acep opened with before, for unregisterProjects to hand back. Not when
+    // What .vcep opened with before, for unregisterProjects to hand back. Not when
     // that is already us: registering twice must not forget the original.
     const std::wstring before = getString(extKey(root), nullptr);
-    bool ok = setString(progKey(root), nullptr, L"Audio Clip Editor project");
+    bool ok = setString(progKey(root), nullptr, L"Video Clip Editor project");
     if (!before.empty() && before != kProgId) ok = setString(progKey(root), kPreviousValue, before) && ok;
     ok = setString(progKey(root) + L"\\shell\\open\\command", nullptr, openCommand(exe)) && ok;
     ok = setString(progKey(root) + L"\\DefaultIcon", nullptr, projectIcon(exe)) && ok;

@@ -1,7 +1,7 @@
-# Builds the app's icons from the Noto Emoji "studio microphone" (noto-emoji_u1f399.svg,
+# Builds the app's icons from the Noto Emoji "clapper board" (noto-emoji_u1f3ac.svg,
 # Apache 2.0, see THIRD-PARTY-NOTICES.md):
-#   src/app.ico      the program: the microphone
-#   src/project.ico  .acep project files: the microphone on a page, so a project
+#   src/app.ico      the program: the clapper board
+#   src/project.ico  .vcep project files: the clapper board on a page, so a project
 #                    doesn't look like the program in Explorer
 # Each size is rendered from the vector artwork rather than shrunk from a large
 # bitmap. Run after changing the artwork:  python art/make_icon.py  [preview-dir]
@@ -12,7 +12,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), 'src')
-SVG = os.path.join(HERE, 'noto-emoji_u1f399.svg')
+SVG = os.path.join(HERE, 'noto-emoji_u1f3ac.svg')
 # What Windows asks an .ico for: title bar and small icons (16-24 at 100-150%),
 # taskbar (24-48), Explorer's views up to extra large (256).
 SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
@@ -22,9 +22,22 @@ def to_pil(surface):
                                                alphaType=skia.kUnpremul_AlphaType)
     return Image.fromarray(arr)   # RGBA, from its shape
 
-def mic(px):
+def svg_bytes():
+    """The artwork as Skia can read it. The file is an Adobe Illustrator export, kept
+    as Noto ships it: an XML prolog, a DOCTYPE whose entities name the namespaces the
+    root element declares, and Illustrator's private attributes. Skia's parser stops
+    at the DOCTYPE, so the root element is taken on its own, the entities spelt out."""
+    import re
+    s = open(SVG, encoding='latin-1').read()
+    body = s[s.find('<svg'):]
+    for name, value in re.findall(r'<!ENTITY (\w+) "([^"]*)">', s):
+        body = body.replace('&' + name + ';', value)
+    return body.encode('utf-8')
+
+def art(px):
     """The artwork rendered px x px."""
-    dom = skia.SVGDOM.MakeFromStream(skia.Stream.MakeFromFile(SVG))
+    data = svg_bytes()   # held: the stream reads it in place, it doesn't copy it
+    dom = skia.SVGDOM.MakeFromStream(skia.MemoryStream(data))
     dom.setContainerSize(skia.Size(128, 128))   # its viewBox
     surface = skia.Surface(px, px)
     with surface as canvas:
@@ -69,10 +82,10 @@ def project(s):
     img, (L, T, R, B) = page(s)
     # Larger on the small sizes, where the page's edges take a bigger share.
     m = round(s * (0.66 if s >= 32 else 0.76))
-    art = mic(m)
+    pic = art(m)
     x = (L + R - m) // 2
     y = B - m - max(1, round(s * 0.04))
-    img.alpha_composite(art, (x, y))
+    img.alpha_composite(pic, (x, y))
     return img
 
 def write_ico(path, images):
@@ -109,7 +122,7 @@ def write_ico(path, images):
         f.write(out + entries + b''.join(data for _, data in blobs))
     print('wrote', path, os.path.getsize(path), 'bytes')
 
-app = {s: mic(s) for s in SIZES}
+app = {s: art(s) for s in SIZES}
 doc = {s: project(s) for s in SIZES}
 write_ico(os.path.join(SRC, 'app.ico'), app)
 write_ico(os.path.join(SRC, 'project.ico'), doc)

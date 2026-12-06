@@ -1,0 +1,89 @@
+#pragma once
+#include "engine.h"
+#include "media.h"
+#include "plan.h"
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Writing video files: an MP4 of H.264 pictures and AAC sound, through Media
+// Foundation's Sink Writer (which uses the graphics card's encoder when there is
+// one).
+namespace vexport {
+
+struct Options {
+    int width = 1920, height = 1080;      // even: the encoder works in 2x2 blocks
+    int fpsNum = 30, fpsDen = 1;
+    int videoKbps = 10000;
+    int audioKbps = 192;                  // AAC takes 96, 128, 160 or 192
+    bool audio = true;                    // write a sound track
+};
+
+// A sensible bit rate for a picture of this size and rate at `quality` 0 (small
+// file) .. 2 (high): bits per pixel per frame of 0.07 / 0.12 / 0.2.
+int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality);
+
+// The low level: frames and sound in, an MP4 out. Times are the caller's, in hns.
+class VideoWriter {
+public:
+    VideoWriter();
+    ~VideoWriter();
+    VideoWriter(const VideoWriter&) = delete;
+    VideoWriter& operator=(const VideoWriter&) = delete;
+    bool open(const std::wstring& path, const Options& o, std::wstring* err);
+    // One picture of exactly width x height, top-down 0xFFRRGGBB.
+    bool writeVideo(const uint32_t* px, int64_t timeHns, int64_t durHns);
+    // Interleaved stereo float at 48 kHz; clamped to full scale and written as 16-bit.
+    bool writeAudio(const float* stereo, int frames, int64_t timeHns);
+    bool finish(std::wstring* err);
+    // Drop the file: a cancelled or failed export leaves nothing behind.
+    void abandon();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
+
+// Everything an export needs, gathered on the UI thread, so the thread that writes
+// the file touches nothing of the project.
+struct Job {
+    Options opts;
+    std::wstring path;
+    std::vector<plan::VideoSpan> video;   // what shows when (plan.h)
+    std::map<int, std::wstring> paths;    // source id -> file
+    std::vector<TimelineSegment> audio;   // what sounds when, as playback mixes it
+    int64_t length = 0;                   // project frames
+};
+
+// Write `job` to its file: each frame of the picture's frame grid as the spans show
+// it, fitted into the frame and centred (black around a picture of another shape),
+// and the sound mixed as playback mixes it. `cancel` stops it (the file is
+// removed); `progress` runs 0..1. Synchronous -- Exporter runs it on a thread.
+bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
+            std::wstring* err);
+
+// render() on a thread of its own, for the window to watch.
+class Exporter {
+public:
+    ~Exporter();
+    void start(Job job);
+    bool running() const { return running_.load(); }
+    double progress() const { return progress_.load(); }
+    void cancel() { cancel_.store(true); }
+    bool cancelled() const { return cancel_.load(); }
+    // Once it has stopped: whether the file was written, and if not, why.
+    bool ok() const { return ok_; }
+    const std::wstring& error() const { return err_; }
+    void join() { if (thread_.joinable()) thread_.join(); }
+private:
+    std::thread thread_;
+    std::atomic<bool> running_{ false }, cancel_{ false };
+    std::atomic<double> progress_{ 0.0 };
+    bool ok_ = false;
+    std::wstring err_;
+};
+
+} // namespace vexport

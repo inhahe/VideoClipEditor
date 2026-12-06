@@ -8,17 +8,21 @@
 #include "encoder.h"
 #include "waveform.h"
 #include "dialogs.h"
-#include "dsp.h"
 #include "launch.h"
 #include "layout.h"
-#include "match.h"
+#include "media.h"
+#include "mediastore.h"
 #include "placement.h"
+#include "plan.h"
 #include "appicon.h"
 #include "resource.h"
+#include "timebase.h"
 #include "transport.h"
 #include "selhistory.h"
 #include "snap.h"
 #include "folders.h"
+#include "videoexport.h"
+#include "videoplayer.h"
 #include "volume.h"
 #include <commctrl.h>
 #include <shlobj.h>
@@ -27,16 +31,25 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <map>
 #include <optional>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 
 #define WM_APP_PLAYEND (WM_APP + 1)
-// Posted by the audio thread: playback moved to another output device, or lost the last.
-#define WM_APP_DEVICE (WM_APP + 3)
 // Wakes the main loop to open what is in App::launchQueue: posted once the window is
 // up, and whenever another copy hands a command line over.
 #define WM_APP_LAUNCH (WM_APP + 2)
+// Posted by the audio thread: playback moved to another output device, or lost the last.
+#define WM_APP_DEVICE (WM_APP + 3)
+// Posted by the media loader: more of a source has been read (MediaStore::drain).
+#define WM_APP_MEDIA (WM_APP + 4)
+// Posted by the video player: a frame the viewer may be waiting for is ready.
+#define WM_APP_FRAME (WM_APP + 5)
+
+// The timer that settles the viewer's decode size once a resize has stopped.
+static const UINT_PTR kBoxTimer = 2;
 
 // A path given on a command line, made absolute against this process's working
 // directory -- the project path is kept (title, Save, where exports default to), and
@@ -70,8 +83,17 @@ static std::vector<std::wstring> launchFiles(const std::vector<std::wstring>& ar
 
 // Where this app keeps what it remembers between sessions, under HKEY_CURRENT_USER:
 // the window's placement, and the folder of the last project opened or saved.
-static const wchar_t* kRegKey = L"Software\\AudioClipEditor";
+static const wchar_t* kRegKey = L"Software\\VideoClipEditor";
 static const wchar_t* kLastProjectFolder = L"LastProjectFolder";
+
+// A file's last write time and size, as a Source records them.
+static void fileStamp(const std::wstring& path, uint64_t& time, uint64_t& size) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    time = size = 0;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
+    time = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    size = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+}
 
 // ----------------------------------------------------------------- theme colors
 namespace col {
@@ -83,11 +105,13 @@ namespace col {
     const COLORREF cardEdge  = RGB(70, 72, 84);
     const COLORREF waveBg    = RGB(40, 42, 50);
     const COLORREF wave      = RGB(96, 170, 240);
+    const COLORREF waveMuted = RGB(84, 90, 104);
     const COLORREF waveSel   = RGB(255, 196, 92);
     const COLORREF selRect   = RGB(66, 78, 96);
     const COLORREF accent    = RGB(78, 202, 122);
     const COLORREF accentDk  = RGB(52, 150, 92);
     const COLORREF stop      = RGB(224, 96, 96);
+    const COLORREF warn      = RGB(214, 150, 60);
     const COLORREF text      = RGB(232, 232, 238);
     const COLORREF dim       = RGB(158, 160, 172);
     const COLORREF btn       = RGB(62, 64, 74);
@@ -96,86 +120,93 @@ namespace col {
     const COLORREF ruler     = RGB(30, 31, 37);
     const COLORREF clipBlk   = RGB(70, 108, 150);
     const COLORREF clipBlkSel= RGB(96, 140, 196);
+    const COLORREF film      = RGB(24, 25, 30);
+    const COLORREF picture   = RGB(0, 0, 0);
 }
 
 // ----------------------------------------------------------------- transport ids
-enum TB { TB_ADD, TB_TRACK, TB_PLAYALL, TB_STOP, TB_UNDO, TB_REDO, TB_HISTORY, TB_COUNT };
+enum TB { TB_ADD, TB_TRACK, TB_EXPORT, TB_PLAYALL, TB_STOP, TB_UNDO, TB_REDO, TB_HISTORY, TB_COUNT };
+// The viewer's own buttons, under its picture: to the start, a frame back, play/pause,
+// a frame on, to the end.
+enum VB { VB_START, VB_BACK, VB_PLAY, VB_FWD, VB_END, VB_COUNT };
 
 // ----------------------------------------------------------------- context menu ids
 enum {
     IDM_PLAY = 100, IDM_PLAYSEL, IDM_CLEARSEL, IDM_SAVESEL, IDM_CROP,
     IDM_EDIT, IDM_RENAME, IDM_DELETE,
-    IDM_DENOISE, IDM_DENOISE_SEL, IDM_DENOISE_ALL,
-    IDM_GETPROFILE, IDM_GETPROFILE_CLIP,
-    IDM_VOICEISO, IDM_VOICEISO_SEL, IDM_VOICEISO_ALL,
-    // Matching, each as this clip to the others / the timeline / the library.
-    IDM_TIMBRE_ONE, IDM_TIMBRE_TL, IDM_TIMBRE_LIB,
-    IDM_VOL_ONE, IDM_VOL_TL, IDM_VOL_LIB,
-    IDM_EQ_OFF_ONE, IDM_EQ_OFF_LIB,
-    IDM_EXPORTCLIP, IDM_EXPORTSEL,
-    IDM_SILENCESEL, IDM_DELETESEL, IDM_SPLITOUTSEL,
+    IDM_MUTESEL, IDM_UNMUTESEL, IDM_DELETESEL,
+    IDM_EXPORTCLIP, IDM_EXPORTSEL, IDM_EXPORTCLIPAUDIO,
     IDM_SETVOL,             // type the clip's volume in
     IDM_STOPCLIP,           // stop the clip and take its cursor back to the start
+    IDM_STILLLEN,           // a still picture's length
+    IDM_LOCATE,             // find a missing file
+    IDM_ADDMEDIA,
     IDM_ADDTL_BASE = 200,   // + track index
     IDM_TL_REMOVE = 300, IDM_TL_REMOVE_TRACK, IDM_TL_GAP, IDM_TL_CLOSEGAP, IDM_TL_RIPPLE,
-    IDM_TL_TIMBRE, IDM_TL_VOLUME, IDM_TL_SETVOL,
-    IDM_TRK_DENOISE = 320, IDM_TRK_RENAME, IDM_TRK_REMOVE, IDM_TRK_VOICEISO,
-    IDM_TRK_TIMBRE, IDM_TRK_VOLUME, IDM_TRK_TIMBRE_ALL, IDM_TRK_VOLUME_ALL, IDM_TRK_EQ_OFF,
-    IDM_TRK_SETVOL, IDM_TRK_MIXVOL,
+    IDM_TL_SETVOL, IDM_TL_EDIT,
+    IDM_TRK_RENAME = 320, IDM_TRK_REMOVE, IDM_TRK_SETVOL, IDM_TRK_MIXVOL,
+    IDM_TRK_MUTE, IDM_TRK_HIDE, IDM_TRK_UP, IDM_TRK_DOWN,
     IDM_SORT_NAME = 340, IDM_SORT_TIME,
     IDM_REDO_BASE = 400,
-    IDM_APPLYCAP_BASE = 500   // + recent-capture index (apply to the clicked clip)
 };
 
 // Menu bar command ids
 enum {
     IDC_ADDFILES = 1000, IDC_NEWPROJ, IDC_OPENPROJ, IDC_SAVEPROJ, IDC_SAVEPROJAS,
-    IDC_EXPORTMIX, IDC_EXIT,
+    IDC_EXPORTVIDEO, IDC_EXPORTAUDIO, IDC_EXIT,
     IDC_UNDO, IDC_REDO, IDC_HISTORY, IDC_ADDTRACK, IDC_CONTROLS, IDC_RIPPLEMODE,
-    IDC_SAVEHISTORY, IDC_ASSOC, IDC_MIXVOL
+    IDC_SAVEHISTORY, IDC_ASSOC, IDC_MIXVOL, IDC_FORMAT, IDC_GPU
 };
 
 // A laid-out card: its clip, its frame, and its parts (layout::cardRects) -- `volPct`
 // is the readout beside the volume slider, which a double-click types a volume into.
 struct CardLayout : layout::CardRects { int clipId = -1; RECT card{}; };
 struct PlacedLayout { int trackId, index, clipId; RECT rc; };
-// `volLab` is the "Volume  100%" row above the track's slider.
-struct TrackLayout { int trackId; RECT header, lane; RECT nameRc, delRc, volRc, volLab; };
+// `volLab` is the "Volume  100%" row above the track's slider; `hideRc` and `muteRc`
+// the toggles for its pictures and its sound.
+struct TrackLayout { int trackId; RECT header, lane; RECT nameRc, delRc, volRc, volLab, hideRc, muteRc; };
 
-// A remembered background-noise capture. The computed dsp::NoiseProfile is the
-// per-capture "processing result" (per-bin noise power means) that is reused
-// unchanged for every clip the capture is applied to, so we remember it here
-// rather than recomputing when the user picks the capture again from recents.
-struct NoiseCapture { dsp::NoiseProfile profile; std::wstring desc; };
+enum class Mode { None, WaveSelect, CardDrag, ClipMove, TimelineSeek, ClipVolume, TrackVolume, MixVolume,
+                  ZoomDrag, TlVScroll, TlHScroll, SplitDrag, ViewerScrub };
 
-enum class Mode { None, WaveSelect, CardDrag, ClipMove, TimelineSeek, ClipVolume, TrackVolume, MixVolume, ZoomDrag, TlVScroll, TlHScroll };
+// What the viewer shows: the timeline, or a clip; where in it; and whether it plays.
+struct ViewerTarget {
+    bool timeline = true;
+    int clipId = -1;
+    int64_t t = 0;
+    bool playing = false;
+};
 
 struct App {
     HWND hwnd = nullptr;
     Document doc;
     PlaybackEngine engine;
-    int rate = 48000;
-    // The rate the project would run at with nothing loaded (device rate, floored
-    // at 48 kHz). `rate` follows whatever project is open, so New Project needs
-    // this to get back to where startup would have put it.
-    int nativeRate = 48000;
+    MediaStore store;
+    VideoPlayer player;
+    vexport::Exporter exporter;
     float sc = 1.0f;               // dpi scale
     HFONT fNorm=0, fSmall=0, fBold=0, fBig=0;
 
-    RECT rcTransport{}, rcLibrary{}, rcTimeline{};
+    RECT rcTransport{}, rcLibrary{}, rcTimeline{}, rcViewer{}, rcSplit{};
     RECT tbRects[TB_COUNT]{};
     RECT zoomRc{};                 // global time-scale slider (transport bar)
     RECT timeRc{}, scaleLabRc{};   // position/length readout and the "Scale" caption
     RECT mixLabRc{}, mixVolRc{}, mixPctRc{};   // the mix volume: caption, slider, readout
     int transportH = 0;            // laid-out toolbar height (grows when it wraps)
+    // The viewer's parts: what it shows (header), the picture, the scrub bar under it,
+    // and its buttons.
+    RECT vHead{}, vPic{}, vScrub{}, vBtn[VB_COUNT]{};
+    int vHot = -1;                 // hovered viewer button
+    // The viewer's share of the width beside the library; the splitter between them
+    // moves it.
+    float viewerFrac = 0.40f;
+    int splitGrab = 0;
 
-    std::wstring projectPath;      // current .acep path (empty = unsaved)
+    std::wstring projectPath;      // current .vcep path (empty = unsaved)
     bool lastTitleDirty = false;   // last unsaved-changes state reflected in the title
 
-    // Transient status badge. Undo and redo are the one pair of commands whose
-    // effect is regularly invisible -- undoing a timbre match or a noise reduction
-    // changes only how the audio sounds, and nothing on screen moves -- so they say
-    // what they just did instead of appearing to do nothing. Expires on the timer.
+    // Transient status badge: undo and redo say what they did, and commands whose
+    // result is off-screen say where it went. Expires on the timer.
     std::wstring toastText;
     std::wstring toastDetail;   // a dimmer second line; empty for a one-line toast
     DWORD toastUntil = 0;
@@ -188,16 +219,15 @@ struct App {
 
     // scroll / zoom
     int libScroll = 0, libContentH = 0;
-    double pxPerSec = 90.0;
+    double pxPerSec = 60.0;
     int tlScrollX = 0, tlScrollY = 0, tlContentH = 0;
     int trackHeaderW = 128, rulerH = 22;
     int vscrollGrab = 0;           // grab offset within the timeline scrollbar thumb
     int hscrollGrab = 0;           // ...and within the horizontal one
     layout::SliderZoom sliderZoom{};   // what the Scale slider's current drag holds still
-    // Whether the view chases the playhead during timeline playback. Cleared by
-    // any manual scroll (you are looking somewhere on purpose); set again when
-    // playback starts, when the playhead is clicked somewhere, and when it comes
-    // back into the view by itself (layout::followTick).
+    // Whether the view chases the playhead during timeline playback. Cleared by any
+    // manual scroll; set again when playback starts, when the playhead is clicked
+    // somewhere, and when it comes back into the view by itself (layout::followTick).
     bool followPlayhead = true;
 
     // layout caches (rebuilt each layout())
@@ -207,8 +237,8 @@ struct App {
 
     // playback / preview state.
     // previewCursor is the authoritative play position for the previewed clip: the
-    // yellow cursor is drawn there, and play/resume always (re)starts there, so a
-    // seek made while stopped or paused is honoured.
+    // cursor is drawn there, and play/resume always (re)starts there, so a seek made
+    // while stopped or paused is honoured.
     int previewClipId = -1;
     bool previewIsSel = false;     // the armed source spans the selection, not the whole clip
     int64_t previewCursor = 0;     // frame within clip (display + start point)
@@ -220,12 +250,28 @@ struct App {
     // Which arrangement the engine's timeline snapshot was built from; see
     // timelineFingerprint(). 0 = the engine holds no arrangement of ours.
     uint64_t armedFingerprint = 0;
-    // The sources last handed to the engine, kept so a volume changed while they
-    // play is heard at once (syncPlaybackGains) instead of at the next Play: the
-    // timeline's, and the preview's with the clip it plays.
+    // The sources last handed to the engine, kept so a volume changed while they play
+    // is heard at once (syncPlaybackGains): the timeline's, and the preview's with the
+    // clip it plays.
     std::shared_ptr<TimelineSource> armedTimeline;
-    std::shared_ptr<BufferSource> armedPreview;
+    std::shared_ptr<TimelineSource> armedPreview;
     int armedPreviewClipId = -1;
+
+    // What the viewer was last told to show (updateViewer), and the pictures it is
+    // shown from, rebuilt when what they are made of changes.
+    VideoPlayer::PicturePtr timelinePic, clipPic;
+    uint64_t timelinePicFp = 0, clipPicFp = 0;
+    int clipPicId = -1;
+    VideoPlayer::PicturePtr shownPic;
+    int64_t shownT = -1;
+    bool shownPlaying = false;
+    bool viewerJumped = false;     // the position moved by a seek, not by playing on
+    // While a selection edge is dragged, the viewer shows the frame at the edge.
+    int scrubClipId = -1;
+    int64_t scrubFrame = 0;
+    // The viewer's picture area as last laid out; the player decodes to fit it once a
+    // resize has settled (kBoxTimer).
+    int boxW = 0, boxH = 0;
 
     // selection (belongs to selClipId)
     int selClipId = -1;
@@ -233,34 +279,14 @@ struct App {
     int64_t waveAnchor = 0;        // fixed edge while sweeping/edge-dragging a card selection
     bool waveEdgeDrag = false;     // true when a card WaveSelect drag grabbed an existing edge
 
-    // The selection as it stood when the current mouse gesture began, so Esc can
-    // put it back (see cancelDrag). Captured on every button-press rather than
-    // only on the presses that start a selection drag: a press cannot always tell
-    // yet what it will turn into -- a sweep on a card becomes a drag-to-timeline
-    // if the pointer leaves the library, and that conversion clears the selection.
+    // The selection as it stood when the current mouse gesture began, so Esc can put
+    // it back (see cancelDrag).
     int selSaveClipId = -1;
     int64_t selSaveStart = 0, selSaveEnd = 0;
 
     // Selection history, so Ctrl+Z steps back through selections as well as edits.
-    // The state machine lives in selhistory.h; the document's current undo node is
-    // the token that tells it when the document has moved out from under it.
     selhist::History selHist;
 
-    // voice cleaner session state: last-used options + captured noise profile
-    // (Audacity-style; profile lives for the session, like Audacity's)
-    dsp::NROptions nrOpts;
-    dsp::NoiseProfile noiseProfile;        // the "active" capture (used by the dialog)
-    std::wstring noiseProfileDesc;
-    std::vector<NoiseCapture> noiseCaptures;  // recent captures, most-recent first
-
-    // "Remove non-voice" (voice isolation) options, persisted for the session
-    dsp::VoiceIsolateOptions viOpts;
-
-    // Timbre matching options, persisted for the session.
-    dsp::TimbreMatchOptions tmOpts;
-    // Whether the timbre dialog also matches volume, in the same step. Session-scoped,
-    // like the rest of the dialog's settings.
-    bool tmAlsoVolume = false;
     // Command lines still to open, oldest first, each as its files' absolute paths
     // (launchFiles): this copy's own, then any that later copies handed over. Opened
     // only from the main message loop -- see openLaunchRequests.
@@ -268,25 +294,11 @@ struct App {
     // How many calls of the window procedure are on the stack (WndProc). Every dialog,
     // message box and menu runs its modal loop inside one, so 0 means none is open.
     int wndProcDepth = 0;
-    // Where this copy of the program is (exepath.h), looked up once: the association
-    // names it, and is checked against it each time the File menu opens.
+    // Where this copy of the program is (exepath.h), looked up once.
     const std::wstring exe = exePath();
     HMENU fileMenu = nullptr;   // the menu bar's File menu (buildMenu)
-    // The project file as it was when last opened or saved here (setProjectPath), so
-    // a request can tell whether it names that file without reaching for it: a
-    // project on a share that has gone away would hold the window up for the
-    // network's timeout.
+    // The project file as it was when last opened or saved here (setProjectPath).
     launch::FileIdentity projectIdentity;
-
-    // The clip last set as the standard to match to, by either matcher; -1 = the
-    // average. Shared, because choosing a standard is a statement about the take
-    // ("this one sounds right"), so matching tone and then volume to it shouldn't
-    // mean choosing it twice. An id rather than a name or a list position: the
-    // choice outlives the dialog that made it, and the lists change between commands
-    // (another track, a clip renamed or deleted) -- a position would silently come to
-    // mean another clip, and a name is ambiguous whenever two clips share one. Ids
-    // are only unique within a project, so this is forgotten on New and Open.
-    int matchRefClipId = -1;
 
     // interaction
     Mode mode = Mode::None;
@@ -297,38 +309,14 @@ struct App {
     float volDragFrom = 1.0f;      // the volume a Clip/Track/MixVolume drag started from
     int moveTrackId = -1, moveIndex = -1;
     int64_t moveGrabOffset = 0;    // frames from clip start to grab point
-    // Ripple: the grabbed clip carries every clip after it on the lane, so the
-    // gap in front of it changes and none of the gaps behind it do.
-    //
-    // Two ways to ask for it. `rippleMode` (Arrange menu) is the standing
-    // choice — every clip drag ripples until you turn it off — and exists
-    // because a gesture that depends on a modifier is unusable if the modifier
-    // never arrives: a keyboard remapper or low-level hook that swallows Shift,
-    // or an accessibility setting, leaves the user with no way in at all. It is
-    // also simply what you want when a whole editing session is spacing work.
-    // Shift is the per-drag override, and it *inverts* the mode rather than
-    // forcing ripple on, so it is the escape hatch in both directions.
-    //
-    // Whichever Shift asks for *latches*: seen at the click, at any pointer
-    // move, or at Shift's own key-down, it applies for the rest of the gesture
-    // and a later "Shift looks up" never takes it back. A momentary dropped key
-    // — a screenshot hotkey, a focus change, letting go early — would otherwise
-    // silently turn a ripple, which always succeeds, into a plain move, which
-    // the next clip on the lane can refuse. Esc still cancels the whole drag.
-    // Whether a saved project carries its edit history. On by default: the History
-    // window's whole job is answering "did I apply that?", and a session boundary is
-    // exactly when that stops being answerable from memory. Off is for when the
-    // history's superseded audio is making the file bigger than it's worth.
+    // Whether a saved project carries its edit history. On by default.
     bool saveHistory = true;
 
     bool rippleMode = false;      // standing preference (session-scoped)
     bool rippleShift = false;     // Shift seen during this drag (latched)
     bool rippleDrag = false;      // == rippleMode != rippleShift, for this drag
-    // Where a clip being dragged along a lane would land, and the state machine
-    // that decides it. Snapping is directional, so it depends on the path the
-    // pointer took and not just on where it is now -- which is why the result is
-    // computed once per pointer update and stored, rather than recomputed by
-    // whoever needs it (paint, drop). See snap.h.
+    // Where a clip being dragged along a lane would land, and the state machine that
+    // decides it (snap.h). Computed once per pointer update and stored.
     snapping::Sticky dragSnap;
     int64_t dragSnapStart = 0;
     int dragSnapTrackId = -1;
@@ -344,13 +332,13 @@ struct App {
     int64_t stripSpanFrames = 0;   // width (frames) shown by each fine-tune strip
     int64_t stripFixedEdge = 0;    // the opposite (non-dragged) selection edge, captured at drag start
     int64_t stripDragFrame = 0;    // frame under the cursor for the strip currently being dragged
-    int64_t mainDragAnchor = 0;    // fixed anchor frame while sweeping a selection on the main waveform
+    int64_t mainDragAnchor = 0;    // fixed anchor frame while sweeping a selection on the main lane
     bool mainEdgeDrag = false;     // true when an editor main-view drag grabbed an existing selection edge
     int edHot = 0;                 // hovered editor button (see EB_* below)
     // editor layout rects (rebuilt in computeEditorLayout)
-    RECT edMain{}, edRuler{}, edLeft{}, edRight{};
-    enum { EB_NONE, EB_PLAY, EB_PLAYSEL, EB_FINE, EB_CROP, EB_SILENCE, EB_DELSEL, EB_SAVE,
-           EB_CAPTURE, EB_CLEAR, EB_DONE, EB_COUNT };
+    RECT edMain{}, edRuler{}, edLeft{}, edRight{}, edViewer{};
+    enum { EB_NONE, EB_PLAY, EB_PLAYSEL, EB_FINE, EB_CROP, EB_MUTE, EB_DELSEL, EB_SAVE,
+           EB_CLEAR, EB_DONE, EB_COUNT };
     RECT edBtn[EB_COUNT]{};
     int edToolbarH = 0;            // computed in computeEditorLayout; the row wraps when narrow
     bool timerFast = false;        // timer is at playhead-animation rate (see setTimerRate)
@@ -360,13 +348,55 @@ struct App {
     bool hasSel() const { return selClipId >= 0 && selEnd > selStart; }
     // Play All has something to play only when clips are on the timeline.
     bool timelineHasContent() const { return doc.project().timelineLengthFrames() > 0; }
+    const Source* sourceOf(int id) const { return doc.findSource(id); }
+    const SourceMedia* mediaOf(int sourceId) const { return store.get(sourceId); }
+
+    // The frame grid of a clip's pictures at clip frame `t`: the frame rate of the file
+    // the clip plays there. None (0/0) where it plays only sound, or a still.
+    bool clipGridAt(const Clip& c, int64_t t, int& num, int& den, int64_t& segStart, int64_t& srcStart) const {
+        int i = 0; int64_t off = 0;
+        if (!segs::locate(c.segments, t, i, off)) return false;
+        const Segment& s = c.segments[(size_t)i];
+        const Source* so = sourceOf(s.sourceId);
+        if (!so || !so->hasVideo || so->still || !so->hasFps()) return false;
+        num = so->fpsNum; den = so->fpsDen;
+        segStart = t - off; srcStart = s.srcStart;
+        return true;
+    }
+    // Clip frame `t` moved to the nearest boundary between two of the clip's video
+    // frames there -- where a cut can go without splitting a frame. Sound-only stretches
+    // keep every sample.
+    int64_t snapClip(const Clip& c, int64_t t) const {
+        const int64_t n = c.frames();
+        t = std::max<int64_t>(0, std::min(t, n));
+        int num, den; int64_t segStart, srcStart;
+        if (t == n || !clipGridAt(c, t, num, den, segStart, srcStart)) return t;
+        const int64_t src = srcStart + (t - segStart);
+        const int64_t snapped = segStart + (tb::snapToGrid(src, num, den) - srcStart);
+        return std::max<int64_t>(0, std::min(snapped, n));
+    }
+    int64_t snapClipId(int clipId, int64_t t) const {
+        const Clip* c = doc.project().findClip(clipId);
+        return c ? snapClip(*c, t) : t;
+    }
+    // One video frame of `clipId` at `t`, or of the project when the clip has none there.
+    int64_t clipFrameStep(int clipId, int64_t t) const {
+        const Clip* c = doc.project().findClip(clipId);
+        int num, den; int64_t a, b;
+        if (c && clipGridAt(*c, t, num, den, a, b)) return tb::gridStep(t, num, den);
+        const VideoFormat f = doc.effectiveFormat();
+        return f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30;
+    }
+    // A timeline position moved to the project's frame grid.
+    int64_t snapTimeline(int64_t f) const {
+        const VideoFormat fm = doc.effectiveFormat();
+        return fm.set() ? tb::snapToGrid(std::max<int64_t>(0, f), fm.fpsNum, fm.fpsDen) : std::max<int64_t>(0, f);
+    }
 
     // How close (px, each side) the cursor must be to a selection edge to grab it.
-    // Kept generous so the edge is easy to click without a pixel-perfect aim.
     int selEdgeGrab() const { return S(8); }
     // Which edge of a selection drawn at [sx0, sx1] the cursor at x is grabbing:
-    // 0 = neither, 1 = left/start edge, 2 = right/end edge. When both are in range
-    // (a tiny selection) the nearer edge wins.
+    // 0 = neither, 1 = left/start edge, 2 = right/end edge.
     int hitSelEdge(int x, int sx0, int sx1) const {
         int g = selEdgeGrab();
         int dl = std::abs(x - sx0), dr = std::abs(x - sx1);
@@ -376,13 +406,10 @@ struct App {
         if (nr) return 2;
         return 0;
     }
-    // Is an edge-drag currently in progress? (used to keep the resize cursor.)
     bool draggingSelEdge() const {
         return editDrag == 2 || editDrag == 3 || mainEdgeDrag ||
                (mode == Mode::WaveSelect && waveEdgeDrag);
     }
-    // Would a click at p grab a selection edge (card wave, editor main view, or a
-    // fine-tune strip)? Drives the horizontal-resize cursor hint.
     bool overSelEdge(POINT p) const {
         if (!hasSel()) return false;
         if (editorActive()) {
@@ -404,10 +431,7 @@ struct App {
         }
         return false;
     }
-    // A card is being dragged to reorder / place it.
     bool draggingCard() const { return mode == Mode::CardDrag && dragged; }
-    // Is p over a card's title-bar drag handle (the grab area for reordering /
-    // dragging to a track), excluding the play, stop and delete buttons that sit in it?
     bool overCardDragHandle(POINT p) const {
         if (editorActive() || !PtInRect(&rcLibrary, p)) return false;
         for (auto& c : cards) if (PtInRect(&c.top, p)) {
@@ -416,6 +440,7 @@ struct App {
         }
         return false;
     }
+    bool overSplitter(POINT p) const { return !editorActive() && PtInRect(&rcSplit, p); }
 
     void makeFonts() {
         if (fNorm) { DeleteObject(fNorm); DeleteObject(fSmall); DeleteObject(fBold); DeleteObject(fBig); }
@@ -429,7 +454,7 @@ struct App {
     }
 
     // Global time scale (pixels per second) bounds + log mapping for the slider.
-    static constexpr double kZoomMin = 8.0, kZoomMax = 2000.0;
+    static constexpr double kZoomMin = 2.0, kZoomMax = 2000.0;
     float zoomToFrac() const {
         double lo = std::log(kZoomMin), hi = std::log(kZoomMax);
         return (float)((std::log(pxPerSec) - lo) / (hi - lo));
@@ -439,22 +464,18 @@ struct App {
         double lo = std::log(kZoomMin), hi = std::log(kZoomMax);
         return std::exp(lo + f * (hi - lo));
     }
-    // Change the time scale (clamped to the slider's range), keeping the anchor's
-    // content where it is on screen: see layout::beginSliderZoom for why.
     void zoomAbout(double newPxPerSec, const layout::ZoomAnchor& a) {
         pxPerSec = std::max(kZoomMin, std::min(kZoomMax, newPxPerSec));
         tlScrollX = layout::scrollKeeping(a, pxPerFrame());
         clampScroll();
     }
-    // The Scale slider, dragged to `frac` of its travel, in the drag `sliderZoom`
-    // began (onLDown).
     void zoomFromSlider(float frac) {
         zoomAbout(zoomAtFrac(frac),
                   layout::sliderZoomStep(sliderZoom, playheadFrame, tlScrollX, pxPerFrame()));
     }
 
     // frames <-> timeline pixel x (client coords)
-    double pxPerFrame() const { return pxPerSec / rate; }
+    double pxPerFrame() const { return pxPerSec / kRate; }
     int frameToX(int64_t f) const {
         return rcTimeline.left + trackHeaderW - tlScrollX + (int)(f * pxPerFrame());
     }
@@ -474,12 +495,16 @@ struct App {
         editClipId = clipId;
         editDrag = 0; editFineToggle = false; edHot = EB_NONE;
         if (selClipId != clipId) { selClipId = clipId; selStart = selEnd = 0; }
+        // The editor's viewer shows this clip: whatever else was playing stops.
+        if (timelinePlaying || (previewClipId >= 0 && previewClipId != clipId)) stopAll();
+        if (previewClipId != clipId) { previewClipId = clipId; previewCursor = 0; previewSeekPending = true; }
         int64_t cf = editClipFrames();
-        stripSpanFrames = std::min<int64_t>(std::max<int64_t>(1, cf), (int64_t)(rate * 0.3));
+        stripSpanFrames = std::min<int64_t>(std::max<int64_t>(1, cf), (int64_t)(kRate * 0.6));
+        viewerJumped = true;
         computeLayout();
         refresh();
     }
-    void closeClipEditor() { editClipId = -1; editDrag = 0; refresh(); }
+    void closeClipEditor() { editClipId = -1; editDrag = 0; scrubClipId = -1; viewerJumped = true; refresh(); }
 
     // Are the fine-tune strips applicable to this clip at all (toggle on, or the
     // main view too coarse to nudge precisely by hand)? Independent of selection.
@@ -488,16 +513,13 @@ struct App {
         if (editFineToggle) return true;
         int64_t cf = editClipFrames();
         if (cf <= 0) return false;
-        double durSec = (double)cf / rate;
+        double durSec = (double)cf / kRate;
         int w = std::max(1, (int)(edMain.right - edMain.left));
         double pxPerSecMain = w / std::max(0.001, durSec);
         return pxPerSecMain < 100.0;
     }
-    // does the editor currently need the fine-tune strips?
     bool editFineNeeded() const {
         if (!editFineApplicable()) return false;
-        // Keep the strips reserved while dragging a main-waveform edge so they
-        // stay put and slide to follow the moving selection instead of vanishing.
         if (editDrag == 1) return true;
         return hasSel() && selClipId == editClipId;
     }
@@ -532,10 +554,9 @@ struct App {
         case EB_PLAYSEL: if (hasSel() && selClipId == editClipId) togglePreview(editClipId, true, true); break;
         case EB_FINE: editFineToggle = !editFineToggle; break;
         case EB_CROP: if (hasSel() && selClipId == editClipId) cropSelection(); break;
-        case EB_SILENCE: removeSelectedRange(editClipId, true); break;
-        case EB_DELSEL: removeSelectedRange(editClipId, false); break;
+        case EB_MUTE: muteSelection(editClipId, !selectionAllMuted(editClipId)); break;
+        case EB_DELSEL: deleteSelection(editClipId); break;
         case EB_SAVE: if (hasSel() && selClipId == editClipId) saveSelectionAsClip(); break;
-        case EB_CAPTURE: captureNoiseProfileFromEditor(); break;
         case EB_CLEAR: {
             // Undoable like a drag: this is the one-click way to lose a selection.
             selhist::Sel prev = curSel();
@@ -553,12 +574,13 @@ struct App {
         int w = std::max(1, (int)(box.right - box.left));
         double t = (double)(x - box.left) / w; t = std::max(0.0, std::min(1.0, t));
         int64_t f = stripAnchorStart + (int64_t)(t * span);
-        f = std::max<int64_t>(0, std::min<int64_t>(cf, f));
+        f = snapClipId(editClipId, std::max<int64_t>(0, std::min<int64_t>(cf, f)));
         stripDragFrame = f;
         // Keep a valid (non-collapsing) selection even if the dragged edge crosses
         // the fixed one: the selection is simply the span between the two.
         selStart = std::min(f, stripFixedEdge);
         selEnd   = std::max(f, stripFixedEdge);
+        scrubTo(editClipId, f);
     }
     void beginStripDrag(int which, int64_t edge, const RECT& box, int x) {
         editDrag = which;
@@ -572,13 +594,14 @@ struct App {
         downPt = p; dragged = false;
         for (int i = EB_PLAY; i < EB_COUNT; ++i)
             if (PtInRect(&edBtn[i], p)) { edButton(i); return; }
+        if (viewerDown(p, false)) return;
         bool sel = hasSel() && selClipId == editClipId;
         if (editFineNeeded() && sel) {
             if (PtInRect(&edLeft, p))  { beginStripDrag(2, selStart, edLeft, p.x);  return; }
             if (PtInRect(&edRight, p)) { beginStripDrag(3, selEnd, edRight, p.x);    return; }
         }
         if (PtInRect(&edMain, p)) {
-            int64_t f = edMainFrame(p.x);
+            int64_t f = snapClipId(editClipId, edMainFrame(p.x));
             // Grab an existing selection edge (if the cursor is near one) so the
             // user can nudge one side without redrawing the whole selection.
             mainEdgeDrag = false;
@@ -595,32 +618,38 @@ struct App {
     void edMove(POINT p) {
         int oldHot = edHot; edHot = EB_NONE;
         for (int i = EB_PLAY; i < EB_COUNT; ++i) if (PtInRect(&edBtn[i], p)) edHot = i;
-        if (editDrag == 0) { if (edHot != oldHot) refresh(); return; }
+        if (mode == Mode::ViewerScrub) { viewerScrubTo(p.x); return; }
+        if (editDrag == 0) { if (edHot != oldHot || viewerHover(p)) refresh(); return; }
         if (!dragged && (std::abs(p.x - downPt.x) > S(3) || std::abs(p.y - downPt.y) > S(3))) dragged = true;
         if (editDrag == 1) {
             // Keep a valid selection even when the cursor sweeps past the anchor,
             // so the highlight (and strips) never blink out mid-drag.
-            int64_t f = edMainFrame(p.x);
+            int64_t f = snapClipId(editClipId, edMainFrame(p.x));
             selStart = std::min(mainDragAnchor, f);
             selEnd   = std::max(mainDragAnchor, f);
+            if (dragged) scrubTo(editClipId, f);
         }
         else if (editDrag == 2) updateStripEdge(edLeft, p.x);
         else if (editDrag == 3) updateStripEdge(edRight, p.x);
         refresh();
     }
     void edUp(POINT p) {
+        if (mode == Mode::ViewerScrub) { mode = Mode::None; if (GetCapture() == hwnd) ReleaseCapture(); refresh(); return; }
         // Ended before the capture is let go, as in onLUp (see onCaptureLost).
         int d = editDrag; editDrag = 0;
         if (GetCapture() == hwnd) ReleaseCapture();
+        scrubClipId = -1;
         if (d == 1) {
-            if (!dragged && !mainEdgeDrag) { selClipId = editClipId; selStart = selEnd = 0; seekClip(editClipId, edMainFrame(p.x)); }
-            // (selStart/selEnd stay sorted during the sweep, so no swap needed; a
-            //  no-move edge grab simply leaves the selection unchanged.)
+            if (!dragged && !mainEdgeDrag) {
+                selClipId = editClipId; selStart = selEnd = 0;
+                seekClip(editClipId, snapClipId(editClipId, edMainFrame(p.x)));
+            }
         }
         mainEdgeDrag = false;
         // d == 0 means the drag was already cancelled with Esc, which put the
         // selection back itself and so must not leave a history entry.
         if (d != 0) recordSelChangeFromDrag();
+        viewerJumped = true;
         refresh();
     }
     void edWheel(POINT p, int delta) {
@@ -628,13 +657,18 @@ struct App {
         int64_t cf = std::max<int64_t>(1, editClipFrames());
         double f = (delta > 0 ? 1.0 / 1.2 : 1.2);
         stripSpanFrames = (int64_t)(stripSpanFrames * f);
-        stripSpanFrames = std::max<int64_t>((int64_t)(rate * 0.02), std::min<int64_t>(cf, stripSpanFrames));
+        stripSpanFrames = std::max<int64_t>((int64_t)(kRate * 0.05), std::min<int64_t>(cf, stripSpanFrames));
         refresh();
     }
+    // Show `clipId` at `f` in the viewer while an edge is dragged: where the cut will be.
+    void scrubTo(int clipId, int64_t f) { scrubClipId = clipId; scrubFrame = f; }
 
     // --------------------------------------------------------- layout
-    int trackLaneH() const { return S(72); }
+    int trackLaneH() const { return S(84); }
     int trackGap()   const { return S(6); }
+    // The narrowest the library may be: one card and the space beside it.
+    int minLibraryW() const { const layout::CardMetrics cm = layout::cardMetrics(sc); return cm.minW + 2 * cm.pad; }
+    int minViewerW() const { return S(260); }
 
     void computeLayout() {
         RECT rc; GetClientRect(hwnd, &rc);
@@ -646,98 +680,108 @@ struct App {
         trackHeaderW = layout::cardMetrics(sc).headerW;   // holds the cards' volume slider
         rulerH = S(22);
 
-        // Tracks view on top, sized to just fit the current number of tracks;
-        // the clip library fills the remaining space below it.
+        // The timeline along the bottom, sized to just fit its tracks; above it the
+        // library, and the viewer beside it.
         int nTracks = (int)doc.project().tracks.size();
         int laneH = trackLaneH(), gap = trackGap();
         int neededTL = rulerH + nTracks * (laneH + gap) + gap;
-        // A horizontal scrollbar eats into the lanes from below, so the pane has
-        // to be that much taller to still "just fit" its tracks. Without this, a
-        // long arrangement would push the bottom lane under the new bar and
-        // summon a vertical scrollbar too -- two bars where one is enough. The
-        // width tested against is the full lane width, i.e. assuming no vertical
-        // bar, which is right for a pane that fits its tracks; if the pane ends
-        // up clamped shorter than that, tlBars() resolves the pair properly.
+        // A horizontal scrollbar eats into the lanes from below, so the pane has to
+        // be that much taller to still "just fit" its tracks.
         if (tlContentW() > rc.right - trackHeaderW) neededTL += sbT();
-        int availBelow = rc.bottom - tH;
-        int minLib = S(150);
+        const int avail = rc.bottom - tH;
+        const int minUpper = S(280);
         int tlH = neededTL;
-        if (tlH > availBelow - minLib) tlH = availBelow - minLib;   // keep library visible
-        int floorTL = rulerH + gap;
-        if (tlH < floorTL) tlH = std::min(floorTL, availBelow);     // sanity floor
-        rcTimeline = { 0, tH, rc.right, tH + tlH };
-        rcLibrary  = { 0, tH + tlH, rc.right, rc.bottom };
+        if (tlH > avail - minUpper) tlH = avail - minUpper;   // keep the library and viewer
+        const int floorTL = rulerH + gap;
+        if (tlH < floorTL) tlH = std::min(floorTL, avail);    // sanity floor
+        const int upperBottom = rc.bottom - tlH;
+        rcTimeline = { 0, upperBottom, rc.right, rc.bottom };
+
+        const int splitW = S(6);
+        int vw = (int)(viewerFrac * rc.right + 0.5f);
+        vw = std::min(vw, (int)rc.right - minLibraryW() - splitW);
+        vw = std::max(vw, std::min(minViewerW(), (int)rc.right / 2));
+        rcViewer = { rc.right - vw, tH, rc.right, upperBottom };
+        rcSplit = { rcViewer.left - splitW, tH, rcViewer.left, upperBottom };
+        rcLibrary = { 0, tH, rcSplit.left, upperBottom };
+        layoutViewer(rcViewer);
 
         layoutTracks();
         layoutCards();
         if (editorActive()) computeEditorLayout(rc);
+        noteViewerBox();
+    }
+
+    // The viewer's parts inside `r`: a header naming what it shows, the picture, a
+    // scrub bar for its whole length, and a row of buttons.
+    void layoutViewer(const RECT& r) {
+        vHead = { r.left, r.top, r.right, r.top + S(24) };
+        const int bh = S(28), bw = S(40), bgap = S(6);
+        const int rowTop = r.bottom - bh - S(6);
+        const int total = VB_COUNT * bw + (VB_COUNT - 1) * bgap;
+        int x = (r.left + r.right) / 2 - total / 2;
+        for (int i = 0; i < VB_COUNT; ++i) { vBtn[i] = { x, rowTop, x + bw, rowTop + bh }; x += bw + bgap; }
+        vScrub = { r.left + S(10), rowTop - S(16), r.right - S(10), rowTop - S(6) };
+        vPic = { r.left, vHead.bottom, r.right, vScrub.top - S(6) };
+        if (vPic.bottom < vPic.top) vPic.bottom = vPic.top;
+    }
+
+    // Tell the player the picture area's size -- once it has stopped changing: a new
+    // size reopens the files, which mustn't happen for every pixel of a drag.
+    void noteViewerBox() {
+        const int w = std::max(16, (int)(vPic.right - vPic.left)), h = std::max(16, (int)(vPic.bottom - vPic.top));
+        if (w == boxW && h == boxH) return;
+        const bool first = boxW == 0;
+        boxW = w; boxH = h;
+        if (first) player.setBox(w, h);
+        else SetTimer(hwnd, kBoxTimer, 300, nullptr);
     }
 
     void computeEditorLayout(const RECT& rc) {
-        int pad = S(16);
-        // Toolbar buttons, left to right, wrapping to a second row when they don't
-        // fit. They no longer fit on one row at the default window size above
-        // 125% DPI, and a button that runs off the edge is simply unreachable, so
-        // the toolbar grows downwards instead and the waveform below starts lower.
+        int pad = S(14);
         const int by = S(10), bh = S(34), gap = S(8), doneW = S(96);
-        // Reserve room for Done, which is pinned to the right of the final row.
         const int avail = std::max(S(200), (int)rc.right - pad - doneW - S(16));
-        // Order matches the enum below; the negative entry is the group gap that
-        // separates transport from the edit actions.
+        // In the order of layout::editorToolbarWidths, whose negative entry is the
+        // gap between the transport and the edits.
         static const int order[] = { EB_PLAY, EB_PLAYSEL, EB_FINE, EB_NONE, EB_CROP,
-                                     EB_SILENCE, EB_DELSEL, EB_SAVE, EB_CAPTURE, EB_CLEAR };
-        // EB_PLAYSEL is sized for its *widest* label, "Pause selection", so the
-        // button doesn't have to resize (and re-flow the whole toolbar under the
-        // cursor) the moment playback starts.
-        const std::vector<int> widths = { S(96), S(140), S(150), -S(16), S(120),
-                                          S(130), S(130), S(150), S(150), S(120) };
+                                     EB_MUTE, EB_DELSEL, EB_SAVE, EB_CLEAR };
+        const std::vector<int> widths = layout::editorToolbarWidths(sc);
         auto f = layout::flowButtons(widths, pad, by, bh, gap, avail, S(10));
         for (size_t i = 0; i < widths.size(); ++i)
             if (order[i] != EB_NONE) edBtn[order[i]] = f.rects[i];
-        // Done on the far right of the final row, but never overlapping the group:
-        // if even that row is too narrow, park it right after the last button.
         int doneLeft = std::max(f.endX, (int)rc.right - pad - doneW);
         edBtn[EB_DONE] = { doneLeft, f.endY, doneLeft + doneW, f.endY + bh };
-        // Floor at the original single-row height so an unwrapped toolbar lays
-        // out exactly as it did before wrapping existed.
         edToolbarH = std::max(f.height, S(56));
 
-        int topH = edToolbarH;
-        int contentTop = topH + pad;
-        int contentBot = rc.bottom - pad;
-        int rulerH2 = S(18);
-        // main waveform spans the full content width (strips stack below it, so the
-        // main width is independent of whether strips show) — set it first so
-        // editFineNeeded() can measure the main scale.
-        edMain = { pad, contentTop + rulerH2, rc.right - pad, contentBot };
-        bool strips = editFineNeeded();
-        int stripH = strips ? S(150) : 0;
-        int mainBot = contentBot - (strips ? stripH + pad : 0);
-        edRuler = { pad, contentTop, rc.right - pad, contentTop + rulerH2 };
-        edMain  = { pad, contentTop + rulerH2, rc.right - pad, mainBot };
+        const int contentTop = edToolbarH + S(4);
+        const int contentBot = rc.bottom - pad;
+        const int rulerH2 = S(18);
+        // The main lane spans the full width whatever else shows, so it is set first
+        // and editFineNeeded() can measure its scale.
+        edMain = { pad, contentTop, rc.right - pad, contentBot };
+        const bool strips = editFineNeeded();
+        const int stripH = strips ? S(150) : 0;
+        const int below = (strips ? stripH + pad : 0);
+        const int room = contentBot - contentTop - below;
+        // The picture takes most of the height; the lane keeps enough to work on.
+        const int laneH = std::max(S(110), room * 32 / 100);
+        const int viewerH = std::max(S(120), room - laneH - rulerH2 - pad);
+        edViewer = { pad, contentTop, rc.right - pad, contentTop + viewerH };
+        const int rulerTop = edViewer.bottom + pad;
+        edRuler = { pad, rulerTop, rc.right - pad, rulerTop + rulerH2 };
+        edMain  = { pad, edRuler.bottom, rc.right - pad, contentBot - below };
         if (strips) {
             int mid = rc.right / 2;
             edLeft  = { pad, contentBot - stripH, mid - S(8), contentBot };
             edRight = { mid + S(8), contentBot - stripH, rc.right - pad, contentBot };
         } else { edLeft = edRight = RECT{}; }
+        layoutViewer(edViewer);
     }
 
     // Four groups: transport actions from the left, then the mix volume and the time
     // readout, and the history group (Scale slider, Undo, Redo, History) pinned to
-    // the right. They don't *fit* side by side at every window size -- Play All and
-    // the readout are both wide -- so layout::flowTransport drops whichever group
-    // would collide onto a new row and the toolbar grows to match. Overlapping, or
-    // clipping the readout mid-digit (which is what used to happen once the window
-    // got narrow), hides information; a taller toolbar merely costs pixels. Row
-    // assignment and the widths live in layout.h so they can be checked headlessly --
-    // the failure it guards against is invisible until someone happens to drag the
-    // window narrow enough.
-    //
-    // The mix volume sits by Play All and Stop because it is the volume of what they
-    // play (and of Export Mixdown), not of a clip's card.
-    //
-    // Takes the width rather than reading rcTransport, because rcTransport's height
-    // is this function's *output*.
+    // the right; layout::flowTransport drops whichever group would collide onto a
+    // new row and the toolbar grows to match.
     void layoutTransport(int width) {
         const layout::TransportMetrics m = layout::transportMetrics(sc);
         const int h = m.h, gap = m.gap;
@@ -752,6 +796,7 @@ struct App {
         auto put = [&](TB id, int w) { tbRects[id] = { x, m.y0, x + w, m.y0 + h }; x += w + gap; };
         put(TB_ADD, m.addW);
         put(TB_TRACK, m.trackW);
+        put(TB_EXPORT, m.exportW);
         x += m.playGap - gap;
         put(TB_PLAYALL, m.playW);
         put(TB_STOP, m.stopW);
@@ -769,9 +814,6 @@ struct App {
         zoomRc = sliderIn(rx - m.zoomW, m.zoomW, ry);
         scaleLabRc = { zoomRc.left - m.scaleLabW - m.capGap, ry, zoomRc.left - m.capGap, ry + h };
 
-        // The readout stretches to fill its row, so a longer arrangement still has
-        // somewhere to put its digits -- up to the Scale caption when the history
-        // group shares the row, and to the window edge when it doesn't.
         const int ty = rowY(f.midRow);
         const int timeRight = (f.midRow == f.rightRow) ? scaleLabRc.left - S(8)
                                                        : width - m.margin;
@@ -783,10 +825,9 @@ struct App {
     void layoutCards() {
         cards.clear();
         const auto& lib = doc.project().library;
-        // Card widths are proportional to clip duration at the shared timeline
-        // scale (pxPerSec), so a clip is drawn the same length here as it is on a
-        // track. Floored so the controls fit (layout::cardMetrics), capped to the
-        // viewport -- which the window's minimum size keeps at least that wide.
+        // Card widths are proportional to clip duration at the shared timeline scale
+        // (pxPerSec), so a clip is drawn the same length here as it is on a track.
+        // Floored so the controls fit (layout::cardMetrics), capped to the viewport.
         const layout::CardMetrics cm = layout::cardMetrics(sc);
         const int pad = cm.pad, cardH = cm.h, minW = cm.minW;
         int maxRight = rcLibrary.right - pad;
@@ -803,13 +844,10 @@ struct App {
             }
             CardLayout cl; cl.clipId = c.id;
             cl.card = { x, y, x + cardW, y + cardH };
-            // Crop and New clip are only drawn and hit-tested while this clip has a
-            // selection; the narrowest card is wide enough for both (cardMetrics).
             static_cast<layout::CardRects&>(cl) = layout::cardRects(cm, cl.card);
             cards.push_back(cl);
             x += cardW + pad;
         }
-        // content height for scroll clamp
         libContentH = rows > 0 ? pad + rows * rowH : 0;
     }
 
@@ -825,13 +863,16 @@ struct App {
             TrackLayout tl; tl.trackId = t.id;
             tl.header = { rcTimeline.left, y, laneLeft, y + laneH };
             tl.lane = { laneLeft, y, rcTimeline.right, y + laneH };
-            tl.nameRc = { tl.header.left + S(8), y + S(6), tl.header.right - S(8), y + S(24) };
+            // The name row: the name, then the pictures and sound toggles and the x.
+            tl.delRc = { tl.header.right - S(26), y + S(6), tl.header.right - S(8), y + S(24) };
+            tl.muteRc = { tl.delRc.left - S(22), y + S(5), tl.delRc.left - S(2), y + S(25) };
+            tl.hideRc = { tl.muteRc.left - S(22), y + S(5), tl.muteRc.left - S(2), y + S(25) };
+            tl.nameRc = { tl.header.left + S(8), y + S(6), tl.hideRc.left - S(4), y + S(24) };
             // The same length and inset as a card's slider (layout::cardMetrics), so a
             // drag is the same change of volume on either.
             tl.volRc = { tl.header.left + cm.volLeft, y + laneH - S(24),
                          tl.header.left + cm.volLeft + cm.volW, y + laneH - S(8) };
-            tl.volLab = { tl.header.left + S(8), y + S(27), tl.header.right - S(10), y + laneH - S(25) };
-            tl.delRc = { tl.header.right - S(28), y + S(6), tl.header.right - S(8), y + S(24) };
+            tl.volLab = { tl.header.left + S(8), y + S(30), tl.header.right - S(10), y + laneH - S(25) };
             trackLays.push_back(tl);
             for (int ci = 0; ci < (int)t.clips.size(); ++ci) {
                 const PlacedClip& pc = t.clips[ci];
@@ -858,6 +899,8 @@ struct App {
             paintEditor(mem, client);
         } else {
             paintLibrary(mem);
+            paintViewer(mem, rcViewer);
+            fill(mem, rcSplit, mode == Mode::SplitDrag ? col::accentDk : col::bg);
             paintTimeline(mem);
             paintTransport(mem);
             paintDragOverlay(mem);
@@ -874,133 +917,381 @@ struct App {
         wchar_t b[32]; swprintf(b, 32, L"%d:%06.3f", mm, rem);
         return b;
     }
+    static std::wstring fmtTime(double sec) {
+        if (sec < 0) sec = 0;
+        int m = (int)(sec / 60); double s = sec - m * 60;
+        wchar_t b[32]; swprintf(b, 32, L"%d:%05.2f", m, s); return b;
+    }
 
+    // ---- pictures -----------------------------------------------------------
+    // Draw `f` stretched into `dst`. HALFTONE averages when it shrinks (a thumbnail, a
+    // frame bigger than the viewer); COLORONCOLOR is cheaper and fine near 1:1.
+    static void drawFrame(HDC h, const media::Frame& f, const RECT& dst, bool smooth) {
+        if (f.w <= 0 || f.h <= 0 || f.px.empty() || dst.right <= dst.left || dst.bottom <= dst.top) return;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = f.w;
+        bi.bmiHeader.biHeight = -f.h;   // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        const int mode = SetStretchBltMode(h, smooth ? HALFTONE : COLORONCOLOR);
+        if (smooth) SetBrushOrgEx(h, 0, 0, nullptr);
+        StretchDIBits(h, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                      0, 0, f.w, f.h, f.px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        SetStretchBltMode(h, mode);
+    }
+    // The largest rect of shape w:h centred in `box`.
+    static RECT fitRect(int w, int h, const RECT& box) {
+        const int bw = box.right - box.left, bh = box.bottom - box.top;
+        if (w <= 0 || h <= 0 || bw <= 0 || bh <= 0) return box;
+        int fw = bw, fh = (int)((double)bw * h / w + 0.5);
+        if (fh > bh) { fh = bh; fw = (int)((double)bh * w / h + 0.5); }
+        const int x = box.left + (bw - fw) / 2, y = box.top + (bh - fh) / 2;
+        return { x, y, x + fw, y + fh };
+    }
+    // Darken `r` by `alpha` (0..255): what a selection leaves outside itself.
+    HDC dimDC = nullptr;
+    void dim(HDC h, const RECT& r, BYTE alpha) {
+        if (r.right <= r.left || r.bottom <= r.top) return;
+        if (!dimDC) {
+            dimDC = CreateCompatibleDC(nullptr);
+            BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 1; bi.bmiHeader.biHeight = 1; bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HBITMAP b = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bits) *(uint32_t*)bits = 0;
+            SelectObject(dimDC, b);
+        }
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, alpha, 0 };
+        AlphaBlend(h, r.left, r.top, r.right - r.left, r.bottom - r.top, dimDC, 0, 0, 1, 1, bf);
+    }
+
+    // Whether any of a clip's segments has pictures.
+    bool clipHasVideo(const Clip& c) const {
+        for (const Segment& s : c.segments)
+            if (const Source* so = sourceOf(s.sourceId)) if (so->hasVideo) return true;
+        return false;
+    }
+    // The shape of a clip's pictures (its first video's), for its thumbnails.
+    double clipAspect(const Clip& c) const {
+        for (const Segment& s : c.segments)
+            if (const Source* so = sourceOf(s.sourceId))
+                if (so->hasVideo && so->width > 0 && so->height > 0) return (double)so->width / so->height;
+        return 16.0 / 9.0;
+    }
+    // Why a clip can't be shown, if it can't: a file missing or unreadable. Empty if fine.
+    std::wstring clipProblem(const Clip& c) const {
+        for (const Segment& s : c.segments) {
+            const SourceMedia* m = mediaOf(s.sourceId);
+            if (m && m->state == SourceMedia::State::Failed) {
+                const Source* so = sourceOf(s.sourceId);
+                return (so ? std::wstring(PathFindFileNameW(so->path.c_str())) + L": " : std::wstring()) + m->error;
+            }
+        }
+        return L"";
+    }
+    bool clipLoading(const Clip& c) const {
+        for (const Segment& s : c.segments) {
+            const SourceMedia* m = mediaOf(s.sourceId);
+            if (!m || m->state == SourceMedia::State::Loading) return true;
+        }
+        return false;
+    }
+
+    // A clip's frames [c0, c1) drawn across `r`: its pictures as a strip of thumbnails
+    // along the top, its sound as a waveform below -- or only the waveform, for a clip
+    // with no pictures. Each segment's part is drawn from its own file. Returns the y
+    // where the waveform begins.
+    int paintMedia(HDC h, const RECT& r, const Clip& c, int64_t c0, int64_t c1, COLORREF waveCol) {
+        const int W = r.right - r.left, H = r.bottom - r.top;
+        if (W <= 0 || H <= 0 || c1 <= c0) return r.top;
+        const bool film = clipHasVideo(c);
+        const int filmH = film ? std::max(S(10), H * 58 / 100) : 0;
+        RECT fr = { r.left, r.top, r.right, r.top + filmH };
+        RECT wr = { r.left, r.top + filmH, r.right, r.bottom };
+        RECT clip; GetClipBox(h, &clip);
+        const int visL = std::max(r.left, clip.left), visR = std::min(r.right, clip.right);
+        const double perPx = (double)(c1 - c0) / W;
+        if (film) {
+            fill(h, fr, col::film);
+            const int tileH = std::max(1, filmH - S(2));
+            const int tileW = std::max(S(10), (int)(tileH * clipAspect(c) + 0.5));
+            const int first = std::max(0, (int)((visL - r.left) / tileW));
+            for (int k = first; ; ++k) {
+                const int x = r.left + k * tileW;
+                if (x >= visR || x >= r.right) break;
+                const int64_t t = c0 + (int64_t)((x - r.left + tileW / 2) * perPx);
+                int i = 0; int64_t off = 0;
+                if (!segs::locate(c.segments, std::min(t, c1 - 1), i, off)) break;
+                const Segment& s = c.segments[(size_t)i];
+                const Source* so = sourceOf(s.sourceId);
+                if (!so || !so->hasVideo) continue;
+                const SourceMedia* m = mediaOf(s.sourceId);
+                const media::Frame* th = m ? m->thumbAt(s.srcStart + off) : nullptr;
+                if (!th) continue;
+                RECT tile = { x, fr.top + S(1), std::min(x + tileW, (int)r.right), fr.top + S(1) + tileH };
+                // Clipped at the right end rather than squashed: the last tile shows
+                // the part of the picture that fits.
+                RECT full = { x, tile.top, x + tileW, tile.bottom };
+                SaveDC(h);
+                IntersectClipRect(h, tile.left, tile.top, tile.right, tile.bottom);
+                drawFrame(h, *th, fitRect(th->w, th->h, full), true);
+                RestoreDC(h, -1);
+            }
+        }
+        // The waveform, segment by segment; a muted one in grey.
+        fill(h, wr, col::waveBg);
+        int64_t at = 0;
+        for (const Segment& s : c.segments) {
+            const int64_t s0 = at, s1 = at + s.length;
+            at = s1;
+            const int64_t a = std::max(s0, c0), b = std::min(s1, c1);
+            if (b <= a) continue;
+            const int xa = r.left + (int)((a - c0) / perPx), xb = r.left + (int)((b - c0) / perPx);
+            if (xb <= xa || xb < visL || xa > visR) continue;
+            const SourceMedia* m = mediaOf(s.sourceId);
+            if (!m || !m->audio || !m->peaks) continue;
+            RECT sub = { xa, wr.top, xb, wr.bottom };
+            wf::draw(h, sub, *m->audio, *m->peaks, s.srcStart + (a - s0), s.srcStart + (b - s0),
+                     s.muted ? col::waveMuted : waveCol);
+        }
+        return wr.top;
+    }
+
+    // A selection [s0, s1) over a clip's media drawn across `r` (whose left edge is clip
+    // frame `c0`, `perPx` frames a pixel): the rest dimmed, the edges marked.
+    void paintSelection(HDC h, const RECT& r, int64_t c0, double perPx, int64_t s0, int64_t s1) {
+        int x0 = r.left + (int)((s0 - c0) / perPx), x1 = r.left + (int)((s1 - c0) / perPx);
+        if (x1 <= x0) x1 = x0 + 1;   // a sub-pixel selection must still show
+        dim(h, { r.left, r.top, std::max((int)r.left, std::min(x0, (int)r.right)), r.bottom }, 120);
+        dim(h, { std::min((int)r.right, std::max(x1, (int)r.left)), r.top, r.right, r.bottom }, 120);
+        RECT band = { x0, r.top, x1, r.top + S(3) };
+        fill(h, band, col::waveSel);
+        band = { x0, r.bottom - S(3), x1, r.bottom };
+        fill(h, band, col::waveSel);
+        drawVLine(h, x0, r.top, r.bottom, col::waveSel);
+        drawVLine(h, x1, r.top, r.bottom, col::waveSel);
+    }
+
+    // ---- the viewer -----------------------------------------------------------
+    // The picture's shape: the clip's, or the project's for the timeline.
+    void viewerShape(const ViewerTarget& v, int& w, int& h) const {
+        w = 16; h = 9;
+        if (!v.timeline) {
+            if (const Clip* c = doc.project().findClip(v.clipId))
+                for (const Segment& s : c->segments)
+                    if (const Source* so = sourceOf(s.sourceId))
+                        if (so->hasVideo && so->width > 0) { w = so->width; h = so->height; return; }
+            return;
+        }
+        const VideoFormat f = doc.effectiveFormat();
+        if (f.set()) { w = f.width; h = f.height; }
+    }
+    // The frame rate of what the viewer shows at `t`, for its timecode and frame steps.
+    void viewerRate(const ViewerTarget& v, int& num, int& den) const {
+        num = den = 0;
+        if (!v.timeline) {
+            if (const Clip* c = doc.project().findClip(v.clipId)) {
+                int64_t a, b;
+                if (clipGridAt(*c, std::min(v.t, std::max<int64_t>(0, c->frames() - 1)), num, den, a, b)) return;
+            }
+        }
+        const VideoFormat f = doc.effectiveFormat();
+        if (f.set()) { num = f.fpsNum; den = f.fpsDen; }
+    }
+    int64_t viewerLength(const ViewerTarget& v) const {
+        if (v.timeline) return doc.project().timelineLengthFrames();
+        const Clip* c = doc.project().findClip(v.clipId);
+        return c ? c->frames() : 0;
+    }
+
+    void paintViewer(HDC h, const RECT& r) {
+        fill(h, r, col::panel);
+        const ViewerTarget v = viewerTarget();
+        int num, den; viewerRate(v, num, den);
+        // Header: what it shows, and where.
+        fill(h, vHead, col::transport);
+        std::wstring what;
+        if (v.timeline) what = L"Timeline";
+        else if (const Clip* c = doc.project().findClip(v.clipId)) what = L"Clip: " + c->name;
+        if (v.playing) what = L"▶ " + what;
+        const std::wstring tc = tb::timecode(v.t, num, den) + L"  /  " + tb::timecode(viewerLength(v), num, den);
+        RECT hl = { vHead.left + S(8), vHead.top, vHead.right - S(8), vHead.bottom };
+        textOut(h, hl, tc, col::text, fBold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        HGDIOBJ of = SelectObject(h, fBold);
+        SIZE tcs{}; GetTextExtentPoint32W(h, tc.c_str(), (int)tc.size(), &tcs);
+        SelectObject(h, of);
+        hl.right -= tcs.cx + S(12);
+        textOut(h, hl, what, col::dim, fNorm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // The picture, in the shape of what is shown, on black.
+        fill(h, vPic, col::panel);
+        int sw, sh; viewerShape(v, sw, sh);
+        const RECT pic = fitRect(sw, sh, { vPic.left + S(4), vPic.top + S(4), vPic.right - S(4), vPic.bottom - S(4) });
+        fill(h, pic, col::picture);
+        bool exact = false;
+        media::FramePtr f = player.frameFor(v.t, &exact);
+        if (f) drawFrame(h, *f, fitRect(f->w, f->h, pic), f->w > pic.right - pic.left || f->h > pic.bottom - pic.top);
+        else {
+            const std::wstring why = viewerMessage(v);
+            if (!why.empty()) {
+                RECT m = { pic.left + S(10), pic.top, pic.right - S(10), pic.bottom };
+                textOut(h, m, why, col::dim, fNorm, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+            }
+        }
+        // The scrub bar: the whole of what is shown, its selection, the cursor.
+        const int64_t len = viewerLength(v);
+        RECT trk = { vScrub.left, (vScrub.top + vScrub.bottom) / 2 - S(2), vScrub.right, (vScrub.top + vScrub.bottom) / 2 + S(2) };
+        roundFill(h, trk, col::btn, col::cardEdge, S(2));
+        if (len > 0) {
+            const int W = vScrub.right - vScrub.left;
+            if (!v.timeline && selectionCovers(v.clipId)) {
+                RECT sr = { vScrub.left + (int)((double)selStart / len * W), trk.top,
+                            vScrub.left + (int)((double)selEnd / len * W) + 1, trk.bottom };
+                fill(h, sr, col::waveSel);
+            }
+            const int cx = vScrub.left + (int)((double)std::min(v.t, len) / len * W);
+            RECT knob = { cx - S(4), vScrub.top, cx + S(4), vScrub.bottom };
+            roundFill(h, knob, col::playhead, col::playhead, S(3));
+        }
+        static const wchar_t* kVb[VB_COUNT] = { L"⏮", L"◀❘", L"", L"❘▶", L"⏭" };
+        for (int i = 0; i < VB_COUNT; ++i) {
+            if (i == VB_PLAY) {
+                button(h, vBtn[i], v.playing ? L"❚❚" : L"▶", col::accentDk, col::text, vHot == i, fBold);
+                continue;
+            }
+            button(h, vBtn[i], kVb[i], col::btn, col::text, vHot == i, fNorm);
+        }
+    }
+    // What to say in the viewer when there is no picture to show.
+    std::wstring viewerMessage(const ViewerTarget& v) const {
+        const VideoPlayer::PicturePtr pic = pictureFor(v);
+        if (!pic) return L"";
+        if (pic->spans.empty()) {
+            if (viewerLength(v) == 0)
+                return v.timeline ? L"Drag clips onto a track to build the timeline" : L"";
+            return L"No pictures — sound only";
+        }
+        const plan::VideoSpan* s = plan::at(pic->spans, v.t);
+        if (!s) return L"";
+        const std::wstring why = player.problem(s->sourceId);
+        if (!why.empty()) {
+            const Source* so = sourceOf(s->sourceId);
+            return (so ? std::wstring(PathFindFileNameW(so->path.c_str())) : std::wstring(L"The file")) +
+                   L" can't be shown: " + why;
+        }
+        return L"";
+    }
+
+    // ---- the full-window clip editor ---------------------------------------------
     void paintEditor(HDC h, const RECT& client) {
         const Clip* c = doc.project().findClip(editClipId);
         if (!c) { closeClipEditor(); return; }
         int64_t cf = std::max<int64_t>(1, c->frames());
         bool sel = hasSel() && selClipId == editClipId;
 
-        // toolbar
         RECT top = { 0, 0, client.right, edToolbarH };
         fill(h, top, col::transport);
-        // Two independent transports, so each button reports its own state. The
-        // one that is running shows Pause; the accent marks a transport that can
-        // be started, which for "Play selection" means only when a selection
-        // exists. (It used to be Play alone that was accented and Play selection
-        // that was always grey, even when both were equally clickable -- and a
-        // selection audition flipped *Play* to Pause, i.e. a button the user had
-        // not pressed.)
         bool playing = previewClipId == editClipId && !timelinePlaying && engine.isPlaying();
         bool playingSel = playing && previewIsSel;
         bool playingAll = playing && !previewIsSel;
-        button(h, edBtn[EB_PLAY],    playingAll ? L"\u275A\u275A Pause" : L"\u25B6 Play",
+        button(h, edBtn[EB_PLAY],    playingAll ? L"❚❚ Pause" : L"▶ Play",
                col::accentDk, col::text, edHot == EB_PLAY, fNorm);
-        button(h, edBtn[EB_PLAYSEL], playingSel ? L"\u275A\u275A Pause selection"
-                                                : L"\u25B6 Play selection",
+        button(h, edBtn[EB_PLAYSEL], playingSel ? L"❚❚ Pause selection"
+                                                : L"▶ Play selection",
                sel ? col::accentDk : col::btn,
                sel ? col::text : col::dim, edHot == EB_PLAYSEL, fNorm);
         bool fineOn = editFineNeeded();
-        button(h, edBtn[EB_FINE], fineOn ? L"\u2713 Fine-tune edges" : L"Fine-tune edges",
+        button(h, edBtn[EB_FINE], fineOn ? L"✓ Fine-tune edges" : L"Fine-tune edges",
                fineOn ? col::accentDk : col::btn, col::text, edHot == EB_FINE, fNorm);
-        button(h, edBtn[EB_CROP],  L"Crop to selection\u2026", col::btn,
+        button(h, edBtn[EB_CROP],  L"Crop to selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_CROP, fNorm);
-        button(h, edBtn[EB_SILENCE], L"Silence selection", col::btn,
-               sel ? col::text : col::dim, edHot == EB_SILENCE, fNorm);
+        const bool allMuted = sel && selectionAllMuted(editClipId);
+        button(h, edBtn[EB_MUTE], allMuted ? L"Unmute sound in selection" : L"Mute sound in selection", col::btn,
+               sel ? col::text : col::dim, edHot == EB_MUTE, fNorm);
         button(h, edBtn[EB_DELSEL], L"Delete selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_DELSEL, fNorm);
         button(h, edBtn[EB_SAVE],  L"New clip from selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_SAVE, fNorm);
-        button(h, edBtn[EB_CAPTURE], sel ? L"Capture noise (sel)" : L"Capture noise (clip)",
-               col::btn, col::text, edHot == EB_CAPTURE, fNorm);
         button(h, edBtn[EB_CLEAR], L"Clear selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_CLEAR, fNorm);
         button(h, edBtn[EB_DONE],  L"Done", col::btn, col::text, edHot == EB_DONE, fBold);
 
+        paintViewer(h, edViewer);
+
         // ruler + selection read-out
         fill(h, edRuler, col::ruler);
+        int num = 0, den = 0;
+        { const ViewerTarget v = viewerTarget(); viewerRate(v, num, den); }
         std::wstring info = L"Editing: " + c->name + L"    ";
-        if (sel) info += L"selection " + fmtHMSms((double)selStart / rate) + L" \u2013 " +
-                         fmtHMSms((double)selEnd / rate) +
-                         L"  (" + fmtHMSms((double)(selEnd - selStart) / rate) + L")";
-        else info += L"drag on the waveform to select";
+        if (sel) info += L"selection " + tb::timecode(selStart, num, den) + L" – " +
+                         tb::timecode(selEnd, num, den) +
+                         L"  (" + fmtHMSms((double)(selEnd - selStart) / kRate) + L" s)";
+        else info += L"drag across the clip to select";
         RECT infoRc = { edRuler.left + S(6), edRuler.top, edRuler.right - S(6), edRuler.bottom };
         textOut(h, infoRc, info, col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // main waveform
-        fill(h, edMain, col::waveBg);
-        if (c->buffer && c->peaks) wf::draw(h, edMain, *c->heard(), *c->peaks, 0, cf, col::wave);
-        if (sel) {
-            int sx0 = edMainX(selStart), sx1 = edMainX(selEnd);
-            RECT sr = { sx0, edMain.top, sx1, edMain.bottom };
-            fill(h, sr, col::selRect);
-            SaveDC(h); IntersectClipRect(h, sr.left, sr.top, sr.right, sr.bottom);
-            if (c->buffer && c->peaks) wf::draw(h, edMain, *c->heard(), *c->peaks, 0, cf, col::waveSel);
-            RestoreDC(h, -1);
-            drawVLine(h, sx0, edMain.top, edMain.bottom, col::waveSel);
-            drawVLine(h, sx1, edMain.top, edMain.bottom, col::waveSel);
-        }
-        if (previewClipId == editClipId) {
-            int cx = edMainX(previewCursor);
-            drawVLine(h, cx, edMain.top, edMain.bottom, col::playhead);
-        }
-        // light second-mark ticks on the ruler
+        // the main lane: the whole clip
+        paintMedia(h, edMain, *c, 0, cf, col::wave);
+        if (sel) paintSelection(h, edMain, 0, (double)cf / std::max(1, (int)(edMain.right - edMain.left)), selStart, selEnd);
+        if (previewClipId == editClipId) drawVLine(h, edMainX(previewCursor), edMain.top, edMain.bottom, col::playhead);
         {
-            double durSec = (double)cf / rate;
+            double durSec = (double)cf / kRate;
             double step = 1.0; int w = (int)(edMain.right - edMain.left);
             while (step / durSec * w < S(60)) step *= 2;
             for (double t = 0; t <= durSec; t += step) {
-                int x = edMainX((int64_t)(t * rate));
+                int x = edMainX((int64_t)(t * kRate));
                 drawVLine(h, x, edRuler.bottom - S(6), edRuler.bottom, col::cardEdge);
             }
         }
 
-        // fine-tune strips. During a main-edge drag the selection may momentarily
-        // be zero-length; still draw the strips (centred on the moving edges) so
-        // they slide with the drag rather than blanking out.
         if (fineOn && (sel || editDrag == 1)) {
-            // While a strip is being dragged, keep its knob pinned to the cursor
-            // frame so it tracks smoothly even if it crosses the fixed edge.
             int64_t leftEdge  = (editDrag == 2) ? stripDragFrame : selStart;
             int64_t rightEdge = (editDrag == 3) ? stripDragFrame : selEnd;
-            paintFineStrip(h, edLeft,  L"Start edge", leftEdge,  editDrag == 2, c);
-            paintFineStrip(h, edRight, L"End edge",   rightEdge, editDrag == 3, c);
+            paintFineStrip(h, edLeft,  L"Start edge", leftEdge,  editDrag == 2, *c);
+            paintFineStrip(h, edRight, L"End edge",   rightEdge, editDrag == 3, *c);
         }
     }
 
-    void paintFineStrip(HDC h, const RECT& box, const wchar_t* label,
-                        int64_t edge, bool dragging, const Clip* c) {
-        int64_t cf = std::max<int64_t>(1, c->frames());
+    void paintFineStrip(HDC h, const RECT& box, const wchar_t* label, int64_t edge, bool dragging, const Clip& c) {
+        int64_t cf = std::max<int64_t>(1, c.frames());
         int64_t ws, we;
         if (dragging) { ws = stripAnchorStart; we = ws + std::min<int64_t>(std::max<int64_t>(1, stripSpanFrames), cf); }
         else stripWindow(edge, ws, we);
         int64_t span = std::max<int64_t>(1, we - ws);
         RECT lab = { box.left, box.top, box.right, box.top + S(16) };
         fill(h, lab, col::transport);
-        std::wstring t = std::wstring(label) + L"   " + fmtHMSms((double)edge / rate) +
-                         L"   (\u00b1" + fmtHMSms((double)span / rate / 2) + L" view)";
+        int num = 0, den = 0; int64_t a0, b0;
+        const bool grid = clipGridAt(c, std::min(edge, cf - 1), num, den, a0, b0);
+        std::wstring t = std::wstring(label) + L"   " + tb::timecode(edge, num, den) +
+                         L"   (±" + fmtHMSms((double)span / kRate / 2) + L" s in view)";
         textOut(h, lab, L"  " + t, col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         RECT wv = { box.left, lab.bottom, box.right, box.bottom };
-        fill(h, wv, col::waveBg);
         int w = std::max(1, (int)(wv.right - wv.left));
         auto fx = [&](int64_t f) { return wv.left + (int)((double)(f - ws) / span * w); };
-        if (c->buffer && c->peaks) wf::draw(h, wv, *c->heard(), *c->peaks, ws, we, col::wave);
-        // shade the selected side (left strip: right of edge is inside selection;
-        // right strip: left of edge is inside selection)
-        // The playhead, when it is inside this strip's window. These strips are
-        // the most zoomed-in view in the app -- a few hundred ms across half the
-        // window -- so they are exactly where you want to watch the cursor cross
-        // an edge you are placing, and they were the one waveform that never
-        // drew it. Drawn under the edge marker so the edge stays readable when
-        // the two coincide, which is the moment that matters.
+        SaveDC(h); IntersectClipRect(h, wv.left, wv.top, wv.right, wv.bottom);
+        paintMedia(h, wv, c, ws, we, col::wave);
+        // Each frame's start, when they are far enough apart to tell: the places an
+        // edge can go.
+        if (grid) {
+            int64_t k = tb::gridIndex(b0 + (ws - a0), num, den);
+            for (int guard = 0; guard < 4000; ++guard, ++k) {
+                const int64_t f = a0 + (tb::gridStart(k, num, den) - b0);
+                if (f > we) break;
+                if (f < ws) continue;
+                if (tb::gridStep(f, num, den) / (double)span * w < S(5)) break;
+                drawVLine(h, fx(f), wv.bottom - S(8), wv.bottom, col::dim);
+            }
+        }
         if (previewClipId == editClipId && previewCursor >= ws && previewCursor < we)
             drawVLine(h, fx(previewCursor), wv.top, wv.bottom, col::playhead);
         int ex = fx(edge);
         drawVLine(h, ex, wv.top, wv.bottom, col::waveSel);
-        // draggable handle
         RECT knob = { ex - S(5), wv.top, ex + S(5), wv.top + S(10) };
         roundFill(h, knob, col::waveSel, col::waveSel, S(2));
-        // outline
+        RestoreDC(h, -1);
         HPEN pen = CreatePen(PS_SOLID, 1, col::cardEdge); HGDIOBJ op = SelectObject(h, pen);
         HGDIOBJ ob = SelectObject(h, GetStockObject(NULL_BRUSH));
         Rectangle(h, box.left, box.top, box.right, box.bottom);
@@ -1019,7 +1310,7 @@ struct App {
     void paintDragOverlay(HDC h) {
         if (mode != Mode::CardDrag || !dragged) return;
         POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
-        int tid; if (trackAtPoint(p, tid)) return;   // snapping into a lane takes over
+        int tid; if (trackAtPoint(p, tid)) return;
         const Clip* c = doc.project().findClip(dragClipId);
         if (!c) return;
         int w = S(150), ht = S(30);
@@ -1028,7 +1319,6 @@ struct App {
         RECT nm = { g.left + S(8), g.top, g.right - S(8), g.bottom };
         textOut(h, nm, c->name, col::text, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-
     // Show a short message for a couple of seconds. Long enough to read a clip name
     // in it, short enough that it never has to be dismissed.
     void toast(const std::wstring& s, const std::wstring& detail = std::wstring()) {
@@ -1073,7 +1363,7 @@ struct App {
         int w = std::min<int>(tw + padX * 2, std::max<int>(S(120), client.right - S(40)));
         int ht = m1.cy + lineGap + m2.cy + padY * 2;
         int cx = client.right / 2;
-        int top = (editorActive() ? edToolbarH : rcTimeline.bottom) + S(10);
+        int top = (editorActive() ? edToolbarH : rcTransport.bottom) + S(10);
         RECT box = { cx - w / 2, top, cx + w / 2, top + ht };
         roundFill(h, box, col::transport, col::accent, S(8));
         RECT tr = { box.left + padX, box.top + padY, box.right - padX, box.top + padY + m1.cy };
@@ -1099,42 +1389,6 @@ struct App {
         SetTextColor(h, c); HGDIOBJ of = SelectObject(h, f);
         RECT rr = r; DrawTextW(h, s.c_str(), -1, &rr, fmt | DT_NOPREFIX);
         SelectObject(h, of);
-    }
-
-    static std::wstring fmtTime(double sec) {
-        if (sec < 0) sec = 0;
-        int m = (int)(sec / 60); double s = sec - m * 60;
-        wchar_t b[32]; swprintf(b, 32, L"%d:%05.2f", m, s); return b;
-    }
-
-    // Draw the waveform selection over a rect that shows the clip's *whole*
-    // buffer spread across [wv.left, wv.right): a tinted band, the waveform
-    // redrawn in the accent colour inside it, and an edge line each side.
-    //
-    // Used by the library card. Not by the clip's block on a track lane, even
-    // though the geometry would work: see the note in paintTimeline for why a
-    // selection must not appear on an arrangement.
-    //
-    // `wv` may extend past the visible area, so callers clip; the frame->x mapping
-    // deliberately uses the full untrimmed rect so it agrees with the wf::draw
-    // underneath.
-    void drawSelOverlay(HDC h, const RECT& wv, const Clip& c) {
-        if (!c.buffer || !c.peaks) return;
-        const int64_t nf = std::max<int64_t>(1, c.frames());
-        const int ww = wv.right - wv.left;
-        if (ww <= 0) return;
-        int sx0 = wv.left + (int)((double)selStart / nf * ww);
-        int sx1 = wv.left + (int)((double)selEnd / nf * ww);
-        if (sx1 <= sx0) sx1 = sx0 + 1;   // a sub-pixel selection must still show
-        RECT sr = { sx0, wv.top, sx1, wv.bottom };
-        fill(h, sr, col::selRect);
-        SaveDC(h); IntersectClipRect(h, sr.left, sr.top, sr.right, sr.bottom);
-        wf::draw(h, wv, *c.heard(), *c.peaks, 0, c.frames(), col::waveSel);
-        RestoreDC(h, -1);
-        HPEN pen = CreatePen(PS_SOLID, 1, col::waveSel); HGDIOBJ op = SelectObject(h, pen);
-        MoveToEx(h, sx0, wv.top, nullptr); LineTo(h, sx0, wv.bottom);
-        MoveToEx(h, sx1, wv.top, nullptr); LineTo(h, sx1, wv.bottom);
-        SelectObject(h, op); DeleteObject(pen);
     }
 
     // Hover highlight: lighten the button's own colour so coloured buttons
@@ -1179,153 +1433,6 @@ struct App {
 
     static std::wstring gainLabel(float g) { return vol::percent(g); }
 
-    void paintTransport(HDC h) {
-        fill(h, rcTransport, col::transport);
-        button(h, tbRects[TB_ADD], L"+ Add Files", col::btn, col::text, hotTB == TB_ADD, fNorm);
-        button(h, tbRects[TB_TRACK], L"+ Add Track", col::btn, col::text, hotTB == TB_TRACK, fNorm);
-
-        bool tlPlaying = timelinePlaying && engine.isPlaying();
-        std::wstring pa = tlPlaying ? L"\u275A\u275A  Pause" : L"\u25B6  Play All";
-        bool canPlayAll = tlPlaying || timelineHasContent();
-        if (canPlayAll)
-            button(h, tbRects[TB_PLAYALL], pa, col::accentDk, col::text, hotTB == TB_PLAYALL, fBig);
-        else   // nothing on the timeline yet -> show disabled rather than a dead green button
-            button(h, tbRects[TB_PLAYALL], pa, col::btn, col::dim, false, fBig);
-        button(h, tbRects[TB_STOP], L"\u25A0 Stop", col::btn, col::text, hotTB == TB_STOP, fNorm);
-
-        // time readout
-        double posSec, totSec;
-        if (timelinePlaying) { posSec = (double)playheadFrame / rate; totSec = (double)doc.project().timelineLengthFrames() / rate; }
-        else if (previewClipId >= 0) {
-            posSec = (double)previewCursor / rate;
-            const Clip* c = doc.project().findClip(previewClipId);
-            totSec = c ? c->durationSec() : 0;
-        } else { posSec = (double)playheadFrame / rate; totSec = (double)doc.project().timelineLengthFrames() / rate; }
-        // global time-scale slider ("Scale" label + slider)
-        textOut(h, scaleLabRc, L"Scale", col::dim, fSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        drawSliderFrac(h, zoomRc, zoomToFrac());
-        // the mix volume: caption, slider, and its value
-        textOut(h, mixLabRc, L"Mix volume", col::dim, fSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        drawSlider(h, mixVolRc, doc.project().mixGain);
-        textOut(h, mixPctRc, gainLabel(doc.project().mixGain),
-                doc.project().mixGain == 1.0f ? col::dim : col::text, fSmall,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        textOut(h, timeRc, fmtTime(posSec) + L"  /  " + fmtTime(totSec), col::text, fBig,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        // A pending selection undo counts: the buttons are the same action as
-        // Ctrl+Z, so greying them while that would still do something would lie.
-        COLORREF uf = (doc.canUndo() || canSelUndo()) ? col::text : col::dim;
-        COLORREF rf = (doc.canRedo() || canSelRedo()) ? col::text : col::dim;
-        button(h, tbRects[TB_UNDO], L"\u21B6 Undo", col::btn, uf, hotTB == TB_UNDO, fNorm);
-        button(h, tbRects[TB_REDO], L"\u21B7 Redo", col::btn, rf, hotTB == TB_REDO, fNorm);
-        // The list the two buttons above step through. Undo/redo is where you go
-        // looking for "what have I done to this project", so that is where the
-        // answer belongs -- it was previously only under Edit and Ctrl+H, which is
-        // easy to miss entirely (the menu-bar "Timeline" entry got mistaken for it).
-        //
-        // While the project is behind its latest step, the button carries how far
-        // back: the one thing about the history that should stay visible after the
-        // undo's toast has gone, since an undone effect changes nothing on screen.
-        int steps = 0, undone = 0;
-        doc.historyCounts(steps, undone);   // every repaint: counts only, no strings
-        const RECT& hr = tbRects[TB_HISTORY];
-        if (undone == 0) {
-            button(h, hr, L"\u2261 History", col::btn,
-                   steps == 0 ? col::dim : col::text, hotTB == TB_HISTORY, fNorm);
-        } else {
-            button(h, hr, L"", col::btn, col::text, hotTB == TB_HISTORY, fNorm);
-            const std::wstring badge = L"\u21B6" + std::to_wstring(undone);
-            const int bw = std::max<int>(S(26), (int)badge.size() * S(8) + S(6));
-            RECT b = { hr.right - S(6) - bw, hr.top + S(6), hr.right - S(6), hr.bottom - S(6) };
-            roundFill(h, b, col::accentDk, col::accent, S(8));
-            textOut(h, b, badge, col::text, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            RECT lr = { hr.left + S(6), hr.top, b.left - S(2), hr.bottom };
-            textOut(h, lr, L"\u2261 History", col::text, fNorm,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
-    }
-
-    void paintLibrary(HDC h) {
-        fill(h, rcLibrary, col::panel);
-        RECT hdr = rcLibrary; hdr.bottom = hdr.top; // no header bar; draw hint if empty
-        SaveDC(h); IntersectClipRect(h, rcLibrary.left, rcLibrary.top, rcLibrary.right, rcLibrary.bottom);
-
-        if (doc.project().library.empty()) {
-            RECT r = rcLibrary;
-            textOut(h, r, L"Click \u201C+ Add Files\u201D to load audio clips.\n"
-                          L"Drag a clip up onto a track to place it.",
-                    col::dim, fNorm, DT_CENTER | DT_VCENTER);
-        }
-
-        for (const auto& cl : cards) {
-            const Clip* c = doc.project().findClip(cl.clipId);
-            if (!c) continue;
-            bool selHere = (selClipId == cl.clipId);
-            bool dragThis = (mode == Mode::CardDrag && dragged && cl.clipId == dragClipId);
-            roundFill(h, cl.card, selHere ? col::cardSel : col::card,
-                      dragThis ? col::accent : col::cardEdge, S(8));
-
-            // play/pause and stop buttons
-            bool playingThis = (previewClipId == cl.clipId) && engine.isPlaying();
-            paintPlayIcon(h, cl.play, playingThis);
-            paintStopIcon(h, cl.stop, canStopClip(cl.clipId));
-
-            // name + duration
-            textOut(h, cl.name, c->name, col::text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            // delete x
-            textOut(h, cl.del, L"\u2715", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            // waveform
-            fill(h, cl.wave, col::waveBg);
-            if (c->buffer && c->peaks) {
-                int64_t nf = c->frames();
-                wf::draw(h, cl.wave, *c->heard(), *c->peaks, 0, nf, col::wave);
-                // selection overlay
-                if (selectionCovers(cl.clipId)) drawSelOverlay(h, cl.wave, *c);
-                // preview cursor line
-                if (previewClipId == cl.clipId) {
-                    int wl = cl.wave.left, ww = cl.wave.right - cl.wave.left;
-                    int cx = wl + (int)((double)previewCursor / std::max<int64_t>(1, nf) * ww);
-                    HPEN pen = CreatePen(PS_SOLID, S(1), col::playhead); HGDIOBJ op = SelectObject(h, pen);
-                    MoveToEx(h, cx, cl.wave.top, nullptr); LineTo(h, cx, cl.wave.bottom);
-                    SelectObject(h, op); DeleteObject(pen);
-                }
-            }
-            // selection-action buttons (crop / save selection as new clip).
-            // "New clip" rather than "Save sel": the button makes a clip in the
-            // library, and anything starting with "Save"/"Export" reads as writing
-            // a file -- which is a different feature sitting in the same menu.
-            if (hasSel() && selClipId == cl.clipId) {
-                button(h, cl.crop, L"Crop", col::accentDk, col::text,
-                       hotSelClip == cl.clipId && hotSelBtn == 1, fSmall);
-                button(h, cl.savesel, L"New clip", col::accentDk, col::text,
-                       hotSelClip == cl.clipId && hotSelBtn == 2, fSmall);
-            }
-            // duration inside the wave, bottom-right
-            RECT dr = { cl.wave.left, cl.wave.bottom - S(15), cl.wave.right - S(3), cl.wave.bottom - S(2) };
-            textOut(h, dr, fmtTime(c->durationSec()), col::dim, fSmall, DT_RIGHT | DT_BOTTOM | DT_SINGLELINE);
-            // ...and bottom-left, whether a timbre EQ is on it right now.
-            if (c->hasEq()) paintEqTag(h, cl.wave.left + S(3), cl.wave.bottom - S(16));
-
-            // volume slider row
-            RECT spk = { cl.card.left + S(8), cl.vol.top - S(2), cl.vol.left - S(2), cl.vol.bottom + S(2) };
-            textOut(h, spk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            drawSlider(h, cl.vol, c->gain);
-            textOut(h, cl.volPct, gainLabel(c->gain), col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-        // insertion caret while reordering a clip within the library
-        if (mode == Mode::CardDrag && dragged && !cards.empty()) {
-            POINT cp; GetCursorPos(&cp); ScreenToClient(hwnd, &cp);
-            if (PtInRect(&rcLibrary, cp)) {
-                RECT bar = libDropCaret(cp, libInsertIndex(cp));
-                fill(h, bar, col::accent);
-            }
-        }
-        RestoreDC(h, -1);
-    }
-
     void paintPlayIcon(HDC h, const RECT& r, bool playing) {
         roundFill(h, r, col::accent, col::accentDk, S(4));
         int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, s = (r.right - r.left) / 4;
@@ -1351,232 +1458,6 @@ struct App {
         HBRUSH b = CreateSolidBrush(enabled ? col::bg : col::dim);
         FillRect(h, &sq, b);
         DeleteObject(b);
-    }
-
-    // One clip block on a lane: rounded body, waveform, name. Shared by the clips
-    // actually sitting on a track and by the ghosts showing where a drag will drop
-    // them, so a ghost can never come to look like something the drop won't
-    // produce. `body`/`edge` are what distinguish the two.
-    void drawClipBlock(HDC h, const RECT& g, const Clip* c, COLORREF body, COLORREF edge) {
-        roundFill(h, g, body, edge, S(6));
-        RECT wv = { g.left + S(3), g.top + S(18), g.right - S(3), g.bottom - S(4) };
-        if (c && c->buffer && c->peaks && wv.right > wv.left) {
-            SaveDC(h); IntersectClipRect(h, wv.left, wv.top, wv.right, wv.bottom);
-            wf::draw(h, wv, *c->heard(), *c->peaks, 0, c->frames(), RGB(180, 210, 245));
-            // Deliberately *no* selection overlay here. It was drawn for a
-            // while, on the reasoning that a selection belongs to the clip and
-            // so belongs on every surface showing that clip -- but on a track
-            // lane a highlighted band reads as "this is the part that plays",
-            // and it isn't: timeline playback renders the whole placement
-            // (TimelineSegment has no trim, see engine.cpp). The selection is
-            // an editing cursor scoped to the library, not an in/out point. To
-            // put part of a clip on a track, "New clip from selection" and
-            // drag that; that clip's length is then the honest arrangement.
-            RestoreDC(h, -1);
-        }
-        RECT nm = { g.left + S(6), g.top + S(2), g.right - S(4), g.top + S(18) };
-        if (c && c->hasEq() && nm.right - nm.left > S(60)) {
-            // At the end of the name row, where a long name ellipsises before it.
-            const RECT tag = paintEqTag(h, nm.right - eqTagW(), g.top + S(3));
-            nm.right = tag.left - S(3);
-        }
-        textOut(h, nm, c ? c->name : L"", col::text, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    // The "EQ" tag on a clip's card and on its blocks on the timeline: this clip has a
-    // timbre EQ on it right now. An EQ changes nothing else that is visible, so this
-    // is the one place that says whether a match -- or the undo of one -- is in effect.
-    int eqTagW() const { return S(22); }
-    RECT paintEqTag(HDC h, int x, int y) {
-        RECT r = { x, y, x + eqTagW(), y + S(13) };
-        roundFill(h, r, col::accentDk, col::accent, S(4));
-        textOut(h, r, L"EQ", col::text, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        return r;
-    }
-
-    void paintTimeline(HDC h) {
-        fill(h, rcTimeline, col::bg);
-        // ruler
-        RECT rr = { rcTimeline.left + trackHeaderW, rcTimeline.top, rcTimeline.right, rcTimeline.top + rulerH };
-        fill(h, rr, col::ruler);
-        RECT rlh = { rcTimeline.left, rcTimeline.top, rcTimeline.left + trackHeaderW, rcTimeline.top + rulerH };
-        fill(h, rlh, col::transport);
-        textOut(h, rlh, L"Tracks", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        paintRulerTicks(h, rr);
-        // playhead handle on the ruler (makes the vertical line read as a playhead).
-        // Always drawn, playing or not: it is where Play All starts, and where a click
-        // on the ruler just put it. A library clip's preview doesn't move it, and
-        // hidden then, nothing would show where the timeline will play from.
-        {
-            int px = frameToX(playheadFrame);
-            int laneLeft = rcTimeline.left + trackHeaderW;
-            if (px >= laneLeft && px <= rcTimeline.right) {
-                POINT tri[3] = { { px - S(5), rr.top }, { px + S(5), rr.top }, { px, rr.bottom } };
-                HBRUSH b = CreateSolidBrush(col::playhead); HPEN pen = CreatePen(PS_SOLID, 1, col::playhead);
-                HGDIOBJ ob = SelectObject(h, b), op = SelectObject(h, pen);
-                Polygon(h, tri, 3);
-                SelectObject(h, ob); SelectObject(h, op); DeleteObject(b); DeleteObject(pen);
-            }
-        }
-
-        SaveDC(h); IntersectClipRect(h, rcTimeline.left, rcTimeline.top + rulerH, rcTimeline.right, laneClipBottom());
-        for (const auto& tl : trackLays) {
-            const Track* t = nullptr;
-            for (auto& tt : doc.project().tracks) if (tt.id == tl.trackId) t = &tt;
-            // header
-            fill(h, tl.header, col::transport);
-            RECT edge = { tl.header.right - 1, tl.header.top, tl.header.right, tl.header.bottom };
-            fill(h, edge, col::cardEdge);
-            textOut(h, tl.nameRc, t ? t->name : L"", col::text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            // track volume: named, and with its value, over the slider -- the one
-            // place a track's volume can be read. Brighter when not at 100%.
-            const float tg = t ? t->gain : 1.0f;
-            textOut(h, tl.volLab, L"Volume", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            textOut(h, tl.volLab, gainLabel(tg), tg == 1.0f ? col::dim : col::text, fSmall,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            RECT tspk = { tl.header.left + S(8), tl.volRc.top - S(3), tl.volRc.left - S(2), tl.volRc.bottom + S(3) };
-            textOut(h, tspk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            drawSlider(h, tl.volRc, tg);
-            if (doc.project().tracks.size() > 1)
-                textOut(h, tl.delRc, L"\u2715", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            // lane bg
-            fill(h, tl.lane, col::panel);
-            RECT laneln = { tl.lane.left, tl.lane.bottom - 1, tl.lane.right, tl.lane.bottom };
-            fill(h, laneln, col::bg);
-        }
-        // Everything from here to the matching RestoreDC lives in *lane* space, so
-        // it is clipped to the right of the fixed track-header column as well. A
-        // clip that starts before the scrolled-to time extends off the left of the
-        // lane, and without this it paints straight over the header -- swallowing
-        // the track's name and volume slider, which are supposed to stay put no
-        // matter where the view is scrolled to.
-        SaveDC(h);
-        IntersectClipRect(h, rcTimeline.left + trackHeaderW, rcTimeline.top + rulerH,
-                          rcTimeline.right, laneClipBottom());
-        // placed clips
-        for (const auto& pl : placed) {
-            const Clip* c = doc.project().findClip(pl.clipId);
-            const bool moving = dragCarries(pl.trackId, pl.index);
-            // While actively dragging, a clip the drag is carrying is drawn as a
-            // floating ghost (below); leave just a faint outline in its home slot.
-            if (moving && dragged) { roundFill(h, pl.rc, col::panel, col::cardEdge, S(6)); continue; }
-            drawClipBlock(h, pl.rc, c, moving ? col::clipBlkSel : col::clipBlk, col::cardEdge);
-        }
-        // drag ghost when dropping a library clip
-        if (mode == Mode::CardDrag && dragged) {
-            POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
-            int tid; if (trackAtPoint(p, tid)) {
-                const Clip* c = doc.project().findClip(dragClipId);
-                if (c) {
-                    const int64_t start = dragSnapStart;
-                    for (auto& tl : trackLays) if (tl.trackId == tid) {
-                        int x0 = frameToX(start), x1 = frameToX(start + c->frames());
-                        RECT g = { x0, tl.lane.top + S(4), x1, tl.lane.bottom - S(4) };
-                        const Track* tk = nullptr; for (auto& tt : doc.project().tracks) if (tt.id == tid) tk = &tt;
-                        bool ok = tk && !tk->overlaps(start, c->frames());
-                        roundFill(h, g, ok ? col::accentDk : col::stop, col::text, S(6));
-                    }
-                }
-            }
-        }
-        // drag ghost when sliding a placed clip around (shows where it will land)
-        if (mode == Mode::ClipMove && dragged) {
-            POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
-            int tid = moveTrackId; if (!rippleDrag) trackAtPoint(p, tid);
-            const Track* home = doc.project().findTrack(moveTrackId);
-            if (home && moveIndex >= 0 && moveIndex < (int)home->clips.size()) {
-                // Every carried clip shifts by the same amount, which is how far
-                // the grabbed one has travelled from where it started.
-                const int64_t delta = dragSnapStart - home->clips[moveIndex].startFrame;
-                // A ripple carries the whole tail of the lane, and the ghost shows
-                // all of it: seeing only the grabbed clip move would hide the fact
-                // that everything downstream is going with it.
-                const int last = rippleDrag ? (int)home->clips.size() - 1 : moveIndex;
-                const int ignore = (tid == moveTrackId) ? moveIndex : -1;
-                const Track* tk = doc.project().findTrack(tid);
-                for (auto& tl : trackLays) if (tl.trackId == tid) {
-                    RECT grabbed{}; bool grabbedOk = true;
-                    for (int i = moveIndex; i <= last; ++i) {
-                        const PlacedClip& pc = home->clips[i];
-                        const int64_t start = pc.startFrame + delta;
-                        RECT g = { frameToX(start), tl.lane.top + S(4),
-                                   frameToX(start + pc.lengthFrames), tl.lane.bottom - S(4) };
-                        // A ripple can't collide -- it is clamped flush against the
-                        // clip in front and takes its followers with it -- so only a
-                        // plain move can go red.
-                        const bool ok = rippleDrag || (tk && !tk->overlaps(start, pc.lengthFrames, ignore));
-                        drawClipBlock(h, g, doc.project().findClip(pc.clipId),
-                                      ok ? col::clipBlkSel : col::stop, col::text);
-                        if (i == moveIndex) { grabbed = g; grabbedOk = ok; }
-                    }
-                    // Say what the gesture currently is and what it is doing. A
-                    // ripple and a move look alike until they land, and the whole
-                    // point of the modifier is invisible otherwise -- this is also
-                    // the only feedback that says the Shift was actually received.
-                    const double sec = (double)delta / (rate > 0 ? rate : 48000);
-                    wchar_t buf[128];
-                    if (rippleDrag) {
-                        const double gap = (double)(home->gapBefore(moveIndex) + delta)
-                                         / (rate > 0 ? rate : 48000);
-                        swprintf(buf, 128, L"ripple \u2022 gap %.2f s \u2022 carrying %d clip%s",
-                                 std::max(0.0, gap), last - moveIndex + 1,
-                                 (last - moveIndex + 1) == 1 ? L"" : L"s");
-                    } else if (!grabbedOk) {
-                        // The red ghost is the moment the feature is needed and the
-                        // moment it looks like a bug: the drag has run into the next
-                        // clip and will be refused. So this badge stops reporting a
-                        // distance nothing will move by and names the way out
-                        // instead -- it is the only text on screen at the instant
-                        // the reader is asking "why won't it go there?".
-                        // ...but only on the clip's own lane. A ripple is lane-locked,
-                        // so it is no answer to "that other track is already full".
-                        swprintf(buf, 128, tid == moveTrackId
-                                 ? L"won\u2019t fit \u2014 the next clip is in the way"
-                                   L"   \u2022   Shift: carry it and the rest along"
-                                 : L"won\u2019t fit \u2014 there is already a clip here");
-                    } else {
-                        // The plain move says what the *other* gesture is, because
-                        // a modifier nobody mentions is a feature nobody finds --
-                        // and this is the one instant the reader is certain to be
-                        // looking at the clip and thinking about where it goes.
-                        // Dropped once Shift has been used: by then it's known.
-                        swprintf(buf, 128, L"move \u2022 %+.2f s%s", sec,
-                                 rippleShift ? L"" : L"   \u2022   Shift: carry the later clips too");
-                    }
-                    // Wide enough for the longest badge even when the clip is a
-                    // sliver: the hint is worth more than staying inside the block.
-                    RECT br = { grabbed.left + S(6), grabbed.bottom - S(17),
-                                std::max(grabbed.right, (LONG)(grabbed.left + S(520))) - S(4),
-                                grabbed.bottom - S(3) };
-                    textOut(h, br, buf, col::text, fSmall, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
-                }
-            }
-        }
-        // playhead (always: see its handle on the ruler)
-        {
-            int px = frameToX(playheadFrame);
-            if (px >= rcTimeline.left + trackHeaderW && px <= rcTimeline.right) {
-                HPEN pen = CreatePen(PS_SOLID, S(1), col::playhead); HGDIOBJ op = SelectObject(h, pen);
-                MoveToEx(h, px, rcTimeline.top + rulerH, nullptr); LineTo(h, px, laneClipBottom());
-                SelectObject(h, op); DeleteObject(pen);
-            }
-        }
-        RestoreDC(h, -1);   // out of lane space, back to the whole tracks pane
-        RestoreDC(h, -1);
-
-        // Scrollbars last and outside the lane clip, which now stops above the
-        // horizontal one -- drawing them inside it would clip the bar away.
-        {
-            RECT gutter, thumb;
-            if (tlVScrollGeom(gutter, thumb)) {
-                fill(h, gutter, col::panel);
-                roundFill(h, thumb, mode == Mode::TlVScroll ? col::accentDk : col::btn, col::cardEdge, S(4));
-            }
-            if (tlHScrollGeom(gutter, thumb)) {
-                fill(h, gutter, col::panel);
-                roundFill(h, thumb, mode == Mode::TlHScroll ? col::accentDk : col::btn, col::cardEdge, S(4));
-            }
-        }
     }
 
     void paintRulerTicks(HDC h, const RECT& rr) {
@@ -1678,7 +1559,9 @@ struct App {
         if (!rippleDrag) trackAtPoint(p, tid);
         dragSnapTrackId = tid;
         const int ignore = (m == Mode::ClipMove && tid == moveTrackId) ? moveIndex : -1;
-        const int64_t raw = xToFrame(p.x) - moveGrabOffset;
+        // On the project's frame grid, so cuts fall between frames; the snap targets
+        // (other clips' edges) are exact, and an engaged snap wins.
+        const int64_t raw = snapTimeline(xToFrame(p.x) - moveGrabOffset);
         dragSnapStart = std::max(dragMinStart(),
             dragSnap.update(raw, snapTargets(tid, len, ignore, rippleDrag), snapTol()));
     }
@@ -1702,42 +1585,383 @@ struct App {
         return rippleDrag ? index >= moveIndex : index == moveIndex;
     }
 
-    // --------------------------------------------------------- actions
-    void addFiles() { addAudioPaths(dlg::openAudioFiles(hwnd)); }
-    // Decode each file and add it to the library as a clip, as Add Files does. A file
-    // that won't decode is named in the message: several can arrive at once from a
-    // command line, and "unsupported or missing" alone doesn't say which.
-    void addAudioPaths(const std::vector<std::wstring>& paths) {
-        for (auto& p : paths) {
-            std::wstring err;
-            auto buf = mfio::decodeFile(p, rate, &err);
-            if (!buf) {
-                MessageBoxW(hwnd, (std::wstring(PathFindFileNameW(p.c_str())) + L":\n" + err).c_str(),
-                            L"Could not load", MB_ICONWARNING);
-                continue;
-            }
-            std::wstring name = PathFindFileNameW(p.c_str());
-            size_t dot = name.find_last_of(L'.'); if (dot != std::wstring::npos) name = name.substr(0, dot);
-            doc.addClip(name, buf, p, L"Add clip '" + name + L"'");
+
+    void paintTransport(HDC h) {
+        fill(h, rcTransport, col::transport);
+        button(h, tbRects[TB_ADD], L"+ Add Media", col::btn, col::text, hotTB == TB_ADD, fNorm);
+        button(h, tbRects[TB_TRACK], L"+ Add Track", col::btn, col::text, hotTB == TB_TRACK, fNorm);
+        button(h, tbRects[TB_EXPORT], L"⭳ Export", col::btn,
+               timelineHasContent() ? col::text : col::dim, hotTB == TB_EXPORT, fNorm);
+
+        bool tlPlaying = timelinePlaying && engine.isPlaying();
+        std::wstring pa = tlPlaying ? L"❚❚  Pause" : L"▶  Play All";
+        bool canPlayAll = tlPlaying || timelineHasContent();
+        if (canPlayAll)
+            button(h, tbRects[TB_PLAYALL], pa, col::accentDk, col::text, hotTB == TB_PLAYALL, fBig);
+        else   // nothing on the timeline yet -> show disabled rather than a dead green button
+            button(h, tbRects[TB_PLAYALL], pa, col::btn, col::dim, false, fBig);
+        button(h, tbRects[TB_STOP], L"■ Stop", col::btn, col::text, hotTB == TB_STOP, fNorm);
+
+        double posSec, totSec;
+        if (timelinePlaying) { posSec = (double)playheadFrame / kRate; totSec = (double)doc.project().timelineLengthFrames() / kRate; }
+        else if (previewClipId >= 0) {
+            posSec = (double)previewCursor / kRate;
+            const Clip* c = doc.project().findClip(previewClipId);
+            totSec = c ? c->durationSec() : 0;
+        } else { posSec = (double)playheadFrame / kRate; totSec = (double)doc.project().timelineLengthFrames() / kRate; }
+        textOut(h, scaleLabRc, L"Scale", col::dim, fSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        drawSliderFrac(h, zoomRc, zoomToFrac());
+        textOut(h, mixLabRc, L"Mix volume", col::dim, fSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        drawSlider(h, mixVolRc, doc.project().mixGain);
+        textOut(h, mixPctRc, gainLabel(doc.project().mixGain),
+                doc.project().mixGain == 1.0f ? col::dim : col::text, fSmall,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        textOut(h, timeRc, fmtTime(posSec) + L"  /  " + fmtTime(totSec), col::text, fBig,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // A pending selection undo counts: the buttons are the same action as Ctrl+Z.
+        COLORREF uf = (doc.canUndo() || canSelUndo()) ? col::text : col::dim;
+        COLORREF rf = (doc.canRedo() || canSelRedo()) ? col::text : col::dim;
+        button(h, tbRects[TB_UNDO], L"↶ Undo", col::btn, uf, hotTB == TB_UNDO, fNorm);
+        button(h, tbRects[TB_REDO], L"↷ Redo", col::btn, rf, hotTB == TB_REDO, fNorm);
+        // While the project is behind its latest step, the History button carries how
+        // far back: an undone mute or volume changes nothing on screen.
+        int steps = 0, undone = 0;
+        doc.historyCounts(steps, undone);
+        const RECT& hr = tbRects[TB_HISTORY];
+        if (undone == 0) {
+            button(h, hr, L"≡ History", col::btn,
+                   steps == 0 ? col::dim : col::text, hotTB == TB_HISTORY, fNorm);
+        } else {
+            button(h, hr, L"", col::btn, col::text, hotTB == TB_HISTORY, fNorm);
+            const std::wstring badge = L"↶" + std::to_wstring(undone);
+            const int bw = std::max<int>(S(26), (int)badge.size() * S(8) + S(6));
+            RECT b = { hr.right - S(6) - bw, hr.top + S(6), hr.right - S(6), hr.bottom - S(6) };
+            roundFill(h, b, col::accentDk, col::accent, S(8));
+            textOut(h, b, badge, col::text, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RECT lr = { hr.left + S(6), hr.top, b.left - S(2), hr.bottom };
+            textOut(h, lr, L"≡ History", col::text, fNorm,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        clampScroll(); refresh();
     }
 
-    // Play / pause a clip preview. `useSel` asks for the selection-only audition;
-    // it is ignored when the clip has no selection. `ownRangeOnly` marks a control
-    // that speaks for one range only (the editor's button pair) as opposed to one
-    // that stands for whatever is playing (the card, the Space key).
-    //
-    // The decision itself lives in transport::decide so it can be tested headlessly;
-    // this is just the translation to and from the engine. Play/resume always
-    // starts at previewCursor, so clicking the waveform while paused or stopped
-    // moves where playback picks up.
+    void paintLibrary(HDC h) {
+        fill(h, rcLibrary, col::panel);
+        SaveDC(h); IntersectClipRect(h, rcLibrary.left, rcLibrary.top, rcLibrary.right, rcLibrary.bottom);
+
+        if (doc.project().library.empty()) {
+            RECT r = rcLibrary;
+            textOut(h, r, L"Click “+ Add Media” to load videos, sound and pictures,\n"
+                          L"or drop files on the app’s icon.\n"
+                          L"Drag a clip down onto a track to place it.",
+                    col::dim, fNorm, DT_CENTER | DT_VCENTER);
+        }
+
+        for (const auto& cl : cards) {
+            if (cl.card.bottom < rcLibrary.top || cl.card.top > rcLibrary.bottom) continue;
+            const Clip* c = doc.project().findClip(cl.clipId);
+            if (!c) continue;
+            bool selHere = (selClipId == cl.clipId);
+            bool dragThis = (mode == Mode::CardDrag && dragged && cl.clipId == dragClipId);
+            roundFill(h, cl.card, selHere ? col::cardSel : col::card,
+                      dragThis ? col::accent : col::cardEdge, S(8));
+
+            bool playingThis = (previewClipId == cl.clipId) && engine.isPlaying() && !timelinePlaying;
+            paintPlayIcon(h, cl.play, playingThis);
+            paintStopIcon(h, cl.stop, canStopClip(cl.clipId));
+            textOut(h, cl.name, c->name, col::text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            textOut(h, cl.del, L"✕", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            const int64_t nf = std::max<int64_t>(1, c->frames());
+            SaveDC(h); IntersectClipRect(h, cl.wave.left, cl.wave.top, cl.wave.right, cl.wave.bottom);
+            paintMedia(h, cl.wave, *c, 0, nf, col::wave);
+            const double perPx = (double)nf / std::max(1, (int)(cl.wave.right - cl.wave.left));
+            if (selectionCovers(cl.clipId)) paintSelection(h, cl.wave, 0, perPx, selStart, selEnd);
+            if (previewClipId == cl.clipId) {
+                const int cx = cl.wave.left + (int)(previewCursor / perPx);
+                drawVLine(h, cx, cl.wave.top, cl.wave.bottom, col::playhead);
+            }
+            // What is wrong with it, if anything, over the pictures.
+            const std::wstring why = clipProblem(*c);
+            if (!why.empty()) {
+                RECT m = { cl.wave.left + S(4), cl.wave.top + S(2), cl.wave.right - S(4), cl.wave.bottom - S(2) };
+                fill(h, m, col::film);
+                textOut(h, m, L"Missing or unreadable — right-click ▸ Locate…\n" + why, col::warn, fSmall,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+            } else if (clipLoading(*c)) {
+                RECT m = { cl.wave.left + S(4), cl.wave.top + S(2), cl.wave.right - S(4), cl.wave.top + S(18) };
+                textOut(h, m, L"Reading…", col::dim, fSmall, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            }
+            RestoreDC(h, -1);
+            if (hasSel() && selClipId == cl.clipId) {
+                button(h, cl.crop, L"Crop", col::accentDk, col::text,
+                       hotSelClip == cl.clipId && hotSelBtn == 1, fSmall);
+                button(h, cl.savesel, L"New clip", col::accentDk, col::text,
+                       hotSelClip == cl.clipId && hotSelBtn == 2, fSmall);
+            }
+            RECT dr = { cl.wave.left, cl.wave.bottom - S(15), cl.wave.right - S(3), cl.wave.bottom - S(2) };
+            textOut(h, dr, fmtTime(c->durationSec()), col::text, fSmall, DT_RIGHT | DT_BOTTOM | DT_SINGLELINE);
+
+            RECT spk = { cl.card.left + S(8), cl.vol.top - S(2), cl.vol.left - S(2), cl.vol.bottom + S(2) };
+            textOut(h, spk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            drawSlider(h, cl.vol, c->gain);
+            textOut(h, cl.volPct, gainLabel(c->gain), col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        // insertion caret while reordering a clip within the library
+        if (mode == Mode::CardDrag && dragged && !cards.empty()) {
+            POINT cp; GetCursorPos(&cp); ScreenToClient(hwnd, &cp);
+            if (PtInRect(&rcLibrary, cp)) {
+                RECT bar = libDropCaret(cp, libInsertIndex(cp));
+                fill(h, bar, col::accent);
+            }
+        }
+        RestoreDC(h, -1);
+    }
+
+    // One clip block on a lane: rounded body, name, pictures and waveform. Shared by
+    // the clips on a track and the ghosts showing where a drag will drop them.
+    void drawClipBlock(HDC h, const RECT& g, const Clip* c, COLORREF body, COLORREF edge) {
+        roundFill(h, g, body, edge, S(6));
+        RECT nm = { g.left + S(6), g.top + S(1), g.right - S(4), g.top + S(16) };
+        textOut(h, nm, c ? c->name : L"", col::text, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT media = { g.left + S(2), g.top + S(17), g.right - S(2), g.bottom - S(2) };
+        if (c && media.right > media.left && media.bottom > media.top) {
+            SaveDC(h); IntersectClipRect(h, media.left, media.top, media.right, media.bottom);
+            // No selection overlay here: on a track a highlighted band would read as
+            // "this is the part that plays", and a placement always plays its clip
+            // whole. The selection is an editing cursor in the library.
+            paintMedia(h, media, *c, 0, std::max<int64_t>(1, c->frames()), RGB(180, 210, 245));
+            RestoreDC(h, -1);
+        }
+    }
+
+    // A track header's toggle: lit while it is doing something (muted, hidden).
+    void toggle(HDC h, const RECT& r, const wchar_t* glyph, bool on, bool strike) {
+        roundFill(h, r, on ? col::warn : col::btn, col::cardEdge, S(4));
+        textOut(h, r, glyph, on ? col::bg : col::text, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (strike) {
+            HPEN pen = CreatePen(PS_SOLID, S(2), col::bg); HGDIOBJ op = SelectObject(h, pen);
+            MoveToEx(h, r.left + S(4), r.bottom - S(4), nullptr); LineTo(h, r.right - S(4), r.top + S(4));
+            SelectObject(h, op); DeleteObject(pen);
+        }
+    }
+
+    void paintTimeline(HDC h) {
+        fill(h, rcTimeline, col::bg);
+        RECT rr = { rcTimeline.left + trackHeaderW, rcTimeline.top, rcTimeline.right, rcTimeline.top + rulerH };
+        fill(h, rr, col::ruler);
+        RECT rlh = { rcTimeline.left, rcTimeline.top, rcTimeline.left + trackHeaderW, rcTimeline.top + rulerH };
+        fill(h, rlh, col::transport);
+        textOut(h, rlh, L"Tracks", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        paintRulerTicks(h, rr);
+        // The playhead's handle on the ruler, always: it is where Play All starts.
+        {
+            int px = frameToX(playheadFrame);
+            int laneLeft = rcTimeline.left + trackHeaderW;
+            if (px >= laneLeft && px <= rcTimeline.right) {
+                POINT tri[3] = { { px - S(5), rr.top }, { px + S(5), rr.top }, { px, rr.bottom } };
+                HBRUSH b = CreateSolidBrush(col::playhead); HPEN pen = CreatePen(PS_SOLID, 1, col::playhead);
+                HGDIOBJ ob = SelectObject(h, b), op = SelectObject(h, pen);
+                Polygon(h, tri, 3);
+                SelectObject(h, ob); SelectObject(h, op); DeleteObject(b); DeleteObject(pen);
+            }
+        }
+
+        SaveDC(h); IntersectClipRect(h, rcTimeline.left, rcTimeline.top + rulerH, rcTimeline.right, laneClipBottom());
+        const size_t nTracks = doc.project().tracks.size();
+        for (const auto& tl : trackLays) {
+            const Track* t = doc.project().findTrack(tl.trackId);
+            fill(h, tl.header, col::transport);
+            RECT edge = { tl.header.right - 1, tl.header.top, tl.header.right, tl.header.bottom };
+            fill(h, edge, col::cardEdge);
+            textOut(h, tl.nameRc, t ? t->name : L"", col::text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            toggle(h, tl.hideRc, L"\U0001F441", t && t->hidden, t && t->hidden);
+            toggle(h, tl.muteRc, L"\U0001F50A", t && t->muted, t && t->muted);
+            const float tg = t ? t->gain : 1.0f;
+            textOut(h, tl.volLab, L"Volume", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            textOut(h, tl.volLab, gainLabel(tg), tg == 1.0f ? col::dim : col::text, fSmall,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            RECT tspk = { tl.header.left + S(8), tl.volRc.top - S(3), tl.volRc.left - S(2), tl.volRc.bottom + S(3) };
+            textOut(h, tspk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            drawSlider(h, tl.volRc, tg);
+            if (nTracks > 1)
+                textOut(h, tl.delRc, L"✕", col::dim, fSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            fill(h, tl.lane, col::panel);
+            RECT laneln = { tl.lane.left, tl.lane.bottom - 1, tl.lane.right, tl.lane.bottom };
+            fill(h, laneln, col::bg);
+        }
+        // Lane space: clipped to the right of the fixed track-header column as well, so
+        // a clip starting before the scrolled-to time doesn't paint over the headers.
+        SaveDC(h);
+        IntersectClipRect(h, rcTimeline.left + trackHeaderW, rcTimeline.top + rulerH,
+                          rcTimeline.right, laneClipBottom());
+        for (const auto& pl : placed) {
+            if (pl.rc.right < rcTimeline.left + trackHeaderW || pl.rc.left > rcTimeline.right) continue;
+            const Clip* c = doc.project().findClip(pl.clipId);
+            const bool moving = dragCarries(pl.trackId, pl.index);
+            if (moving && dragged) { roundFill(h, pl.rc, col::panel, col::cardEdge, S(6)); continue; }
+            drawClipBlock(h, pl.rc, c, moving ? col::clipBlkSel : col::clipBlk, col::cardEdge);
+            const Track* t = doc.project().findTrack(pl.trackId);
+            if (t && (t->hidden || t->muted)) dim(h, pl.rc, 110);   // left out of what plays
+        }
+        // drag ghost when dropping a library clip
+        if (mode == Mode::CardDrag && dragged) {
+            POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
+            int tid; if (trackAtPoint(p, tid)) {
+                const Clip* c = doc.project().findClip(dragClipId);
+                if (c) {
+                    const int64_t start = dragSnapStart;
+                    for (auto& tl : trackLays) if (tl.trackId == tid) {
+                        int x0 = frameToX(start), x1 = frameToX(start + c->frames());
+                        RECT g = { x0, tl.lane.top + S(4), x1, tl.lane.bottom - S(4) };
+                        const Track* tk = doc.project().findTrack(tid);
+                        bool ok = tk && !tk->overlaps(start, c->frames());
+                        roundFill(h, g, ok ? col::accentDk : col::stop, col::text, S(6));
+                    }
+                }
+            }
+        }
+        // drag ghost when sliding a placed clip around (shows where it will land)
+        if (mode == Mode::ClipMove && dragged) {
+            POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
+            int tid = moveTrackId; if (!rippleDrag) trackAtPoint(p, tid);
+            const Track* home = doc.project().findTrack(moveTrackId);
+            if (home && moveIndex >= 0 && moveIndex < (int)home->clips.size()) {
+                const int64_t delta = dragSnapStart - home->clips[moveIndex].startFrame;
+                const int last = rippleDrag ? (int)home->clips.size() - 1 : moveIndex;
+                const int ignore = (tid == moveTrackId) ? moveIndex : -1;
+                const Track* tk = doc.project().findTrack(tid);
+                for (auto& tl : trackLays) if (tl.trackId == tid) {
+                    RECT grabbed{}; bool grabbedOk = true;
+                    for (int i = moveIndex; i <= last; ++i) {
+                        const PlacedClip& pc = home->clips[i];
+                        const int64_t start = pc.startFrame + delta;
+                        RECT g = { frameToX(start), tl.lane.top + S(4),
+                                   frameToX(start + pc.lengthFrames), tl.lane.bottom - S(4) };
+                        const bool ok = rippleDrag || (tk && !tk->overlaps(start, pc.lengthFrames, ignore));
+                        drawClipBlock(h, g, doc.project().findClip(pc.clipId),
+                                      ok ? col::clipBlkSel : col::stop, col::text);
+                        if (i == moveIndex) { grabbed = g; grabbedOk = ok; }
+                    }
+                    // Say what the gesture is doing: a ripple and a move look alike
+                    // until they land.
+                    const double sec = (double)delta / kRate;
+                    wchar_t buf[160];
+                    if (rippleDrag) {
+                        const double gap = (double)(home->gapBefore(moveIndex) + delta) / kRate;
+                        swprintf(buf, 160, L"ripple • gap %.2f s • carrying %d clip%s",
+                                 std::max(0.0, gap), last - moveIndex + 1,
+                                 (last - moveIndex + 1) == 1 ? L"" : L"s");
+                    } else if (!grabbedOk) {
+                        swprintf(buf, 160, tid == moveTrackId
+                                 ? L"won’t fit — the next clip is in the way"
+                                   L"   •   Shift: carry it and the rest along"
+                                 : L"won’t fit — there is already a clip here");
+                    } else {
+                        swprintf(buf, 160, L"move • %+.2f s%s", sec,
+                                 rippleShift ? L"" : L"   •   Shift: carry the later clips too");
+                    }
+                    RECT br = { grabbed.left + S(6), grabbed.bottom - S(17),
+                                std::max(grabbed.right, (LONG)(grabbed.left + S(520))) - S(4),
+                                grabbed.bottom - S(3) };
+                    fill(h, { br.left - S(2), br.top, std::min(br.right, (LONG)(br.left + S(420))), br.bottom }, col::bg);
+                    textOut(h, br, buf, col::text, fSmall, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+                }
+            }
+        }
+        {
+            int px = frameToX(playheadFrame);
+            if (px >= rcTimeline.left + trackHeaderW && px <= rcTimeline.right) {
+                HPEN pen = CreatePen(PS_SOLID, S(1), col::playhead); HGDIOBJ op = SelectObject(h, pen);
+                MoveToEx(h, px, rcTimeline.top + rulerH, nullptr); LineTo(h, px, laneClipBottom());
+                SelectObject(h, op); DeleteObject(pen);
+            }
+        }
+        RestoreDC(h, -1);   // out of lane space, back to the whole tracks pane
+        RestoreDC(h, -1);
+
+        {
+            RECT gutter, thumb;
+            if (tlVScrollGeom(gutter, thumb)) {
+                fill(h, gutter, col::panel);
+                roundFill(h, thumb, mode == Mode::TlVScroll ? col::accentDk : col::btn, col::cardEdge, S(4));
+            }
+            if (tlHScrollGeom(gutter, thumb)) {
+                fill(h, gutter, col::panel);
+                roundFill(h, thumb, mode == Mode::TlHScroll ? col::accentDk : col::btn, col::cardEdge, S(4));
+            }
+        }
+    }
+
+    // --------------------------------------------------------- actions
+    void addFiles() { addMediaPaths(dlg::openMediaFiles(hwnd)); }
+    // Add each file to the library as a clip, as Add Media does. A file is looked into
+    // here (what it holds, how long it is) but read in the background (MediaStore), so a
+    // long video appears at once and fills in. A file that won't open is named: several
+    // can arrive at once from a command line, and "unsupported" alone doesn't say which.
+    void addMediaPaths(const std::vector<std::wstring>& paths) {
+        std::wstring failed;
+        int added = 0;
+        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        for (const auto& p : paths) {
+            const media::Info in = media::probe(p);
+            if (!in.ok) {
+                failed += std::wstring(PathFindFileNameW(p.c_str())) + L": " + in.error + L"\n";
+                continue;
+            }
+            Source s;
+            s.path = p;
+            s.hasVideo = in.hasVideo; s.hasAudio = in.hasAudio; s.still = in.still;
+            s.width = in.width; s.height = in.height;
+            s.fpsNum = in.fpsNum; s.fpsDen = in.fpsDen;
+            s.frames = in.still ? 0 : tb::fromHns(in.durationHns);
+            fileStamp(p, s.fileTime, s.fileSize);
+            if (!in.still && s.frames <= 0) {
+                failed += std::wstring(PathFindFileNameW(p.c_str())) + L": it has no length.\n";
+                continue;
+            }
+            const int id = doc.addSource(s);
+            Segment seg; seg.sourceId = id; seg.srcStart = 0;
+            seg.length = in.still ? kStillDefaultFrames : s.frames;
+            std::wstring name = PathFindFileNameW(p.c_str());
+            const size_t dot = name.find_last_of(L'.'); if (dot != std::wstring::npos) name = name.substr(0, dot);
+            if (doc.addClip(name, { seg }, s.fileTime ? s.fileTime : nowStamp(), L"Add clip '" + name + L"'") >= 0) {
+                ++added;
+                if (const Source* so = doc.findSource(id)) store.request(*so);
+            }
+        }
+        SetCursor(old);
+        clampScroll(); refresh();
+        if (!failed.empty())
+            MessageBoxW(hwnd, failed.c_str(), added ? L"Some files could not be added" : L"Could not add",
+                        MB_ICONWARNING);
+    }
+    static uint64_t nowStamp() {
+        FILETIME ft{}; GetSystemTimeAsFileTime(&ft);
+        return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    }
+    // Make sure every file the project's clips use is being read -- after an open, an
+    // undo that brings a clip back, a file found again.
+    void requestMedia() {
+        for (const Clip& c : doc.project().library)
+            for (const Segment& s : c.segments)
+                if (!store.get(s.sourceId)) if (const Source* so = doc.findSource(s.sourceId)) store.request(*so);
+    }
+
+    // Play / pause a clip preview. `useSel` asks for the selection-only audition; it is
+    // ignored when the clip has no selection. `ownRangeOnly` marks a control that speaks
+    // for one range only (the editor's button pair) as opposed to one that stands for
+    // whatever is playing (the card, the Space key). The decision lives in
+    // transport::decide; this is the translation to and from the engine.
     void togglePreview(int clipId, bool useSel, bool ownRangeOnly = false) {
         transport::State st;
         st.clipId = previewClipId; st.isSel = previewIsSel;
         st.begin = previewBegin;   st.end = previewEnd;
         st.playing = engine.isPlaying(); st.paused = engine.isPaused();
-        st.seekPending = previewSeekPending; st.timeline = timelinePlaying;
+        // An edit since (afterEdit) leaves nothing armed to resume: play it afresh.
+        st.seekPending = previewSeekPending || !armedPreview || armedPreviewClipId != clipId;
+        st.timeline = timelinePlaying;
 
         transport::Press pr;
         pr.clipId = clipId;
@@ -1747,8 +1971,8 @@ struct App {
 
         transport::Plan plan = transport::decide(st, pr);
         switch (plan.act) {
-        case transport::Act::Pause:  engine.pause();  refresh(); return;
-        case transport::Act::Resume: syncPlaybackGains(); engine.resume(); refresh(); return;
+        case transport::Act::Pause:  engine.pause(); viewerJumped = true; refresh(); return;
+        case transport::Act::Resume: syncPlaybackGains(); engine.resume(); viewerJumped = true; refresh(); return;
         case transport::Act::Restart: break;
         }
         const int64_t from = plan.from == transport::From::Cursor   ? previewCursor
@@ -1758,34 +1982,48 @@ struct App {
     }
     // The library card's play button auditions the selection when there is one.
     void togglePlayClip(int clipId) { togglePreview(clipId, true); }
-    // Where a stopped clip's cursor rests: the start of its selection, if it has one --
-    // the card's play auditions the selection -- else the start of the clip.
+    // Where a stopped clip's cursor rests: the start of its selection, if it has one.
     int64_t clipHome(int clipId) const { return selectionCovers(clipId) ? selStart : 0; }
-    // Whether a clip's stop button has anything to do: the clip is playing, paused or
-    // has finished (the engine holds its preview), or its cursor is somewhere other
-    // than where a stop would put it. (A previewed clip is never the timeline's:
-    // playAll and the preview paths each clear the other.)
     bool canStopClip(int clipId) const {
-        return previewClipId == clipId && (engine.hasSource() || previewCursor != clipHome(clipId));
+        return previewClipId == clipId && ((engine.hasSource() && !timelinePlaying) || previewCursor != clipHome(clipId));
     }
     // A card's stop button: stop the clip and put its cursor back where the next play
-    // starts (clipHome). The clip stays the active one -- its cursor shows, and Space
-    // and its play button start it from there -- unlike the toolbar's Stop, which
-    // stops whatever is playing and leaves no clip active.
+    // starts (clipHome). The clip stays the active one.
     void stopClip(int clipId) {
         if (!canStopClip(clipId)) return;
         engine.stop();
         armedPreview.reset(); armedPreviewClipId = -1;
         previewIsSel = false; previewBegin = previewEnd = 0;
         previewCursor = clipHome(clipId);
-        previewSeekPending = true;   // the next play arms afresh, from the cursor
+        previewSeekPending = true;
+        viewerJumped = true;
         refresh();
     }
 
-    // (Re)arm a preview source for `clipId` and start it at `startFrame`.
+    // The sound of a clip as the engine plays it: its segments, at the clip's volume,
+    // faded at every edge so a cut doesn't click.
+    std::vector<TimelineSegment> segmentsFor(const std::vector<plan::AudioSpan>& spans) const {
+        std::vector<TimelineSegment> out;
+        out.reserve(spans.size());
+        for (const plan::AudioSpan& a : spans) {
+            TimelineSegment s;
+            const SourceMedia* m = mediaOf(a.sourceId);
+            s.buf = m ? m->audio : nullptr;   // not read yet: silent, but still counted
+            s.bufStart = a.srcAt;
+            s.timelineStart = a.start;
+            s.length = a.length;
+            s.gain = a.gain;
+            s.fadeIn = s.fadeOut = (int32_t)std::min<int64_t>(kRate / 500, a.length / 4);   // 2 ms
+            out.push_back(s);
+        }
+        return out;
+    }
+
+    // (Re)arm a preview of `clipId` and start it at `startFrame`: the selection [selStart,
+    // selEnd) when `useSel`, else the whole clip.
     void startPreview(int clipId, int64_t startFrame, bool useSel) {
         const Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer) return;
+        if (!c) return;
         const bool sel = useSel && hasSel() && selClipId == clipId;
         const int64_t begin = sel ? selStart : 0;
         const int64_t end   = sel ? selEnd   : c->frames();
@@ -1795,9 +2033,10 @@ struct App {
         previewClipId = clipId; previewIsSel = sel;
         previewBegin = begin; previewEnd = end;
         previewCursor = startFrame; previewSeekPending = false;
-        armedPreview = std::make_shared<BufferSource>(c->heard(), begin, end, c->gain);
+        armedPreview = std::make_shared<TimelineSource>(segmentsFor(plan::clipAudio(*c, doc.lookup(), c->gain)), end);
         armedPreviewClipId = clipId;
-        engine.play(armedPreview, startFrame - begin);
+        engine.play(armedPreview, startFrame);
+        viewerJumped = true;
         refresh();
     }
     void playSelection() { if (hasSel()) startPreview(selClipId, selStart, true); }
@@ -1808,99 +2047,99 @@ struct App {
         const Clip* c = doc.project().findClip(clipId);
         if (!c) return;
         frame = std::max<int64_t>(0, std::min(frame, c->frames()));
-        // The cursor moves to this clip, so whatever else the engine holds -- the
-        // timeline, or another clip's preview -- stops. Left going, it would drive this
-        // clip's cursor (onTimer reads the engine's position as the preview's) with
-        // audio that isn't this clip, and nothing would follow it any more: not the
-        // playhead, not a volume change.
         if (timelinePlaying || (engine.hasSource() && previewClipId != clipId)) stopAll();
-        // Stay inside a selection audition only while the target is still in range.
         const bool keepSel = previewIsSel && previewClipId == clipId && hasSel() &&
                              selClipId == clipId && frame >= selStart && frame < selEnd;
         const bool playing = !timelinePlaying && previewClipId == clipId && engine.isPlaying();
         timelinePlaying = false;
+        viewerJumped = true;
         if (playing) { startPreview(clipId, frame, keepSel); return; }
         previewClipId = clipId; previewIsSel = keepSel;
         previewCursor = frame; previewSeekPending = true;
         refresh();
     }
 
-    // True when the waveform selection belongs to `clipId` and spans something —
-    // i.e. a "(selection)" menu item may run on that clip. A selection left over
-    // on some *other* clip must never silently narrow an operation.
+    // True when the selection belongs to `clipId` and spans something -- i.e. a
+    // "(selection)" command may run on that clip. A selection left over on some
+    // *other* clip must never silently narrow an operation.
     bool selectionCovers(int clipId) const {
         return hasSel() && selClipId == clipId && selEnd > selStart;
     }
-
-    // "the selection in 'take 2' (0:12.30 – 0:18.00, 5.70 s)" — the "Applies to:"
-    // line of both effect dialogs, so the range chosen in the menu is restated
-    // where the settings are chosen.
+    // "the selection in 'take 2' (0:12.30 - 0:18.00, 5.70 s)".
     std::wstring selectionScopeLabel(int clipId) const {
         const Clip* c = doc.project().findClip(clipId);
         const std::wstring name = c ? c->name : L"clip";
-        const double rate = (c && c->buffer && c->buffer->sampleRate > 0) ? c->buffer->sampleRate : 48000.0;
-        const double t0 = selStart / rate, t1 = selEnd / rate;
+        const double t0 = (double)selStart / kRate, t1 = (double)selEnd / kRate;
         wchar_t d[160];
-        swprintf(d, 160, L" (%s \u2013 %s, %.2f s)", fmtTime(t0).c_str(), fmtTime(t1).c_str(), t1 - t0);
+        swprintf(d, 160, L" (%s – %s, %.2f s)", fmtTime(t0).c_str(), fmtTime(t1).c_str(), t1 - t0);
         return L"the selection in '" + name + L"'" + d;
     }
 
     void saveSelectionAsClip() {
         if (!hasSel()) return;
         const Clip* c = doc.project().findClip(selClipId);
-        if (!c || !c->buffer) return;
+        if (!c) return;
         std::wstring name = c->name + L" (clip)";
         if (!dlg::promptText(hwnd, L"New clip from selection", L"Clip name:", name)) return;
-        doc.addClipFromRange(selClipId, selStart, selEnd, name,
-                             L"New clip '" + name + L"' from selection");
+        doc.addClipFromRange(selClipId, selStart, selEnd, name, L"New clip '" + name + L"' from selection");
         clampScroll(); refresh();
     }
 
+    // Crop only trims the clip in the project (undoable). The file on disk is never
+    // touched -- to keep a cropped copy as a file, export it.
     void cropSelection() {
         if (!hasSel()) return;
-        Clip* c = doc.project().findClip(selClipId);
-        if (!c || !c->buffer) return;
-        int id = c->id; std::wstring nm = c->name;
-        auto slice = sliceBuffer(*c->buffer, selStart, selEnd);
-
-        // Crop only trims the clip in-editor (undoable). We never overwrite or
-        // delete the original file on disk — to keep a cropped copy, use
-        // "New clip from selection" or export.
-        doc.replaceClipBuffer(id, slice, L"Crop '" + nm + L"'");
-        selStart = 0; selEnd = 0; selClipId = -1;
-        refresh();
+        const Clip* c = doc.project().findClip(selClipId);
+        if (!c) return;
+        const int id = c->id; const std::wstring nm = c->name;
+        if (previewClipId == id) stopAll();
+        if (doc.setClipSegments(id, segs::slice(c->segments, selStart, selEnd), L"Crop '" + nm + L"'")) {
+            selStart = 0; selEnd = 0; selClipId = -1;
+            afterEdit();
+        }
     }
-
-    // "Crop to selection" keeps the selection and throws away the rest; these
-    // two are its opposite, and the manual counterpart to "Remove non-voice".
-    // The automatic detector can only remove what it can recognise, and some
-    // non-speech events (a creak, a swallow, a shuffle that rings) are harmonic
-    // and syllable-length -- indistinguishable from voice at any sensitivity.
-    // When the user can hear it but the detector can't, they select it and say
-    // so directly.
-    //
-    // `keepLength` silences the range in place, which is what you want between
-    // sentences: the pause stays the length it was, so nothing downstream in the
-    // timeline shifts. Otherwise the range is cut out and the gap closed.
-    void removeSelectedRange(int clipId, bool keepLength) {
+    // Cut the selection out of the clip and close the gap.
+    void deleteSelection(int clipId) {
         if (!selectionCovers(clipId)) return;
-        Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer) return;
-        const std::wstring nm = c->name;
-        auto edited = keepLength ? dsp::silenceRange(*c->buffer, selStart, selEnd)
-                                 : dsp::deleteRange(*c->buffer, selStart, selEnd);
-        if (!edited) {
-            MessageBoxW(hwnd, L"The selection is empty.", L"Edit selection", MB_ICONINFORMATION);
+        const Clip* c = doc.project().findClip(clipId);
+        if (!c) return;
+        if (selStart <= 0 && selEnd >= c->frames()) {
+            MessageBoxW(hwnd, L"That is the whole clip — to get rid of it, delete the clip.",
+                        L"Delete selection", MB_ICONINFORMATION);
             return;
         }
-        doc.replaceClipBuffer(clipId, edited,
-                              (keepLength ? L"Silence selection in '" : L"Delete selection from '") + nm + L"'");
-        // Silencing leaves the timeline intact, so the selection still points at
-        // the same audio and is worth keeping (the user can audition the result
-        // with "Play selection"). Deleting moves everything after the cut, so
-        // the old range no longer means anything.
-        if (!keepLength) { selStart = selEnd = 0; selClipId = -1; }
-        refresh();
+        const std::wstring nm = c->name;
+        if (previewClipId == clipId) stopAll();
+        if (doc.setClipSegments(clipId, segs::cut(c->segments, selStart, selEnd), L"Delete selection from '" + nm + L"'")) {
+            selStart = selEnd = 0; selClipId = -1;   // what follows the cut has moved
+            afterEdit();
+        }
+    }
+    // Whether the selection's sound is already muted all the way through.
+    bool selectionAllMuted(int clipId) const {
+        if (!selectionCovers(clipId)) return false;
+        const Clip* c = doc.project().findClip(clipId);
+        if (!c) return false;
+        for (const Segment& s : segs::slice(c->segments, selStart, selEnd)) if (!s.muted) return false;
+        return true;
+    }
+    // Silence the selection's sound, or bring it back, keeping its length and its
+    // pictures: what to do with a cough, a bump, a word that mustn't be heard.
+    void muteSelection(int clipId, bool mute) {
+        if (!selectionCovers(clipId)) return;
+        const Clip* c = doc.project().findClip(clipId);
+        if (!c) return;
+        const std::wstring nm = c->name;
+        if (doc.setClipSegments(clipId, segs::setMuted(c->segments, selStart, selEnd, mute),
+                                (mute ? L"Mute sound in selection of '" : L"Unmute sound in selection of '") + nm + L"'"))
+            afterEdit();
+    }
+    // After an edit of a clip's segments: what plays has changed.
+    void afterEdit() {
+        armedPreview.reset(); armedPreviewClipId = -1; previewSeekPending = true;
+        validateSelection();
+        viewerJumped = true;
+        clampScroll(); refresh();
     }
 
     void renameClip(int id) {
@@ -1910,747 +2149,84 @@ struct App {
         if (dlg::promptText(hwnd, L"Rename clip", L"Clip name:", name)) { doc.renameClip(id, name); refresh(); }
     }
 
-    // Run the voice cleaner over one clip.
-    void voiceCleanClip(int clipId) {
+    // A still picture lasts as long as its clip says: type that in.
+    bool isStillClip(const Clip& c) const {
+        if (c.segments.size() != 1) return false;
+        const Source* so = sourceOf(c.segments[0].sourceId);
+        return so && so->still;
+    }
+    void editStillLength(int clipId) {
+        std::wstring shown;
+        {
+            const Clip* c = doc.project().findClip(clipId);
+            if (!c || !isStillClip(*c)) return;
+            wchar_t b[32]; swprintf(b, 32, L"%.2f", c->durationSec()); shown = b;
+        }
+        std::wstring s = shown;
+        if (!dlg::promptText(hwnd, L"Picture length", L"Seconds the picture shows for:", s) || s == shown) return;
+        wchar_t* end = nullptr;
+        const double secs = wcstod(s.c_str(), &end);
+        if (end == s.c_str() || !(secs > 0.0) || secs > 24 * 3600.0) {
+            MessageBoxW(hwnd, L"Enter a length in seconds, e.g. 4.5", L"Picture length", MB_ICONINFORMATION);
+            return;
+        }
         const Clip* c = doc.project().findClip(clipId);
         if (!c) return;
-        voiceCleanClips({ clipId }, L"'" + c->name + L"'", false);
+        Segment seg = c->segments[0];
+        seg.length = std::max<int64_t>(1, snapTimeline((int64_t)(secs * kRate + 0.5)));
+        const std::wstring nm = c->name;
+        if (previewClipId == clipId) stopAll();
+        if (doc.setClipSegments(clipId, { seg }, L"Set the length of '" + nm + L"' to " + s + L" s")) afterEdit();
     }
-    // ...or over just the waveform selection inside it.
-    void voiceCleanClipSelection(int clipId) {
-        if (!selectionCovers(clipId)) return;
-        voiceCleanClips({ clipId }, selectionScopeLabel(clipId), true);
+
+    // The sources a clip uses that can't be read.
+    std::vector<int> missingSources(const Clip& c) const {
+        std::vector<int> out;
+        for (const Segment& s : c.segments) {
+            const SourceMedia* m = mediaOf(s.sourceId);
+            if (m && m->state == SourceMedia::State::Failed &&
+                std::find(out.begin(), out.end(), s.sourceId) == out.end())
+                out.push_back(s.sourceId);
+        }
+        return out;
     }
-    // Voice-clean every clip in the library (whole project).
-    void voiceCleanAllClips() {
+    // Find a file that has moved: pick it, and every clip using it uses the new one.
+    void locateSources(int clipId) {
         std::vector<int> ids;
-        for (auto& c : doc.project().library) ids.push_back(c.id);
-        voiceCleanClips(ids, L"all clips", false);
-    }
-    // Voice-clean the (library) clips referenced by everything placed on a track.
-    void voiceCleanTrack(int trackId) {
-        const Track* t = doc.project().findTrack(trackId);
-        if (!t) return;
-        std::vector<int> ids;
-        for (auto& pc : t->clips) ids.push_back(pc.clipId);
-        voiceCleanClips(ids, L"track '" + t->name + L"'", false);
-    }
-    // Show the cleaner options once, then denoise the given clips as a single
-    // undo step. Duplicate / empty clips are skipped. `selectionOnly` (only ever
-    // set for a single-clip scope that the selection covers) keeps just the
-    // selected range of the result.
-    void voiceCleanClips(const std::vector<int>& ids, const std::wstring& scopeLabel,
-                         bool selectionOnly) {
-        std::vector<int> targets;
+        {
+            const Clip* c = doc.project().findClip(clipId);
+            if (!c) return;
+            ids = missingSources(*c);
+        }
         for (int id : ids) {
-            bool dup = false;
-            for (int t : targets) if (t == id) { dup = true; break; }
-            if (dup) continue;
-            const Clip* c = doc.project().findClip(id);
-            if (c && c->buffer && c->buffer->frames() > 0) targets.push_back(id);
-        }
-        if (targets.empty()) {
-            MessageBoxW(hwnd, L"No audio to clean here.", L"Voice cleaner", MB_ICONINFORMATION);
-            return;
-        }
-        // The current waveform selection (on any clip) doubles as the noise
-        // sample for the Audacity-style profile algorithm's Get Noise Profile.
-        AudioBufferPtr noiseSel;
-        const bool selOnly = selectionOnly && targets.size() == 1 && selectionCovers(targets[0]);
-        std::wstring scope = scopeLabel;
-        if (targets.size() > 1) scope += L" (" + std::to_wstring(targets.size()) + L" clips)";
-        dlg::VoiceCleanerContext ctx;
-        ctx.opts = &nrOpts;
-        ctx.profile = &noiseProfile;
-        ctx.profileDesc = &noiseProfileDesc;
-        ctx.scopeLabel = scope;
-        if (hasSel()) {
-            const Clip* sc = doc.project().findClip(selClipId);
-            if (sc && sc->buffer) {
-                noiseSel = sliceBuffer(*sc->buffer, selStart, selEnd);
-                ctx.noiseSelection = noiseSel.get();
-                ctx.selectionDesc = L"'" + sc->name + L"'";
+            const Source* so = doc.findSource(id);
+            if (!so) continue;
+            const std::wstring was = so->path;
+            MessageBoxW(hwnd, (L"Where is “" + std::wstring(PathFindFileNameW(was.c_str())) +
+                               L"” now?\n\nIt was at:\n" + was).c_str(), L"Locate media", MB_ICONINFORMATION);
+            const std::vector<std::wstring> picked = dlg::openMediaFiles(hwnd);
+            if (picked.empty()) return;
+            const media::Info in = media::probe(picked[0]);
+            if (!in.ok) {
+                MessageBoxW(hwnd, (picked[0] + L":\n" + in.error).c_str(), L"Locate media", MB_ICONWARNING);
+                continue;
             }
-        }
-        bool okDlg = dlg::voiceCleaner(hwnd, ctx);
-        if (ctx.captured) rememberCapture(noiseProfile, noiseProfileDesc);
-        if (!okDlg) return;
-        dsp::NROptions opts = nrOpts;             // nrOpts persists for the session
-        opts.noiseProfile = &noiseProfile;        // bind profile only for this call
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        std::vector<std::pair<int, AudioBufferPtr>> updates;
-        int failed = 0;
-        for (int id : targets) {
-            const Clip* c = doc.project().findClip(id);
-            if (!c || !c->buffer) continue;
-            auto cleaned = dsp::denoise(*c->buffer, opts);
-            // "Only the selection": the whole clip is analysed and cleaned (so the
-            // noise estimate still sees the quiet gaps), then only the selected
-            // range of that result is kept.
-            if (cleaned && selOnly)
-                cleaned = dsp::blendProcessedRange(*c->buffer, *cleaned, selStart, selEnd);
-            if (cleaned) updates.push_back({ id, cleaned });
-            else ++failed;
-        }
-        SetCursor(old);
-        if (updates.empty()) {
-            MessageBoxW(hwnd, L"Voice cleaner failed.", L"Voice cleaner", MB_ICONWARNING);
-            return;
-        }
-        stopAll();   // buffers are changing under any active playback
-        // scopeLabel already says whether this was a clip or a selection within one.
-        std::wstring desc = targets.size() == 1
-            ? L"Voice cleaner on " + scopeLabel
-            : L"Voice cleaner (" + scopeLabel + L", " + std::to_wstring(updates.size()) + L" clips)";
-        doc.replaceClipBuffers(updates, desc);
-        refresh();
-        if (failed)
-            MessageBoxW(hwnd, L"Some clips could not be cleaned.", L"Voice cleaner", MB_ICONWARNING);
-    }
-
-    // ---- Remove non-voice (voice isolation) ----
-    void removeNonVoiceClip(int clipId) {
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c) return;
-        removeNonVoiceClips({ clipId }, L"'" + c->name + L"'", false);
-    }
-    // ...or over just the waveform selection inside it.
-    void removeNonVoiceClipSelection(int clipId) {
-        if (!selectionCovers(clipId)) return;
-        removeNonVoiceClips({ clipId }, selectionScopeLabel(clipId), true);
-    }
-    void removeNonVoiceAllClips() {
-        std::vector<int> ids;
-        for (auto& c : doc.project().library) ids.push_back(c.id);
-        removeNonVoiceClips(ids, L"all clips", false);
-    }
-    void removeNonVoiceTrack(int trackId) {
-        const Track* t = doc.project().findTrack(trackId);
-        if (!t) return;
-        std::vector<int> ids;
-        for (auto& pc : t->clips) ids.push_back(pc.clipId);
-        removeNonVoiceClips(ids, L"track '" + t->name + L"'", false);
-    }
-    // Show the isolation options once, then process the given clips as a single
-    // undo step. Duplicate / empty clips are skipped. `selectionOnly` (only ever
-    // set for a single-clip scope that the selection covers) keeps just the
-    // selected range of the result.
-    void removeNonVoiceClips(const std::vector<int>& ids, const std::wstring& scopeLabel,
-                             bool selectionOnly) {
-        std::vector<int> targets;
-        for (int id : ids) {
-            bool dup = false;
-            for (int t : targets) if (t == id) { dup = true; break; }
-            if (dup) continue;
-            const Clip* c = doc.project().findClip(id);
-            if (c && c->buffer && c->buffer->frames() > 0) targets.push_back(id);
-        }
-        if (targets.empty()) {
-            MessageBoxW(hwnd, L"No audio to process here.", L"Remove non-voice", MB_ICONINFORMATION);
-            return;
-        }
-        const bool selOnly = selectionOnly && targets.size() == 1 && selectionCovers(targets[0]);
-        std::wstring scope = scopeLabel;
-        if (targets.size() > 1) scope += L" (" + std::to_wstring(targets.size()) + L" clips)";
-        dlg::VoiceIsolateContext ctx;
-        ctx.opts = &viOpts;
-        ctx.scopeLabel = scope;
-        if (!dlg::voiceIsolate(hwnd, ctx)) return;
-
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        std::vector<std::pair<int, AudioBufferPtr>> updates;
-        double removedSec = 0.0; int segments = 0;
-        for (int id : targets) {
-            const Clip* c = doc.project().findClip(id);
-            if (!c || !c->buffer) continue;
-            dsp::VoiceIsolateStats st;
-            // "Only the selection": voice detection still runs over the whole clip
-            // (it needs the surrounding context), but only the selected range of
-            // the result is kept — and only that range is counted in the stats.
-            auto processed = selOnly
-                ? dsp::isolateVoice(*c->buffer, viOpts, &st, selStart, selEnd)
-                : dsp::isolateVoice(*c->buffer, viOpts, &st);
-            if (processed && selOnly)
-                processed = dsp::blendProcessedRange(*c->buffer, *processed, selStart, selEnd);
-            if (!processed) continue;
-            removedSec += st.removedSeconds;
-            segments += st.segments;
-            updates.push_back({ id, processed });
-        }
-        SetCursor(old);
-        if (updates.empty()) {
-            MessageBoxW(hwnd, L"Nothing could be processed.", L"Remove non-voice", MB_ICONWARNING);
-            return;
-        }
-        stopAll();   // buffers are changing under any active playback
-        // scopeLabel already says whether this was a clip or a selection within one.
-        std::wstring desc = (viOpts.residue ? L"Preview removed non-voice in "
-                                            : L"Remove non-voice from ") + scopeLabel;
-        doc.replaceClipBuffers(updates, desc);
-        refresh();
-        // The counts cover only what was actually changed, so say which that was.
-        const wchar_t* where = selOnly ? L" (within the selection)" : L"";
-        wchar_t msg[320];
-        swprintf(msg, 320,
-                 viOpts.residue
-                     ? L"Kept only the non-voice material: %.1f s across %d voice segment(s)%s.\n\n"
-                       L"Undo (Ctrl+Z) to go back."
-                     : L"Silenced %.1f s of non-voice, keeping %d voice segment(s)%s.\n\n"
-                       L"Undo (Ctrl+Z) to go back.",
-                 removedSec, segments, where);
-        MessageBoxW(hwnd, msg, L"Remove non-voice", MB_ICONINFORMATION);
-    }
-
-    // ---- Matching clips to each other: volume and timbre ----
-    // Both run the same way (see match.h). The menu picks which clips -- a set made
-    // alike, or one clip made like the rest -- and the dialog picks what they are
-    // matched to: the average, or one clip set as the standard. Each matched clip
-    // then gets one setting for its whole length (a volume, or one EQ curve), and
-    // the lot is a single undo step.
-
-    // The dialog's reference list: the pool by name, with the remembered standard
-    // preselected when it is one of them.
-    dlg::MatchReference matchReferenceFor(const match::ClipSet& s) const {
-        dlg::MatchReference r;
-        r.averageLabel = s.single() ? L"The average of " + s.others : L"The average of them all";
-        const std::vector<int> pool = s.poolIndices();
-        const int pre = s.referenceFor(matchRefClipId);
-        for (int k = 0; k < (int)pool.size(); ++k) {
-            r.clipNames.push_back(s.names[pool[k]]);
-            r.clipIds.push_back(s.ids[pool[k]]);
-            if (pool[k] == pre) r.choice = k;
-        }
-        return r;
-    }
-
-    // A match that takes its clips from tracks offers them as a tick-list in its
-    // dialog, so a music track can be left out of "all tracks" or a clip matched to
-    // two tracks' worth of takes. `subject` is the clip matched to the rest (-1: a
-    // set); `trackIds` are ticked to begin with. Library-wide matches have none.
-    struct TrackPick {
-        bool on = false; int subject = -1; std::vector<int> trackIds;
-        TrackPick() = default;
-        explicit TrackPick(std::vector<int> ids, int subj = -1)
-            : on(true), subject(subj), trackIds(std::move(ids)) {}
-    };
-    std::vector<int> allTrackIds() const {
-        std::vector<int> v;
-        for (const Track& t : doc.project().tracks) v.push_back(t.id);
-        return v;
-    }
-    // The dialog's tick-list for `pick`, with a rebuild that keeps `*cur` -- the set
-    // the dialog's choices refer to, and the one that is matched on Apply -- in step
-    // with the ticks.
-    dlg::MatchTracks trackPicker(const TrackPick& pick, std::shared_ptr<match::ClipSet> cur) {
-        dlg::MatchTracks mt;
-        if (!pick.on) return mt;
-        std::vector<int> ids;   // the listed tracks, parallel to mt.labels
-        for (const Track& t : doc.project().tracks) {
-            // Counted the way the match counts: distinct clips that have audio.
-            const int n = match::trackSet(doc.project(), t.id).size();
-            if (n == 0) continue;   // nothing to take from it
-            ids.push_back(t.id);
-            mt.labels.push_back(t.name + L" (" + clipCount(n) + L")");
-            mt.ticked.push_back(std::find(pick.trackIds.begin(), pick.trackIds.end(), t.id)
-                                != pick.trackIds.end() ? 1 : 0);
-        }
-        mt.rebuild = [this, pick, ids, cur](const std::vector<uint8_t>& ticked,
-                                            dlg::MatchReference& ref, std::wstring& scope) {
-            std::vector<int> chosen;
-            for (size_t i = 0; i < ids.size() && i < ticked.size(); ++i)
-                if (ticked[i]) chosen.push_back(ids[i]);
-            *cur = pick.subject >= 0 ? match::clipToTracks(doc.project(), pick.subject, chosen)
-                                     : match::tracksSet(doc.project(), chosen);
-            ref = matchReferenceFor(*cur);
-            scope = scopeText(*cur, chosen.empty());
-            return cur->usable();
-        };
-        mt.usable = cur->usable();
-        return mt;
-    }
-    // The dialog's "Applies to:" text. When there is nothing to match, the reason
-    // comes first, since a long label is cut at its end.
-    static std::wstring scopeText(const match::ClipSet& s, bool noTracks) {
-        if (noTracks) return L"nothing \u2014 no tracks are ticked";
-        return s.usable() ? s.label : L"not enough clips to match yet \u2014 " + s.label;
-    }
-    // Back from the dialog: the chosen set index (-1 = the average), remembered.
-    int takeReference(const match::ClipSet& s, const dlg::MatchReference& r) {
-        const std::vector<int> pool = s.poolIndices();
-        const int ref = (r.choice >= 0 && r.choice < (int)pool.size()) ? pool[r.choice] : -1;
-        matchRefClipId = ref >= 0 ? s.ids[ref] : -1;
-        return ref;
-    }
-    // What the clips were matched to, for the undo step and the summary:
-    // "their average", "the average of the other 7 clips on 'Voice'", "'take 2'".
-    static std::wstring matchTargetText(const match::ClipSet& s, int ref) {
-        if (ref >= 0) return L"'" + s.names[ref] + L"'";
-        return s.single() ? L"the average of " + s.others : std::wstring(L"their average");
-    }
-    static std::wstring db1(double v) {
-        wchar_t b[32]; swprintf(b, 32, L"%.1f", v); return b;
-    }
-    static std::wstring signedDb(double v) {
-        wchar_t b[32]; swprintf(b, 32, L"%+.1f dB", v); return b;
-    }
-    static std::wstring clipCount(int n) {
-        return std::to_wstring(n) + (n == 1 ? L" clip" : L" clips");
-    }
-
-    // Why a volume match couldn't be made. Names the clip that is actually the
-    // problem: blaming the one being matched when it is the others that are silent
-    // sends the user to fix the wrong thing.
-    std::wstring volumeFailure(const match::ClipSet& s, const match::VolumeResult& r, int ref) const {
-        const int subject = s.single() ? s.firstChanged() : -1;
-        const wchar_t* silent = L" \u2014 it is silent, or its volume is all the way down.";
-        switch (r.failure) {
-        case match::Failure::Subject:
-            if (subject < 0) return L"There is nothing to match.";
-            return L"'" + s.names[subject] + L"' has no speech to measure" + silent;
-        case match::Failure::Reference:
-            return L"'" + s.names[ref] + L"' has no speech to measure" + silent;
-        case match::Failure::Pool:
-            return std::wstring(subject >= 0 ? L"None of the other clips" : L"None of these clips")
-                 + L" has any speech to measure \u2014 they are silent, or their volumes are "
-                   L"all the way down.";
-        default: {   // Alone
-            int only = -1;
-            for (int i = 0; i < s.size(); ++i) if (r.measured[i]) only = i;
-            return (only >= 0 ? L"Only '" + s.names[only] + L"'" : std::wstring(L"Only one clip"))
-                 + L" has any speech to measure; the others are silent or turned all the way "
-                   L"down, so there is nothing to match it to.";
-        }
-        }
-    }
-
-    // What a volume match did, for its summary box (and the volume half of a
-    // timbre-and-volume match). `changed`: whether any volume moved.
-    std::wstring volumeSummary(const match::ClipSet& s, const match::VolumeResult& r, int ref,
-                               bool changed, const std::wstring& target) const {
-        const int subject = s.single() ? s.firstChanged() : -1;
-        std::wstring msg;
-        if (subject >= 0) {
-            const std::wstring who = L"'" + s.names[subject] + L"'";
-            const double moved = 20.0 * std::log10(r.newGain[subject] / r.oldGain[subject]);
-            if (changed)
-                msg = L"Turned " + who + (moved >= 0 ? L" up " : L" down ")
-                    + db1(std::fabs(moved)) + L" dB to match " + target + L".";
-            // Held at a limit, possibly one it was already sitting at from an earlier
-            // match -- in which case nothing moved, but "it already matches" would be
-            // false.
-            if (!r.held.empty())
-                msg += (changed ? L" That is as far as a clip's volume goes, so it is still "
-                                : who + L" is already as far as a clip's volume goes, and still ")
-                     + db1(r.after.db) + L" dB "
-                     + (r.newGain[subject] >= match::kMaxMatchGain ? L"quieter" : L"louder")
-                     + L" than " + target + L".";
-            else if (!changed)
-                msg = who + L" already matches " + target + L".";
-        } else {
-            int matched = 0;
-            for (int i = 0; i < s.size(); ++i)
-                if (s.change[i] && r.measured[i] && i != ref) ++matched;
-            // As above: nothing moving means "already matched" only if nothing is
-            // being held back from matching by a volume limit.
-            msg = changed ? L"Matched the volume of " + clipCount(matched) + L" to " + target + L"."
-                : r.held.empty() ? L"These clips already match " + target
-                                   + L" \u2014 no volume needed to change."
-                : L"No volume changed: the clips that still differ from " + target
-                  + L" are already as far as a clip's volume goes.";
-            if (ref >= 0 && changed) msg += L" '" + s.names[ref] + L"' itself was left as it is.";
-            // How far apart they were and are -- the worst pair, named, so it can be
-            // checked by ear.
-            if (r.before.valid() && changed) {
-                msg += L"\n\nBefore, the loudest and quietest were '" + s.names[r.before.a]
-                     + L"' and '" + s.names[r.before.b] + L"', " + db1(r.before.db) + L" dB apart. ";
-                msg += !r.after.valid() || r.after.db < 0.05
-                     ? std::wstring(L"Now their speech all measures the same.")
-                     : L"Now the furthest apart are '" + s.names[r.after.a] + L"' and '"
-                       + s.names[r.after.b] + L"', " + db1(r.after.db) + L" dB.";
-            }
-            if (r.biggest >= 0 && r.changed > 1)
-                msg += L"\n\nThe biggest change was to '" + s.names[r.biggest] + L"': "
-                     + signedDb(r.biggestDb) + L".";
-        }
-        // A clip that needed more than a volume can give is usually not like the
-        // others in some other way too, which is worth a look before trusting it.
-        if (!r.held.empty() && subject < 0) {
-            const int n = (int)r.held.size();
-            msg += L"\n\n'" + s.names[r.held[0]] + L"'"
-                 + (n > 1 ? L" and " + std::to_wstring(n - 1) + (n == 2 ? L" other" : L" others")
-                          : std::wstring())
-                 + L" needed more of a change than a clip's volume allows (it goes from \u221226 to "
-                   L"+24 dB), so " + (n > 1 ? L"they stop" : L"it stops") + L" short. A clip that far "
-                   L"out is usually different in some other way too \u2014 check it belongs with "
-                   L"the rest.";
-        }
-        // Playback and export clamp at full scale, so a match that pushes a peak over
-        // it distorts with nothing on screen to say so.
-        if (!r.overFullScale.empty()) {
-            const int n = (int)r.overFullScale.size();
-            const match::OverFullScale& w = r.overFullScale[0];
-            msg += L"\n\n'" + s.names[w.index] + L"' now peaks " + db1(w.db)
-                 + L" dB above full scale"
-                 + (n > 1 ? L" (and " + std::to_wstring(n - 1) + L" more clip"
-                              + (n == 2 ? L" goes" : L"s go") + L" over too)" : std::wstring())
-                 + (w.inMix ? L", so it will distort when played and in the exported mix."
-                            : L", so it will distort when played on its card or exported on its own.")
-                 + L" Match to a quieter clip instead, or turn "
-                 + (w.inMix ? L"the track or the mix volume" : L"the clip") + L" down.";
-        }
-        // Track volume applies on top, and this only sets clip volumes.
-        if (!r.trackGains.empty()) {
-            msg += L"\n\nThese clips are on tracks set to different volumes (";
-            for (size_t k = 0; k < r.trackGains.size() && k < 4; ++k)
-                msg += (k ? L", '" : L"'") + r.trackGains[k].first + L"' "
-                     + gainLabel(r.trackGains[k].second);
-            if (r.trackGains.size() > 4) msg += L", \u2026";
-            msg += L"). Track volume applies on top of clip volume, so in the mix they will "
-                   L"still differ by that.";
-        }
-        if (r.unmeasured)
-            msg += L"\n\nLeft out " + std::to_wstring(r.unmeasured)
-                 + (r.unmeasured == 1 ? L" clip that is" : L" clips that are")
-                 + L" silent or turned all the way down.";
-        return msg;
-    }
-
-    void matchVolumeClips(const match::ClipSet& initial, const TrackPick& pick = {}) {
-        // With a tick-list the dialog can still make something of it; without one,
-        // there is nothing to offer.
-        if (!initial.usable() && !pick.on) {
-            MessageBoxW(hwnd,
-                L"Matching volume needs at least two clips with audio \u2014 it makes them as "
-                L"loud as each other, so there has to be something to match.",
-                L"Match volume", MB_ICONINFORMATION);
-            return;
-        }
-        auto cur = std::make_shared<match::ClipSet>(initial);
-        dlg::VolumeMatchContext ctx;
-        ctx.ref = matchReferenceFor(initial);
-        ctx.scopeLabel = scopeText(initial, false);
-        ctx.tracks = trackPicker(pick, cur);
-        if (!dlg::volumeMatch(hwnd, ctx)) return;
-        const match::ClipSet& s = *cur;   // as the dialog's tick-list left it
-        if (!s.usable()) return;
-        const int ref = takeReference(s, ctx.ref);
-
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        const match::VolumeResult r = match::matchVolume(doc.project(), s, ref);
-        SetCursor(old);
-        if (!r.ok()) {
-            MessageBoxW(hwnd, volumeFailure(s, r, ref).c_str(), L"Match volume", MB_ICONWARNING);
-            return;
-        }
-        const std::wstring target = matchTargetText(s, ref);
-        const bool changed = doc.setClipGains(r.gains, L"Match volume of " + s.what + L" to " + target);
-        refresh();
-        std::wstring msg = volumeSummary(s, r, ref, changed, target);
-        if (changed) msg += L"\n\nUndo (Ctrl+Z) to go back.";
-        MessageBoxW(hwnd, msg.c_str(), L"Match volume", MB_ICONINFORMATION);
-    }
-
-    // Why a timbre match couldn't be made -- the clip that is actually the problem,
-    // and the actual reason: "the clips are too short" is misleading when the rest
-    // are fine, and "too short" is wrong when the clip is at another sample rate.
-    std::wstring timbreFailure(const match::ClipSet& s, const match::TimbreResult& r, int ref) const {
-        const int subject = s.single() ? s.firstChanged() : -1;
-        const wchar_t* tooShort = L" \u2014 it is too short (under about 0.05 s) or silent.";
-        switch (r.failure) {
-        case match::Failure::Subject:
-            if (subject < 0) return L"There is nothing to match.";
-            return L"Couldn't measure the tone colour of '" + s.names[subject] + L"'" + tooShort;
-        case match::Failure::Reference:
-            return r.otherRate[ref]
-                ? L"'" + s.names[ref] + L"' is at a different sample rate from the clips "
-                  L"being matched, so their spectra can't be compared."
-                : L"Couldn't measure the tone colour of '" + s.names[ref] + L"'" + tooShort;
-        case match::Failure::Pool:
-            return std::wstring(L"Couldn't measure a tone colour to match to \u2014 ")
-                 + (subject >= 0 ? L"the other clips" : L"the clips")
-                 + L" are too short (under about 0.05 s), silent, or at a different sample rate.";
-        case match::Failure::Alone: {
-            int only = -1;
-            for (int i = 0; i < s.size(); ++i) if (r.measured[i]) only = i;
-            return (only >= 0 ? L"Only '" + s.names[only] + L"'" : std::wstring(L"Only one clip"))
-                 + L" could be measured \u2014 the others are too short, silent, or at a "
-                   L"different sample rate \u2014 so there is nothing to match it to.";
-        }
-        default:
-            return L"Nothing could be matched.";
-        }
-    }
-
-    // What a timbre match did, for its summary box.
-    std::wstring timbreSummary(const match::ClipSet& s, const match::TimbreResult& r, int ref,
-                               const std::wstring& target) const {
-        const int subject = s.single() ? s.firstChanged() : -1;
-        wchar_t whereBuf[64];
-        swprintf(whereBuf, 64, r.worstHz >= 1000.0 ? L" (at %.1f kHz)" : L" (at %.0f Hz)",
-                 r.worstHz >= 1000.0 ? r.worstHz / 1000.0 : r.worstHz);
-        // Naming the clip matters most when there are a lot of them: across two dozen
-        // takes the figure is set by a single outlier, and "which one" is the only
-        // question the user can actually act on.
-        const std::wstring worstWho = (subject < 0 && r.worstClip >= 0)
-                                    ? L", to '" + s.names[r.worstClip] + L"'" : std::wstring();
-        std::wstring msg = (subject >= 0 ? L"Matched the tone of '" + s.names[subject] + L"'"
-                                         : L"Matched the tone of " + clipCount((int)r.updates.size()))
-                         + L" to " + target + L".";
-        if (ref >= 0 && subject < 0) msg += L" '" + s.names[ref] + L"' itself was left as it is.";
-        msg += L"\n\nThe largest correction applied was "
-             + std::to_wstring((int)(r.worstDb + 0.5)) + L" dB" + whereBuf + worstWho;
-        // The clamp having bitten means the clips genuinely are far apart, and a
-        // partial match is the honest result -- but the user should know the effect
-        // stopped short rather than wonder why they still differ. 24 dB is the
-        // ceiling the effect allows, so say that rather than send them back to a
-        // field that cannot go any higher.
-        if (r.worstDb >= tmOpts.maxCorrectionDb - 0.01)
-            msg += tmOpts.maxCorrectionDb >= 23.99f
-                 ? L" \u2014 the most this effect will apply. A clip needing that much is "
-                   L"not just differently EQ'd; check whether it belongs with the others"
-                 : L", which is the limit you set \u2014 raise \u201CMaximum change\u201D "
-                   L"to move them closer";
-        msg += L".";
-
-        // How close they actually ended up, which is the question the user is really
-        // asking. Both ends are named so the number can be checked by ear.
-        if (r.before.valid() && r.after.valid()) {
-            if (subject >= 0)
-                msg += L"\n\nIn tone, '" + s.names[subject] + L"' was " + db1(r.before.db)
-                     + L" dB from " + target + L"; afterwards, " + db1(r.after.db) + L" dB.";
-            else
-                msg += L"\n\nThe two clips furthest apart in tone were '" + s.names[r.before.a]
-                     + L"' and '" + s.names[r.before.b] + L"', " + db1(r.before.db)
-                     + L" dB apart. Afterwards the furthest apart are '" + s.names[r.after.a]
-                     + L"' and '" + s.names[r.after.b] + L"', " + db1(r.after.db) + L" dB.";
-            // Two different failures, and the residual is what tells them apart: still
-            // far apart means the EQ was held back, already close means the clips now
-            // *measure* alike and anything still audible is not a spectral-average
-            // difference at all. Saying so beats letting the user re-run the same
-            // match with the same settings.
-            if (r.after.db > 2.0)
-                msg += L" They are still some way apart: raise \u201CMaximum change\u201D, "
-                       L"or lower \u201CSmoothing\u201D so the correction can follow finer "
-                       L"detail.";
-            else
-                msg += L" They now measure alike, so anything you can still hear is not a "
-                       L"tone-colour difference \u2014 reverb, compression on some clips but "
-                       L"not others, or background noise, none of which EQ can reach.";
-        }
-        if (r.unmeasured || r.mismatched) {
-            msg += L"\n\nLeft out ";
-            if (r.unmeasured) msg += std::to_wstring(r.unmeasured) + L" clip(s) too short to measure";
-            if (r.unmeasured && r.mismatched) msg += L" and ";
-            if (r.mismatched) msg += std::to_wstring(r.mismatched) + L" clip(s) of a different sample rate";
-            msg += L".";
-        }
-        return msg;
-    }
-
-    void matchTimbreClips(const match::ClipSet& initial, const TrackPick& pick = {}) {
-        // With a tick-list the dialog can still make something of it; without one,
-        // there is nothing to offer.
-        if (!initial.usable() && !pick.on) {
-            MessageBoxW(hwnd,
-                L"Matching timbre needs at least two clips with audio \u2014 it makes them sound "
-                L"like each other, so there has to be something to match.",
-                L"Match timbre", MB_ICONINFORMATION);
-            return;
-        }
-        auto cur = std::make_shared<match::ClipSet>(initial);
-        dlg::TimbreMatchContext ctx;
-        ctx.opts = &tmOpts;
-        ctx.alsoVolume = &tmAlsoVolume;
-        ctx.ref = matchReferenceFor(initial);
-        ctx.scopeLabel = scopeText(initial, false);
-        ctx.tracks = trackPicker(pick, cur);
-        if (!dlg::timbreMatch(hwnd, ctx)) return;
-        const match::ClipSet& s = *cur;   // as the dialog's tick-list left it
-        if (!s.usable()) return;
-        const int ref = takeReference(s, ctx.ref);
-
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        const match::TimbreResult r = match::matchTimbre(doc.project(), s, ref, tmOpts);
-        // Matching volume too: measured with the new EQs on, since those are what will
-        // be heard -- on a copy of the project, so nothing is committed until both
-        // halves are known and they go in as one step.
-        match::VolumeResult vr;
-        if (tmAlsoVolume && r.ok() && !r.updates.empty())
-            vr = match::matchVolumeWithEq(doc.project(), s, ref, r.updates);
-        SetCursor(old);
-        if (!r.ok() || r.updates.empty()) {
-            MessageBoxW(hwnd, timbreFailure(s, r, ref).c_str(), L"Match timbre", MB_ICONWARNING);
-            return;
-        }
-        stopAll();   // clips' audio is changing under any active playback
-        const std::wstring target = matchTargetText(s, ref);
-        const bool both = tmAlsoVolume && vr.ok();
-        static const std::vector<std::pair<int, float>> kNoGains;
-        doc.applyMatch(r.updates, both ? vr.gains : kNoGains,
-                       (both ? L"Match timbre and volume of " : L"Match timbre of ") + s.what
-                       + L" to " + target);
-        refresh();
-
-        std::wstring msg = timbreSummary(s, r, ref, target);
-        if (tmAlsoVolume)
-            msg += both ? L"\n\n" + volumeSummary(s, vr, ref, !vr.gains.empty(), target)
-                        : L"\n\nThe volumes weren't matched: " + volumeFailure(s, vr, ref);
-        msg += both ? L"\n\nUndo (Ctrl+Z) takes back the tone and the volumes together."
-                    : L"\n\nUndo (Ctrl+Z) to go back.";
-        MessageBoxW(hwnd, msg.c_str(), both ? L"Match timbre and volume" : L"Match timbre",
-                    MB_ICONINFORMATION);
-    }
-
-    // Take the timbre EQ off clips. Their own audio is untouched underneath, so this
-    // is exact -- the clip sounds as it did before it was ever matched -- and it is
-    // one undo step for all of them.
-    void removeEq(const std::vector<int>& ids, const std::wstring& what) {
-        std::vector<ClipEq> off;
-        for (int id : ids) {
-            const Clip* c = doc.project().findClip(id);
-            bool dup = false;
-            for (const ClipEq& e : off) dup = dup || e.clipId == id;
-            if (c && c->hasEq() && !dup) off.push_back({ id, nullptr, nullptr });
-        }
-        if (off.empty()) { toast(L"No EQ to remove from " + what); return; }
-        stopAll();   // a clip's audio is changing under any active preview
-        doc.applyMatch(off, {}, L"Remove the EQ from " + what);
-        refresh();
-        toast(L"Removed the EQ from " + clipCount((int)off.size()));
-    }
-
-    // Capture the Audacity-style noise profile from the current selection
-    // (right-click shortcut; the voice cleaner dialog has the same button).
-    void captureNoiseProfileFromSelection() {
-        if (!hasSel()) {
-            MessageBoxW(hwnd,
-                L"Select a noise-only region first.\n\n"
-                L"Drag across a clip's waveform over a stretch that contains only "
-                L"background noise (no speech), then choose \u201CCapture noise from "
-                L"selection\u201D again. The capture is then available under "
-                L"\u201CApply noise capture\u201D for any clip.",
-                L"Capture noise", MB_ICONINFORMATION);
-            return;
-        }
-        const Clip* c = doc.project().findClip(selClipId);
-        if (!c || !c->buffer) return;
-        auto slice = sliceBuffer(*c->buffer, selStart, selEnd);
-        dsp::NoiseProfile p = dsp::computeNoiseProfile(*slice);
-        if (!p.valid()) {
-            MessageBoxW(hwnd,
-                L"Selected noise profile is too short.\n"
-                L"Select at least ~50 ms of noise-only audio.",
-                L"Voice cleaner", MB_ICONINFORMATION);
-            return;
-        }
-        noiseProfile = std::move(p);
-        wchar_t d[160];
-        swprintf(d, 160, L"%.2f s from '%s'", noiseProfile.seconds, c->name.c_str());
-        noiseProfileDesc = d;
-        rememberCapture(noiseProfile, noiseProfileDesc);
-        MessageBoxW(hwnd,
-            (L"Noise capture saved: " + noiseProfileDesc +
-             L"\n\nApply it from any clip's right-click menu \u2192 Voice cleaner "
-             L"\u2192 Apply noise capture, or via the voice cleaner dialog.").c_str(),
-            L"Voice cleaner", MB_ICONINFORMATION);
-    }
-
-    // Capture a noise profile from an entire clip buffer (no selection needed).
-    // Useful when the clip is nothing but noise, or as a quick whole-clip
-    // estimate. Feeds the same recents list as the selection capture.
-    void captureNoiseProfileFromClip(int clipId) {
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer || c->buffer->frames() == 0) return;
-        dsp::NoiseProfile p = dsp::computeNoiseProfile(*c->buffer);
-        if (!p.valid()) {
-            MessageBoxW(hwnd,
-                L"This clip is too short to build a noise profile.\n"
-                L"It needs at least ~50 ms of audio.",
-                L"Voice cleaner", MB_ICONINFORMATION);
-            return;
-        }
-        noiseProfile = std::move(p);
-        wchar_t d[160];
-        swprintf(d, 160, L"whole clip '%s' (%.2f s)", c->name.c_str(), noiseProfile.seconds);
-        noiseProfileDesc = d;
-        rememberCapture(noiseProfile, noiseProfileDesc);
-        MessageBoxW(hwnd,
-            (L"Noise capture saved: " + noiseProfileDesc +
-             L"\n\nApply it from any clip's right-click menu \u2192 Voice cleaner "
-             L"\u2192 Apply noise capture, or via the voice cleaner dialog.").c_str(),
-            L"Voice cleaner", MB_ICONINFORMATION);
-    }
-
-    // Capture from the full-window editor: use the active selection if one is
-    // present, else fall back to the whole clip.
-    void captureNoiseProfileFromEditor() {
-        if (editClipId < 0) return;
-        if (hasSel() && selClipId == editClipId)
-            captureNoiseProfileFromSelection();
-        else
-            captureNoiseProfileFromClip(editClipId);
-    }
-
-    // Add the active capture to the front of the recent-captures list (most
-    // recently used first, capped, no duplicate of the current front). The
-    // profile itself is the cached per-capture processing result.
-    void rememberCapture(const dsp::NoiseProfile& prof, const std::wstring& desc) {
-        if (!prof.valid()) return;
-        // Skip if this is already the most-recent capture (e.g. applying it again
-        // through the dialog without recapturing).
-        if (!noiseCaptures.empty() && noiseCaptures.front().desc == desc &&
-            noiseCaptures.front().profile.windows == prof.windows &&
-            noiseCaptures.front().profile.seconds == prof.seconds)
-            return;
-        noiseCaptures.insert(noiseCaptures.begin(), NoiseCapture{ prof, desc });
-        const size_t kMaxCaptures = 8;
-        if (noiseCaptures.size() > kMaxCaptures) noiseCaptures.resize(kMaxCaptures);
-    }
-
-    // Apply a remembered noise capture to one clip using the current profile
-    // options (one undo step). Reuses the capture's cached NoiseProfile; moves
-    // it to the front of the recents as most-recently-used.
-    void applyCaptureToClip(int clipId, int captureIdx) {
-        if (captureIdx < 0 || captureIdx >= (int)noiseCaptures.size()) return;
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer || c->buffer->frames() == 0) return;
-        // Copy into the stable active-profile member (never hold a pointer into
-        // the vector across the reorder below).
-        noiseProfile = noiseCaptures[captureIdx].profile;
-        noiseProfileDesc = noiseCaptures[captureIdx].desc;
-        std::wstring capDesc = noiseProfileDesc;
-        if (noiseProfile.sampleRate != c->buffer->sampleRate) {
-            MessageBoxW(hwnd,
-                L"This noise capture was made at a different sample rate than the clip, "
-                L"so it can't be applied. Capture a new profile from this project.",
-                L"Voice cleaner", MB_ICONINFORMATION);
-            return;
-        }
-        nrOpts.algorithm = dsp::NRAlgorithm::Profile;
-        dsp::NROptions opts = nrOpts;
-        opts.noiseProfile = &noiseProfile;
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        auto cleaned = dsp::denoise(*c->buffer, opts);
-        SetCursor(old);
-        if (!cleaned) {
-            MessageBoxW(hwnd, L"Voice cleaner failed for this clip.", L"Voice cleaner", MB_ICONWARNING);
-            return;
+            Source s = *so;
+            s.path = picked[0];
+            s.hasVideo = in.hasVideo; s.hasAudio = in.hasAudio; s.still = in.still;
+            s.width = in.width; s.height = in.height; s.fpsNum = in.fpsNum; s.fpsDen = in.fpsDen;
+            if (!in.still) s.frames = tb::fromHns(in.durationHns);
+            fileStamp(s.path, s.fileTime, s.fileSize);
+            doc.relinkSource(id, s);
+            if (const Source* now = doc.findSource(id)) store.request(*now, true);
         }
         stopAll();
-        doc.replaceClipBuffers({ { clipId, cleaned } },
-            L"Voice cleaner on '" + c->name + L"' (" + capDesc + L")");
-        // Promote the used capture to most-recently-used.
-        if (captureIdx != 0) {
-            NoiseCapture used = noiseCaptures[captureIdx];
-            noiseCaptures.erase(noiseCaptures.begin() + captureIdx);
-            noiseCaptures.insert(noiseCaptures.begin(), std::move(used));
-        }
+        viewerJumped = true;
         refresh();
     }
-
     // --------------------------------------------------------- project I/O
     void setTitle() {
-        std::wstring t = L"Audio Clip Editor";
+        std::wstring t = L"Video Clip Editor";
         if (!projectPath.empty()) t += std::wstring(L" \u2014 ") + PathFindFileNameW(projectPath.c_str());
         if (projectModified()) t += L" *";
         SetWindowTextW(hwnd, t.c_str());
@@ -2661,13 +2237,7 @@ struct App {
     // an empty one, which is exactly what this does.
     void newProject() {
         if (!confirmDiscardChanges()) return;
-        // Back to the device's rate. A project loaded earlier may have pulled the
-        // engine to a rate of its own, and an empty project has no reason to keep
-        // it -- the next file added should be decoded at the native rate, as it
-        // would have been at startup.
-        rate = nativeRate;
-        engine.setSourceRate(rate);
-        doc.init(rate);
+        doc.init();
         setProjectPath(L"");
         resetForAnotherProject();
         setTitle(); clampScroll(); refresh();
@@ -2698,13 +2268,13 @@ struct App {
         hotSelClip = -1; hotSelBtn = 0;
         libScroll = tlScrollX = tlScrollY = 0;
         followPlayhead = true;
-        // The reference clip and the noise captures are clips from the old project;
-        // keeping them would offer the user a menu of things that are no longer
-        // there, or -- for the reference's id -- point at an unrelated clip.
-        matchRefClipId = -1;
-        noiseProfile = dsp::NoiseProfile{};
-        noiseProfileDesc.clear();
-        noiseCaptures.clear();
+        scrubClipId = -1;
+        // What was read of the old project's files, and the pictures made from them,
+        // are keyed by its source ids -- which start at 1 in every project.
+        store.clear();
+        timelinePic.reset(); clipPic.reset(); shownPic.reset();
+        timelinePicFp = clipPicFp = 0; clipPicId = -1;
+        viewerJumped = true;
         resetSelHistory();
     }
     // `dir` if it exists, else the nearest folder above it that does -- but asked
@@ -2729,18 +2299,17 @@ struct App {
     }
     // Load `path` as the project. The caller has already dealt with unsaved changes.
     bool openProjectPath(const std::wstring& path) {
-        if (!doc.loadProject(path)) {
+        std::wstring why;
+        if (!doc.loadProject(path, &why)) {
             const bool exists = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-            MessageBoxW(hwnd, ((exists ? L"Could not open project:\n" : L"There is no project at:\n")
-                               + path).c_str(), L"Open", MB_ICONWARNING);
+            MessageBoxW(hwnd, (exists ? L"Could not open project:\n" + path + L"\n\n" + why
+                                      : L"There is no project at:\n" + path).c_str(), L"Open", MB_ICONWARNING);
             return false;
         }
         resetForAnotherProject();
-        // Follow the loaded project's internal rate so playback resamples correctly.
-        rate = doc.project().sampleRate > 0 ? doc.project().sampleRate : rate;
-        engine.setSourceRate(rate);
         setProjectPath(path);
         restoreViewState();   // selection + playhead saved with the project
+        requestMedia();
         setTitle(); clampScroll(); refresh();
         return true;
     }
@@ -2767,8 +2336,8 @@ struct App {
             openLaunchRequest(files);
         }
     }
-    // Open what one command line asked for: projects (double-clicking a .acep file,
-    // "Open with", dropping it on the exe) and audio files to add as clips -- to the
+    // Open what one command line asked for: projects (double-clicking a .vcep file,
+    // "Open with", dropping it on the exe) and media files to add as clips -- to the
     // project just opened, if one was. `files` are absolute paths (launchFiles). It may
     // come from another copy of the app at any time (see handToRunningCopy), so it asks
     // about unsaved changes like any other open.
@@ -2803,10 +2372,10 @@ struct App {
                           + L" opened");
             }
         }
-        if (!req.audio.empty()) addAudioPaths(req.audio);
+        if (!req.media.empty()) addMediaPaths(req.media);
     }
 
-    // File menu: make double-clicking a .acep project open it with this copy of the
+    // File menu: make double-clicking a .vcep project open it with this copy of the
     // app, or stop doing so. Per user (HKEY_CURRENT_USER), no admin rights, and only
     // on request -- it changes how Windows behaves outside the app. The tick is what a
     // double-click actually does, which is not always what this app registered:
@@ -2816,10 +2385,10 @@ struct App {
     void toggleProjectAssociation() {
         const wchar_t* title = L"Open projects with this app";
         const std::wstring overridden =
-            L"This app is set up to open .acep projects, but Windows has been told to open "
+            L"This app is set up to open .vcep projects, but Windows has been told to open "
             L"them with something else (\u201CAlways use this app\u201D), and that comes first."
-            L"\n\nTo switch: right-click a .acep file \u25B8 Open with \u25B8 Choose another app "
-            L"\u25B8 Audio Clip Editor, and tick \u201CAlways\u201D.";
+            L"\n\nTo switch: right-click a .vcep file \u25B8 Open with \u25B8 Choose another app "
+            L"\u25B8 Video Clip Editor, and tick \u201CAlways\u201D.";
         const bool wasHere = assoc::projectsOpenHere(exe);
         bool unregister = wasHere;
         if (!wasHere && assoc::projectsOpenWith(assoc::kClassesRoot, exe)) {
@@ -2837,20 +2406,20 @@ struct App {
         const bool here = assoc::projectsOpenHere(exe);
         setAssocCheck(here);
         if (!ok)
-            MessageBoxW(hwnd, L"Windows didn't accept the change to how .acep files open.", title,
+            MessageBoxW(hwnd, L"Windows didn't accept the change to how .vcep files open.", title,
                         MB_ICONWARNING);
         else if (!unregister && !here)
             MessageBoxW(hwnd, overridden.c_str(), title, MB_ICONINFORMATION);
         else if (unregister && here)
             MessageBoxW(hwnd,
-                L"Removed this app's registration, but Windows still opens .acep projects here "
+                L"Removed this app's registration, but Windows still opens .vcep projects here "
                 L"because it was chosen with \u201CAlways use this app\u201D. Change that in "
                 L"Settings \u25B8 Apps \u25B8 Default apps.", title, MB_ICONINFORMATION);
         else if (unregister && !wasHere)
-            toast(L"Removed this app's registration for .acep projects");
+            toast(L"Removed this app's registration for .vcep projects");
         else
-            toast(here ? L"Double-clicking a .acep project now opens it here"
-                       : L"Double-clicking a .acep project no longer opens it here");
+            toast(here ? L"Double-clicking a .vcep project now opens it here"
+                       : L"Double-clicking a .vcep project no longer opens it here");
     }
     // The tick shows whether a double-click opens projects here. That can change
     // outside this window (another copy of the app, Windows' own settings), so it is
@@ -2858,7 +2427,7 @@ struct App {
     void setAssocCheck(bool here) {
         CheckMenuItem(fileMenu, IDC_ASSOC, MF_BYCOMMAND | (here ? MF_CHECKED : MF_UNCHECKED));
     }
-    // The waveform selection and playhead ride along in the .acep file; they are
+    // The waveform selection and playhead ride along in the .vcep file; they are
     // UI state, so they live in App and are pushed into Document whenever the
     // saved state matters (never through the undo tree). Always ask through
     // projectModified() rather than doc.isModified() directly, so the live
@@ -2884,7 +2453,7 @@ struct App {
         if (!projectPath.empty()) {
             suggested = PathFindFileNameW(projectPath.c_str());
             const size_t dot = suggested.find_last_of(L'.');
-            if (dot != std::wstring::npos && dot > 0 && _wcsicmp(suggested.c_str() + dot, L".acep") == 0)
+            if (dot != std::wstring::npos && dot > 0 && _wcsicmp(suggested.c_str() + dot, L".vcep") == 0)
                 suggested.resize(dot);
         }
         // Beside itself when it has been saved before; else where the last project
@@ -2895,7 +2464,7 @@ struct App {
         if (path.empty()) return false;
         storeViewState();
         if (!saveDocument(path)) { MessageBoxW(hwnd, L"Could not save project.", L"Save", MB_ICONWARNING); return false; }
-        setProjectPath(path); setTitle(); reportHistoryCost(); return true;
+        setProjectPath(path); setTitle(); return true;
     }
     bool saveProjectFile() {
         if (projectPath.empty()) return saveProjectAs();
@@ -2906,7 +2475,7 @@ struct App {
         }
         setProjectPath(projectPath);   // the file has changed
         setTitle();
-        reportHistoryCost();
+       
         return true;
     }
     // The file this project is opened from and saved to, and what it is like now
@@ -2916,7 +2485,7 @@ struct App {
                                                   (int)projectPath.size(), TRUE) != CSTR_EQUAL;
         projectPath = path;
         projectIdentity = path.empty() ? launch::FileIdentity{} : launch::fileIdentity(path);
-        // Windows' recent documents: Explorer's Recent files and, while .acep files are
+        // Windows' recent documents: Explorer's Recent files and, while .vcep files are
         // registered to this app (File menu), the Recent list on its taskbar button --
         // clicked, it starts a copy that hands the project to the one running. Windows
         // leaves it out when the user has turned recent items off. When the path
@@ -2928,31 +2497,14 @@ struct App {
         // including the open project's own file reached under a new name).
         if (!path.empty()) folders::remember(kRegKey, kLastProjectFolder, folders::parentOf(path));
     }
-    // A save that quietly grew the file by a gigabyte, or quietly dropped the steps
-    // that answer "did I apply that?", is exactly the kind of thing you only find
-    // out about far too late. Both are worth one line in the toast.
-    void reportHistoryCost() {
-        const int64_t extra = doc.lastSaveHistoryBytes();
-        const int dropped = doc.lastSaveHistoryDropped();
-        if (dropped > 0) {
-            toast(L"Saved \u2014 " + std::to_wstring(dropped) + L" older step" +
-                  (dropped == 1 ? L" was" : L"s were") +
-                  L" recorded by name only (history storage limit)");
-        } else if (extra >= 64ll * 1024 * 1024) {
-            wchar_t buf[128];
-            swprintf(buf, 128, L"Saved \u2014 the edit history added %.0f MB to the file",
-                     (double)extra / (1024.0 * 1024.0));
-            toast(buf);
-        }
-    }
     void toggleSaveHistory() {
         saveHistory = !saveHistory;
         CheckMenuItem(GetMenu(hwnd), IDC_SAVEHISTORY,
                       MF_BYCOMMAND | (saveHistory ? MF_CHECKED : MF_UNCHECKED));
         toast(saveHistory
               ? L"Projects will store their edit history \u2014 reopening one keeps every step"
-              : L"Projects will be saved without their edit history \u2014 smaller files, "
-                L"but reopening starts from one step");
+              : L"Projects will be saved without their edit history \u2014 reopening one "
+                L"starts from one step");
     }
     // Guard against losing unsaved work before an action that discards the current
     // project (exit, open another project). Returns true if the caller may proceed
@@ -2963,287 +2515,263 @@ struct App {
                           : std::wstring(L"\u201C") + PathFindFileNameW(projectPath.c_str()) + L"\u201D";
         int r = MessageBoxW(hwnd,
             (L"Save changes to " + name + L" before closing?").c_str(),
-            L"Audio Clip Editor",
+            L"Video Clip Editor",
             MB_YESNOCANCEL | MB_ICONWARNING);
         if (r == IDCANCEL) return false;
         if (r == IDNO) return true;      // discard
         return saveProjectFile();         // IDYES: proceed only if the save succeeds
     }
-    // The highest sample an export of `b` hands the encoder, which writes every format
-    // clamped to full scale (32-bit float too): over 1, the file is clipped there,
-    // audibly and with nothing else to say so. A mono export averages the two
-    // channels, which can bring a one-sided peak back under.
-    static float encodedPeak(const AudioBuffer& b, int outChannels) {
-        float peak = 0.0f;
-        const int ch = b.channels;
-        for (int64_t f = 0; f < b.frames(); ++f) {
-            const float l = b.samples[(size_t)(f * ch)];
-            const float r = ch > 1 ? b.samples[(size_t)(f * ch + 1)] : l;
-            peak = std::max(peak, outChannels == 1 ? std::fabs(0.5f * (l + r))
-                                                   : std::max(std::fabs(l), std::fabs(r)));
-        }
-        return peak;
-    }
 
-    void exportMix() {
-        auto mix = doc.renderMix();
-        if (!mix || mix->frames() == 0) {
-            MessageBoxW(hwnd, L"Nothing to export \u2014 place some clips on the timeline first.",
-                        L"Export mixdown", MB_ICONINFORMATION);
-            return;
-        }
-        mfio::ExportOptions o; o.sampleRate = rate; o.channels = 2; o.format = mfio::ExportFormat::WAV; o.bitrateKbps = 192;
-        std::wstring outPath;
-        if (!dlg::exportOptions(hwnd, o, outPath, L"Mixdown")) return;
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        std::wstring err; bool ok = mfio::encodeFile(outPath, *mix, o, &err);
-        const float peak = ok ? encodedPeak(*mix, o.channels) : 0.0f;
-        SetCursor(old);
-        if (!ok) { MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING); return; }
-        // Whatever took it over -- clips set loud, tracks, the mix volume, clips
-        // overlapping -- the mix volume is the one control that brings it all back
-        // under at once, so the warning says how far down it has to go.
-        if (peak > 1.0f) {
-            const float mg = doc.project().mixGain;
-            const float fits = mg / peak;
-            std::wstring msg = L"The mix peaks " + db1(20.0 * std::log10(peak)) +
-                               L" dB past full scale, so those peaks are clipped in the exported file.";
-            // Rounded down, so the volume named does fit.
-            const float shown = std::floor(fits * 100.0f) / 100.0f;
-            if (shown > 0.0f)
-                msg += L"\n\nTurn the mix volume down to " + gainLabel(shown) + L" or less (it is at " +
-                       gainLabel(mg) + L") and export again for a clean copy.";
-            MessageBoxW(hwnd, msg.c_str(), L"Export mixdown", MB_ICONWARNING);
-        }
-    }
-
-    // Write one library clip -- or just the waveform selection inside it -- out as
-    // a new audio file. This is an *export*, not a save-over: the clip, the
-    // project and the original source file are all left untouched, since edits
-    // live in the .acep and the source on disk is never written to.
-    void exportClipAudio(int clipId, bool selectionOnly) {
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer || c->buffer->frames() == 0) {
-            MessageBoxW(hwnd, L"This clip has no audio to export.", L"Export clip", MB_ICONINFORMATION);
-            return;
-        }
-        if (selectionOnly && !selectionCovers(clipId)) return;
-        // At the clip's volume (see Document::exportAudio): what the card plays is
-        // what the file gets, so a volume match survives being exported.
-        AudioBufferPtr buf = selectionOnly ? doc.exportAudio(clipId, selStart, selEnd)
-                                           : doc.exportAudio(clipId);
-        if (!buf || buf->frames() == 0) {
-            MessageBoxW(hwnd, L"The selection is empty.", L"Export selection", MB_ICONINFORMATION);
-            return;
-        }
-        const float gain = c->gain;
-        const std::wstring clipName = c->name;
-        // Default to the clip's own rate and channel count so a plain "export"
-        // doesn't quietly resample or upmix a mono take; the dialog can override.
-        mfio::ExportOptions o;
-        o.sampleRate = buf->sampleRate > 0 ? buf->sampleRate : rate;
-        o.channels = buf->channels >= 2 ? 2 : 1;
-        o.format = mfio::ExportFormat::WAV;
-        o.bitsPerSample = 24;
-        o.bitrateKbps = 192;
-        std::wstring outPath;
-        const std::wstring suggested =
-            mfio::safeFileName(c->name) + (selectionOnly ? L" (selection)" : L"");
-        if (!dlg::exportOptions(hwnd, o, outPath, suggested)) return;
-        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        std::wstring err; bool ok = mfio::encodeFile(outPath, *buf, o, &err);
-        SetCursor(old);
-        if (!ok) { MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING); return; }
-        // A peak past full scale is clipped in the file (see encodedPeak), and the
-        // clip's volume is only named as the cause when, at 100%, it would have fitted.
-        const float peak = encodedPeak(*buf, o.channels);
-        if (peak > 1.0f) {
-            const bool volumeDidIt = gain > 1.0f && peak / gain <= 1.0f;
-            std::wstring msg = L"'" + clipName + L"' "
-                + (volumeDidIt ? L"is at " + gainLabel(gain) + L" volume, which takes its peaks "
-                               : std::wstring(L"peaks "))
-                + db1(20.0 * std::log10(peak)) + L" dB past full scale, so they are clipped in "
-                  L"the exported file.";
-            if (volumeDidIt)
-                msg += L"\n\nTurn the clip's volume down and export again for a clean copy.";
-            MessageBoxW(hwnd, msg.c_str(), L"Export clip", MB_ICONWARNING);
-        }
-    }
-
-    // Where a no-dialog export puts its file: beside the audio the clip came from,
-    // else beside the project, else the user's Music folder. Each is somewhere this
-    // material already lives, so the file lands where it will be looked for --
-    // unlike the process's working directory, which is wherever the .exe was
-    // launched from and means nothing to anyone.
-    std::wstring defaultExportDir(const Clip& c) const {
-        std::wstring d = folders::parentOf(c.sourcePath);
+    // --------------------------------------------------------- export
+    // Where an export's save dialog starts: beside the clip's file, else beside the
+    // project, else the user's Videos folder.
+    std::wstring defaultExportDir(const Clip* c) const {
+        std::wstring d;
+        if (c && !c->segments.empty())
+            if (const Source* so = sourceOf(c->segments[0].sourceId)) d = folders::parentOf(so->path);
         if (d.empty()) d = folders::parentOf(projectPath);
         if (d.empty()) {
             wchar_t buf[MAX_PATH]{};
-            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYMUSIC, nullptr,
-                                           SHGFP_TYPE_CURRENT, buf)))
-                d = buf;
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYVIDEO, nullptr, SHGFP_TYPE_CURRENT, buf))) d = buf;
         }
         return d;
     }
+    std::wstring projectName() const {
+        if (projectPath.empty()) return L"Untitled";
+        std::wstring n = PathFindFileNameW(projectPath.c_str());
+        const size_t dot = n.find_last_of(L'.');
+        return dot != std::wstring::npos && dot > 0 ? n.substr(0, dot) : n;
+    }
+    std::map<int, std::wstring> sourcePaths() const {
+        std::map<int, std::wstring> m;
+        for (const Source& s : doc.sources()) m[s.id] = s.path;
+        return m;
+    }
 
-    // Cut the selection out as its own clip, write it to disk, and retire the clip it
-    // came from -- the "keep this part, throw the take away" gesture, which otherwise
-    // takes three menu trips and three dialogs (a name prompt, an export-options
-    // dialog, a Save As, and a delete confirmation) whose answers are the same every
-    // time. So this one asks nothing: the name follows the same convention "Export
-    // selection" already suggests, the file is a WAV at the clip's own rate and
-    // channel count next to where the clip came from, and a name collision steps to
-    // "(2)" rather than prompting -- there is no Save As dialog here to warn about
-    // overwriting, so nothing already on disk is written over.
-    //
-    // The file is written *before* the project changes: a failed encode leaves the
-    // clip exactly where it was, so there is nothing half-done to undo.
-    void splitSelectionOutToFile(int clipId) {
-        if (!selectionCovers(clipId)) return;
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c || !c->buffer) return;
-        // The new clip is the selection of the clip's own audio, keeping the EQ as a
-        // setting on top (replaceClipWithNew carries it over). The file is what that
-        // sounds like -- the EQ applied -- but at the clip's own level: the volume
-        // stays a setting of the clip in the project.
-        auto slice = sliceBuffer(*c->buffer, selStart, selEnd);
-        auto toWrite = c->hasEq() ? sliceBuffer(*c->heard(), selStart, selEnd) : slice;
-        if (!slice || slice->frames() == 0) {
-            MessageBoxW(hwnd, L"The selection is empty.", L"Split selection out", MB_ICONINFORMATION);
+    // Wait, with a window that says so, until every file `ids` names has been read:
+    // an export takes the sound from what has been read, so it can't start before.
+    // False if the user gave up waiting.
+    bool waitForMedia(const std::vector<int>& ids) {
+        auto pending = [&] {
+            int n = 0;
+            for (int id : ids) {
+                const SourceMedia* m = mediaOf(id);
+                if (!m || m->state == SourceMedia::State::Loading) ++n;
+            }
+            return n;
+        };
+        if (pending() == 0) return true;
+        bool gaveUp = false;
+        const int total = std::max(1, pending());
+        dlg::progress(hwnd, L"Export", L"Reading the media files first…",
+                      [&] { store.drain(); return 1.0 - (double)pending() / total; },
+                      [&] { return gaveUp || pending() == 0; },
+                      [&] { gaveUp = true; });
+        return !gaveUp;
+    }
+
+    // Write `job` in the background, with a window showing how far it has got, then
+    // say how it went.
+    void runExport(vexport::Job job, const std::wstring& title) {
+        stopAll();
+        const std::wstring path = job.path;
+        exporter.start(std::move(job));
+        dlg::progress(hwnd, title, L"Writing " + std::wstring(PathFindFileNameW(path.c_str())) + L"…",
+                      [&] { return exporter.progress(); },
+                      [&] { return !exporter.running(); },
+                      [&] { exporter.cancel(); });
+        exporter.join();
+        if (exporter.ok()) {
+            wchar_t shown[80] = {};
+            if (!PathCompactPathExW(shown, path.c_str(), 72, 0)) { wcsncpy(shown, path.c_str(), 79); shown[79] = 0; }
+            toast(std::wstring(L"Exported → ") + shown);
+        } else if (!exporter.cancelled()) {
+            MessageBoxW(hwnd, (L"The video couldn't be exported:\n" + exporter.error()).c_str(), title.c_str(),
+                        MB_ICONWARNING);
+        }
+    }
+
+    // The export dialog's defaults: the project's picture, a standard bit rate.
+    vexport::Options exportDefaults(const VideoFormat& f) const {
+        vexport::Options o;
+        if (f.set()) { o.width = f.width & ~1; o.height = f.height & ~1; o.fpsNum = f.fpsNum; o.fpsDen = f.fpsDen; }
+        o.videoKbps = vexport::suggestedKbps(o.width, o.height, o.fpsNum, o.fpsDen, 1);
+        return o;
+    }
+    // Every source a list of video and audio spans uses.
+    static std::vector<int> sourcesOf(const std::vector<plan::VideoSpan>& v, const std::vector<plan::AudioSpan>& a) {
+        std::vector<int> ids;
+        auto add = [&](int id) { if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id); };
+        for (const auto& s : v) add(s.sourceId);
+        for (const auto& s : a) add(s.sourceId);
+        return ids;
+    }
+
+    // File > Export Video: the whole timeline, as Play All shows and plays it.
+    void exportTimeline() {
+        const int64_t len = doc.project().timelineLengthFrames();
+        if (len <= 0) {
+            MessageBoxW(hwnd, L"Nothing to export — place some clips on the timeline first.",
+                        L"Export video", MB_ICONINFORMATION);
             return;
         }
-        // Everything needed after the edit is copied out now: the Clip lives in the
-        // library vector, which replaceClipWithNew writes through.
-        const std::wstring srcName = c->name;
-        const std::wstring newName = srcName + L" (selection)";
-        const std::wstring dir = defaultExportDir(*c);
-
-        // Placements are arrangement work, and they go with the clip. Silent
-        // everywhere else, this is the one thing here the user might not have meant,
-        // so it is the one thing worth a question.
-        int placed = 0;
-        for (const auto& t : doc.project().tracks)
-            for (const auto& pc : t.clips) if (pc.clipId == clipId) ++placed;
-        if (placed > 0) {
-            std::wstring q = L"\u201C" + srcName + L"\u201D is on the timeline " +
-                             std::to_wstring(placed) + (placed == 1 ? L" time." : L" times.") +
-                             L"\nSplitting the selection out removes the clip, and those "
-                             L"placements with it.\n\nGo ahead?";
-            if (MessageBoxW(hwnd, q.c_str(), L"Split selection out",
-                            MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        dlg::VideoExportContext ctx;
+        ctx.title = L"Export video";
+        ctx.scopeLabel = L"the timeline (" + fmtTime((double)len / kRate) + L")";
+        ctx.suggestedName = projectName();
+        ctx.startDir = folders::parentOf(projectPath);
+        ctx.project = doc.effectiveFormat();
+        ctx.opts = exportDefaults(ctx.project);
+        if (!dlg::videoExport(hwnd, ctx)) return;
+        vexport::Job job;
+        job.opts = ctx.opts;
+        job.path = ctx.path;
+        job.video = plan::timelineVideo(doc.project(), doc.lookup());
+        const std::vector<plan::AudioSpan> audio = plan::timelineAudio(doc.project(), doc.lookup());
+        if (!waitForMedia(sourcesOf(job.video, audio))) return;
+        job.audio = segmentsFor(audio);
+        job.paths = sourcePaths();
+        job.length = len;
+        runExport(std::move(job), L"Export video");
+    }
+    // A clip, or its selection, as a video file of its own, at the clip's volume.
+    void exportClipVideo(int clipId, bool selectionOnly) {
+        Clip part;
+        {
+            const Clip* c = doc.project().findClip(clipId);
+            if (!c) return;
+            if (selectionOnly && !selectionCovers(clipId)) return;
+            part = *c;
+            if (selectionOnly) part.segments = segs::slice(c->segments, selStart, selEnd);
         }
+        if (part.frames() <= 0) return;
+        // The clip's own picture, not the project's: a portrait clip exports portrait.
+        VideoFormat f;
+        for (const Segment& s : part.segments)
+            if (const Source* so = sourceOf(s.sourceId))
+                if (so->hasVideo && so->width > 0) {
+                    f.width = so->width; f.height = so->height;
+                    f.fpsNum = so->hasFps() ? so->fpsNum : doc.effectiveFormat().fpsNum;
+                    f.fpsDen = so->hasFps() ? so->fpsDen : doc.effectiveFormat().fpsDen;
+                    if (!f.set()) { f.fpsNum = 30; f.fpsDen = 1; }
+                    break;
+                }
+        if (!f.set()) {
+            MessageBoxW(hwnd, L"This clip has no pictures — to save its sound, use Export clip sound.",
+                        L"Export clip", MB_ICONINFORMATION);
+            return;
+        }
+        dlg::VideoExportContext ctx;
+        ctx.title = selectionOnly ? L"Export selection" : L"Export clip";
+        ctx.scopeLabel = selectionOnly ? selectionScopeLabel(clipId) : L"'" + part.name + L"'";
+        ctx.suggestedName = mfio::safeFileName(part.name) + (selectionOnly ? L" (selection)" : L"");
+        ctx.startDir = defaultExportDir(&part);
+        ctx.project = f;
+        ctx.opts = exportDefaults(f);
+        if (!dlg::videoExport(hwnd, ctx)) return;
+        vexport::Job job;
+        job.opts = ctx.opts;
+        job.path = ctx.path;
+        job.video = plan::clipVideo(part, doc.lookup());
+        const std::vector<plan::AudioSpan> audio = plan::clipAudio(part, doc.lookup(), part.gain);
+        if (!waitForMedia(sourcesOf(job.video, audio))) return;
+        job.audio = segmentsFor(audio);
+        job.paths = sourcePaths();
+        job.length = part.frames();
+        runExport(std::move(job), ctx.title);
+    }
 
-        mfio::ExportOptions o;
-        o.sampleRate = slice->sampleRate > 0 ? slice->sampleRate : rate;
-        o.channels = slice->channels >= 2 ? 2 : 1;
-        o.format = mfio::ExportFormat::WAV;
-        o.bitsPerSample = 24;
-        const std::wstring path =
-            mfio::uniqueFilePath(dir, newName, mfio::extensionFor(o.format));
+    // The sound of `spans` (lasting `length`), mixed as playback mixes it.
+    AudioBufferPtr renderSound(const std::vector<plan::AudioSpan>& spans, int64_t length) const {
+        auto out = std::make_shared<AudioBuffer>();
+        out->sampleRate = kRate; out->channels = 2;
+        out->samples.assign((size_t)std::max<int64_t>(0, length) * 2, 0.0f);
+        TimelineSource mix(segmentsFor(spans), length);
+        int64_t at = 0;
+        while (at < length) {
+            const int n = (int)std::min<int64_t>(65536, length - at);
+            const int got = mix.render(out->samples.data() + at * 2, n);
+            if (got <= 0) break;
+            at += got;
+        }
+        return out;
+    }
+    // File > Export Sound: the timeline's sound, or a clip's, as an audio file.
+    void exportSound(int clipId) {
+        std::vector<plan::AudioSpan> spans;
+        int64_t len = 0;
+        std::wstring name;
+        if (clipId < 0) {
+            spans = plan::timelineAudio(doc.project(), doc.lookup());
+            len = doc.project().timelineLengthFrames();
+            name = projectName();
+        } else {
+            const Clip* c = doc.project().findClip(clipId);
+            if (!c) return;
+            spans = plan::clipAudio(*c, doc.lookup(), c->gain);
+            len = c->frames();
+            name = mfio::safeFileName(c->name);
+        }
+        if (len <= 0 || spans.empty()) {
+            MessageBoxW(hwnd, clipId < 0 ? L"There is no sound on the timeline to export."
+                                         : L"This clip has no sound to export.",
+                        L"Export sound", MB_ICONINFORMATION);
+            return;
+        }
+        if (!waitForMedia(sourcesOf({}, spans))) return;
+        mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
+        o.bitsPerSample = 24; o.bitrateKbps = 192;
+        std::wstring outPath;
+        if (!dlg::exportOptions(hwnd, o, outPath, name)) return;
         HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        const AudioBufferPtr mix = renderSound(spans, len);
         std::wstring err;
-        const bool ok = mfio::encodeFile(path, *toWrite, o, &err);
+        const bool ok = mfio::encodeFile(outPath, *mix, o, &err);
         SetCursor(old);
-        if (!ok) {
-            MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING);
-            return;
-        }
-
-        if (previewClipId == clipId) stopAll();
-        // The new clip is backed by the file just written, so it carries that path:
-        // a later "Export clip" defaults to the same folder, and sort-by-time uses
-        // the file's own timestamp.
-        doc.replaceClipWithNew(clipId, newName, slice, path,
-                               L"Split selection out of '" + srcName + L"'");
-        afterHistory();
-        // Compacted from the middle, so the file name -- the part that says whether
-        // the collision counter kicked in -- always survives.
-        wchar_t shown[80] = {};
-        if (!PathCompactPathExW(shown, path.c_str(), 72, 0)) {
-            wcsncpy(shown, path.c_str(), 79); shown[79] = 0;
-        }
-        toast(std::wstring(L"Saved \u2192 ") + shown);
+        if (!ok) { MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING); return; }
+        toast(L"Exported → " + std::wstring(PathFindFileNameW(outPath.c_str())));
     }
 
     void showControls() {
         MessageBoxW(hwnd,
             L"Library clips:\n"
-            L"  \u2022 Click the \u25B6 button to play/pause a clip, and the \u25A0 beside it\n"
-            L"    to stop it and go back to the start (or the selection's)\n"
-            L"  \u2022 Click-drag across the waveform to select a section\n"
-            L"  \u2022 With a selection, the card grows Crop and New clip buttons;\n"
-            L"    New clip slices the selection out as its own library clip\n"
-            L"  \u2022 Double-click a clip (or right-click \u2192 Open in editor) for a full-window editor\n"
-            L"  \u2022 Drag a clip up onto a track to place it (drops at any offset)\n"
-            L"  \u2022 Or right-click \u2192 Add to \u201CTrack 1\u201D (with several tracks,\n"
-            L"    Add to track \u25B8 picks one); it goes at the end of that track,\n"
-            L"    and the view scrolls to show where it landed\n"
-            L"  \u2022 Right-click for save-selection, crop, voice cleaner, matching\u2026\n"
-            L"  \u2022 Voice cleaner cleans one clip, or all clips in the project\n"
-            L"  \u2022 Remove non-voice silences bumps, shuffling and room tone\n"
-            L"  \u2022 Match timbre evens out the tone differences between clips\n"
-            L"    recorded separately (mic distance, room, tone controls), and\n"
-            L"    Match volume evens out their loudness \u2014 each to the average,\n"
-            L"    or to one clip you pick as the standard; one setting per clip\n"
-            L"  \u2022 Drag the volume slider at the bottom of a card to change a clip's\n"
-            L"    level; to type it in (150%, +3.5 dB), double-click the % beside it\n"
-            L"    or right-click \u2192 Set volume\n\n"
-            L"Full-window editor:\n"
-            L"  \u2022 Drag across the big waveform to select; buttons to play/crop/save\n"
-            L"  \u2022 Fine-tune edges: two zoomed strips for the selection's start & end\n"
-            L"  \u2022 Drag the strip knobs (or wheel-zoom a strip) to nudge exact points\n"
-            L"  \u2022 Esc closes the editor\n\n"
+            L"  • ▶ plays a clip in the viewer, ■ stops it and goes back to the start\n"
+            L"    (or to the start of its selection)\n"
+            L"  • Click a clip's pictures or waveform to move its cursor; drag to select\n"
+            L"    a section — edges snap to whole video frames\n"
+            L"  • With a selection, the card grows Crop and New clip buttons\n"
+            L"  • Double-click a clip (or right-click → Open in editor) for a full-window\n"
+            L"    editor with a big viewer and fine-tune strips for the selection's edges\n"
+            L"  • Drag a clip down onto a track to place it; right-click for more:\n"
+            L"    mute or delete the selection, export the clip, set a picture's length\n"
+            L"  • A clip whose file has moved says so: right-click → Locate the file\n\n"
+            L"Viewer:\n"
+            L"  • Shows the clip you are playing or working on, else the timeline\n"
+            L"  • Its buttons go to the start, a frame back, play/pause, a frame on, the end;\n"
+            L"    drag along the bar under the picture to scrub\n"
+            L"  • Drag the divider between the library and the viewer to resize it\n\n"
             L"Timeline:\n"
-            L"  \u2022 Drag placed clips to move them\n"
-            L"  \u2022 Nudge one just past a neighbour to snap it flush; approach\n"
-            L"    without crossing to leave a gap of any size\n"
-            L"  \u2022 Shift+drag a clip to also carry every clip after it on that\n"
-            L"    track, so you change one gap and the rest keep their spacing\n"
-            L"    (press Shift after starting the drag and it still counts; the\n"
-            L"    dragged clip says whether it will move or ripple)\n"
-            L"  \u2022 Right-click a placed clip (or the Arrange menu) \u2192 Dragging a\n"
-            L"    clip carries the later ones, to make that the standing behaviour\n"
-            L"    \u2014 no modifier needed, and Shift then means \"just this clip\"\n"
-            L"  \u2022 Right-click a placed clip to set the space before it exactly,\n"
-            L"    or to close it \u2014 later clips move to match, either way\n"
-            L"  \u2022 Drag a track's volume slider (in its header) to change the track\n"
-            L"    level; double-click its Volume line, or right-click the header \u2192\n"
-            L"    Set track volume, to type it in\n"
-            L"  \u2022 Mix volume (toolbar, by Play All) sets the whole mix: Play All and\n"
-            L"    Export Mixdown, on top of track and clip volumes; double-click its %\n"
-            L"    or use Track \u25b8 Mix volume to type it in. Volumes change while\n"
-            L"    playing, so you can set them by ear\n"
-            L"  \u2022 Right-click a track header to clean/isolate voice, match timbre\n"
-            L"    or volume (this track, or all tracks), rename or remove the track\n"
-            L"  \u2022 Right-click a placed clip to match its timbre or volume to the\n"
-            L"    rest of its track\n"
-            L"  \u2022 Click a lane or the ruler to move the playhead\n"
-            L"  \u2022 Wheel scrolls sideways; Ctrl+wheel zooms; Shift+wheel scrolls\n"
-            L"    vertically. A longer-than-the-window arrangement also gets a\n"
-            L"    scrollbar along the bottom, and the view follows the playhead\n"
-            L"    while playing (a hand scroll stops it while it's out of view)\n\n"
-            L"Keys:  Space = play/pause   Ctrl+Z = undo   Ctrl+Shift+Z = redo\n"
-            L"       Ctrl+H = history \u2014 also the History button in the toolbar\n"
-            L"                and Edit \u25B8 History. Every step, which are applied,\n"
-            L"                jump to any; kept in the project file, so reopening\n"
-            L"                keeps the list\n"
-            L"       \u2190 \u2192 scroll the timeline (Ctrl or PgUp/PgDn = page)\n"
-            L"       Home / End = jump to the start / end of the arrangement",
+            L"  • The top track is in front: where it has pictures, they cover the\n"
+            L"    tracks below; sound from every track is mixed\n"
+            L"  • \U0001F441 hides a track's pictures, \U0001F50A mutes its sound\n"
+            L"  • Drag placed clips to move them; nudge one past a neighbour to snap\n"
+            L"    it flush. Shift+drag carries every later clip along (ripple)\n"
+            L"  • Right-click a placed clip to set or close the space before it\n"
+            L"  • Click a lane or the ruler to move the playhead\n"
+            L"  • Wheel scrolls sideways; Ctrl+wheel zooms; Shift+wheel scrolls tracks\n\n"
+            L"Keys:  Space = play/pause    , and . = a frame back / on\n"
+            L"       Ctrl+Z = undo    Ctrl+Shift+Z = redo    Ctrl+H = history\n"
+            L"       Ctrl+O = add media    Ctrl+S = save    Ctrl+E = export video\n"
+            L"       ← → scroll the timeline (Ctrl or PgUp/PgDn = page), Home / End",
             L"Controls", MB_ICONINFORMATION);
     }
 
-    // The engine plays a *snapshot* of the arrangement, not the arrangement itself:
-    // handing it the live project would mean touching model data from the audio
-    // thread. The snapshot therefore goes stale the moment a clip is moved, muted
-    // or deleted, and both resuming and continuing it would then play an
-    // arrangement that no longer exists. `armedFingerprint` records which
-    // arrangement the engine is currently holding so staleness can be detected.
-    //
-    // Volumes are deliberately not in it: they are handed to the playing source as
-    // they change (syncPlaybackGains), so dragging a slider is heard as it moves.
-    // Re-arming instead would restart the audio from the heard position on every
-    // step of the drag, repeating what was already queued each time.
+    // --------------------------------------------------------- playback
+    // The engine plays a *snapshot* of the arrangement; this fingerprint says which,
+    // so an arrangement changed while it plays is re-armed (syncTimelineSource).
+    // Volumes are not in it: they reach a playing source live (syncPlaybackGains). How
+    // much of each source has been read is: sound that arrives while the timeline
+    // plays is heard from then on.
     uint64_t timelineFingerprint() const {
         uint64_t h = 1469598103934665603ull;                 // FNV-1a, 64-bit
         auto mix = [&h](uint64_t v) {
@@ -3253,85 +2781,57 @@ struct App {
             mix((uint64_t)t.id); mix(t.muted ? 1 : 0);
             for (const auto& pc : t.clips) {
                 mix((uint64_t)pc.clipId); mix((uint64_t)pc.startFrame); mix((uint64_t)pc.lengthFrames);
-                const Clip* c = doc.project().findClip(pc.clipId);
-                // The buffer pointer covers destructive edits: an edit copies before
-                // it writes (undo snapshots share the buffer), so it lands elsewhere.
-                mix(c ? (uint64_t)(uintptr_t)c->heard().get() : 0);   // an EQ change re-arms too
-                mix(c && c->buffer ? (uint64_t)c->buffer->frames() : 0);
+                if (const Clip* c = doc.project().findClip(pc.clipId))
+                    for (const Segment& s : c->segments) {
+                        mix((uint64_t)s.sourceId); mix((uint64_t)s.srcStart); mix((uint64_t)s.length);
+                        mix(s.muted ? 1 : 0);
+                        const SourceMedia* m = mediaOf(s.sourceId);
+                        mix(m && m->audio ? (uint64_t)(uintptr_t)m->audio.get() : 0);
+                    }
             }
         }
         mix((uint64_t)doc.project().timelineLengthFrames());
         return h;
     }
-    // One segment per Project::forEachInMix placement, in its order -- the walk
-    // syncPlaybackGains goes through too, so segment i is the same placement in both.
-    // Returns false when there is nothing to play at all.
-    bool buildTimelineSegments(std::vector<TimelineSegment>& segs, int64_t& total) const {
-        const Project& p = doc.project();
-        p.forEachInMix([&](const Track& t, const PlacedClip& pc, const Clip& c) {
-            TimelineSegment s; s.buf = c.heard(); s.timelineStart = pc.startFrame; s.length = pc.lengthFrames;
-            s.gain = p.mixGainOf(t, c);
-            segs.push_back(s);
-        });
-        total = doc.project().timelineLengthFrames();
-        return total > 0;
-    }
     void armTimeline(int64_t atFrame) {
-        std::vector<TimelineSegment> segs; int64_t total = 0;
-        if (!buildTimelineSegments(segs, total)) { stopAll(); return; }
+        const int64_t total = doc.project().timelineLengthFrames();
+        if (total <= 0) { stopAll(); return; }
         armedFingerprint = timelineFingerprint();
-        armedTimeline = std::make_shared<TimelineSource>(std::move(segs), total);
+        armedTimeline = std::make_shared<TimelineSource>(
+            segmentsFor(plan::timelineAudio(doc.project(), doc.lookup())), total);
         engine.play(armedTimeline, std::min(atFrame, total));
+        viewerJumped = true;
     }
-    // Edits made while the arrangement is running are heard straight away rather
-    // than at the next Space. Driven from the timer, so it catches every way the
-    // project can change without every mutation site having to remember to call in.
-    // `fp` is timelineFingerprint(), computed once per tick for this and the gains.
+    // Edits made while the arrangement is running are heard straight away.
     void syncTimelineSource(uint64_t fp) {
         if (!timelinePlaying || !engine.isPlaying()) return;
         if (fp == armedFingerprint) return;
         armTimeline(engine.position());
     }
-    // Hand the current volumes to whatever the engine is playing, or holding paused:
-    // the timeline's segments, or the previewed clip. Called from the timer while
-    // playing, as a slider moves, and before a resume. A timeline snapshot whose
-    // arrangement has changed since it was armed is left alone -- its segment i may
-    // no longer be this walk's i -- until syncTimelineSource or the next Play re-arms
-    // it. `fp` is timelineFingerprint(), when the caller has it already.
-    //
-    // A source that isn't sounding takes its volume at once rather than ramping to it:
-    // resumed, a ramp would start from the volume it was paused at, and play the
-    // first moments at a level the user has since changed.
+    // Hand the current volumes to whatever the engine is playing or holding paused.
     void syncPlaybackGains() { syncPlaybackGains(timelinePlaying ? timelineFingerprint() : 0); }
     void syncPlaybackGains(uint64_t fp) {
         if (!engine.hasSource()) return;
         const bool now = !engine.isPlaying();
         if (timelinePlaying) {
             if (!armedTimeline || fp != armedFingerprint) return;
-            size_t i = 0;
-            const Project& p = doc.project();
-            p.forEachInMix([&](const Track& t, const PlacedClip&, const Clip& c) {
-                armedTimeline->setSegmentGain(i++, p.mixGainOf(t, c), now);
-            });
+            const std::vector<plan::AudioSpan> spans = plan::timelineAudio(doc.project(), doc.lookup());
+            for (size_t i = 0; i < spans.size(); ++i) armedTimeline->setSegmentGain(i, spans[i].gain, now);
         } else if (armedPreview && previewClipId >= 0 && previewClipId == armedPreviewClipId) {
-            if (const Clip* c = doc.project().findClip(previewClipId)) armedPreview->setGain(c->gain, now);
+            if (const Clip* c = doc.project().findClip(previewClipId))
+                for (size_t i = 0; i < armedPreview->segmentCount(); ++i) armedPreview->setSegmentGain(i, c->gain, now);
         }
     }
 
     void playAll() {
         // Space must always pause a running arrangement, stale snapshot or not.
-        if (timelinePlaying && engine.isPlaying()) { engine.pause(); refresh(); return; }
+        if (timelinePlaying && engine.isPlaying()) { engine.pause(); viewerJumped = true; refresh(); return; }
         const int64_t length = doc.project().timelineLengthFrames();
-        // Starting playback, or resuming it, re-arms the view to chase the playhead,
-        // so a scroll made while it was stopped or paused doesn't silently stay in force.
-        // Resuming is only honest while the engine still holds the arrangement the
-        // user can see, and while there is something left to play from the playhead
-        // (clicked past the end while paused, it would end at once); otherwise fall
-        // through and re-arm, from where timelineStart says.
         if (timelinePlaying && engine.isPaused() && timelineFingerprint() == armedFingerprint &&
             transport::timelineStart(playheadFrame, length) == playheadFrame) {
             syncPlaybackGains(); engine.resume();
             followPlayhead = true; followPlayheadIfPlaying();
+            viewerJumped = true;
             refresh(); return;
         }
         if (length <= 0) return;
@@ -3342,13 +2842,7 @@ struct App {
         followPlayheadIfPlaying();
         refresh();
     }
-    // The toolbar's Stop: stop whatever is playing and go back to the beginning. A
-    // previewed clip loses its cursor, so its next play starts from the top, and the
-    // timeline is left where it is -- it wasn't what was playing. Otherwise (the
-    // timeline playing or paused, or nothing at all) the playhead goes back to the
-    // start, in view. stopAll alone, which every edit that swaps audio out from under
-    // playback uses, leaves the playhead where it was: from here that would be a pause
-    // by another name.
+    // The toolbar's Stop: stop whatever is playing and go back to the beginning.
     void stopToStart() {
         const bool clipOnly = !timelinePlaying && previewClipId >= 0;
         stopAll();
@@ -3362,11 +2856,171 @@ struct App {
     void stopAll() {
         engine.stop(); timelinePlaying = false; armedFingerprint = 0;
         armedTimeline.reset(); armedPreview.reset(); armedPreviewClipId = -1;
-        previewClipId = -1; previewIsSel = false; previewSeekPending = false;
-        previewBegin = previewEnd = 0; previewCursor = 0;
+        // The full-window editor keeps its clip in the viewer, cursor and all.
+        if (!editorActive()) { previewClipId = -1; previewCursor = 0; }
+        previewIsSel = false; previewSeekPending = true;
+        previewBegin = previewEnd = 0;
+        viewerJumped = true;
         refresh();
     }
 
+    // --------------------------------------------------------- the viewer
+    ViewerTarget viewerTarget() const {
+        ViewerTarget v;
+        if (scrubClipId >= 0 && doc.project().findClip(scrubClipId)) {
+            v.timeline = false; v.clipId = scrubClipId; v.t = scrubFrame; return v;
+        }
+        if (editorActive()) {
+            v.timeline = false; v.clipId = editClipId;
+            v.t = previewClipId == editClipId ? previewCursor : 0;
+            v.playing = previewClipId == editClipId && !timelinePlaying && engine.isPlaying();
+            return v;
+        }
+        if (timelinePlaying || previewClipId < 0 || !doc.project().findClip(previewClipId)) {
+            v.t = playheadFrame;
+            v.playing = timelinePlaying && engine.isPlaying();
+            return v;
+        }
+        v.timeline = false; v.clipId = previewClipId; v.t = previewCursor;
+        v.playing = engine.isPlaying();
+        return v;
+    }
+    // The picture of what `v` shows, rebuilt when what it is made of has changed.
+    VideoPlayer::PicturePtr pictureFor(const ViewerTarget& v) const {
+        return v.timeline ? timelinePic : (clipPicId == v.clipId ? clipPic : nullptr);
+    }
+    uint64_t pictureFingerprint(const Clip* c) const {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; } };
+        auto clip = [&](const Clip& k, int64_t at, int64_t len) {
+            mix((uint64_t)k.id); mix((uint64_t)at); mix((uint64_t)len);
+            for (const Segment& s : k.segments) { mix((uint64_t)s.sourceId); mix((uint64_t)s.srcStart); mix((uint64_t)s.length); }
+        };
+        if (c) clip(*c, 0, c->frames());
+        else {
+            for (const Track& t : doc.project().tracks) {
+                mix((uint64_t)t.id); mix(t.hidden ? 1 : 0);
+                for (const PlacedClip& pc : t.clips)
+                    if (const Clip* k = doc.project().findClip(pc.clipId)) clip(*k, pc.startFrame, pc.lengthFrames);
+            }
+            mix((uint64_t)doc.project().timelineLengthFrames());
+        }
+        for (const Source& s : doc.sources()) for (wchar_t ch : s.path) mix((uint64_t)ch);
+        return h;
+    }
+    void rebuildPictures(const ViewerTarget& v) {
+        const uint64_t tfp = pictureFingerprint(nullptr);
+        if (!timelinePic || tfp != timelinePicFp) {
+            auto p = std::make_shared<VideoPlayer::Picture>();
+            p->spans = plan::timelineVideo(doc.project(), doc.lookup());
+            p->paths = sourcePaths();
+            p->length = doc.project().timelineLengthFrames();
+            timelinePic = p; timelinePicFp = tfp;
+        }
+        if (!v.timeline) {
+            const Clip* c = doc.project().findClip(v.clipId);
+            const uint64_t cfp = c ? pictureFingerprint(c) : 0;
+            if (c && (!clipPic || clipPicId != v.clipId || cfp != clipPicFp)) {
+                auto p = std::make_shared<VideoPlayer::Picture>();
+                p->spans = plan::clipVideo(*c, doc.lookup());
+                p->paths = sourcePaths();
+                p->length = c->frames();
+                clipPic = p; clipPicId = v.clipId; clipPicFp = cfp;
+            }
+        }
+    }
+    // Tell the player what to show. While playing it decodes ahead by itself; it is
+    // only told again when what is shown changes, or the position jumps.
+    void updateViewer() {
+        const ViewerTarget v = viewerTarget();
+        rebuildPictures(v);
+        const VideoPlayer::PicturePtr pic = pictureFor(v);
+        if (!pic) return;
+        const bool changed = pic != shownPic || v.playing != shownPlaying || viewerJumped ||
+                             (!v.playing && v.t != shownT);
+        if (!changed) return;
+        player.show(pic, v.t, v.playing);
+        shownPic = pic; shownPlaying = v.playing; shownT = v.t;
+        viewerJumped = false;
+    }
+
+    // The viewer's buttons and scrub bar. True if `p` hit one.
+    bool viewerDown(POINT p, bool /*dbl*/) {
+        const RECT& area = editorActive() ? edViewer : rcViewer;
+        if (!PtInRect(&area, p)) return false;
+        for (int i = 0; i < VB_COUNT; ++i) if (PtInRect(&vBtn[i], p)) { viewerButton(i); return true; }
+        RECT sh = { vScrub.left - S(4), vScrub.top - S(4), vScrub.right + S(4), vScrub.bottom + S(4) };
+        if (PtInRect(&sh, p)) {
+            mode = Mode::ViewerScrub; SetCapture(hwnd);
+            viewerScrubTo(p.x);
+            return true;
+        }
+        if (PtInRect(&vPic, p)) { viewerButton(VB_PLAY); return true; }
+        return true;   // the viewer's header and margins: nothing, but not anything else either
+    }
+    bool viewerHover(POINT p) {
+        int h = -1;
+        for (int i = 0; i < VB_COUNT; ++i) if (PtInRect(&vBtn[i], p)) h = i;
+        if (h == vHot) return false;
+        vHot = h;
+        return true;
+    }
+    // Put what the viewer shows at `t`: the clip's cursor, or the playhead.
+    void viewerSeek(const ViewerTarget& v, int64_t t) {
+        t = std::max<int64_t>(0, std::min(t, viewerLength(v)));
+        if (v.timeline) {
+            if (!timelinePlaying && previewClipId >= 0) stopAll();
+            playheadFrame = t;
+            if (timelinePlaying) engine.seek(t);
+            followPlayhead = true;
+            viewerJumped = true;
+            followPlayheadIfPlaying();
+            refresh();
+        } else {
+            seekClip(v.clipId, t);
+        }
+    }
+    void viewerScrubTo(int x) {
+        const ViewerTarget v = viewerTarget();
+        const int64_t len = viewerLength(v);
+        const int W = std::max(1, (int)(vScrub.right - vScrub.left));
+        const double f = std::max(0.0, std::min(1.0, (double)(x - vScrub.left) / W));
+        int64_t t = (int64_t)(f * len);
+        if (!v.timeline) t = snapClipId(v.clipId, t); else t = snapTimeline(t);
+        viewerSeek(v, t);
+    }
+    void viewerButton(int i) {
+        const ViewerTarget v = viewerTarget();
+        switch (i) {
+        case VB_PLAY:
+            if (v.timeline) playAll();
+            else togglePreview(v.clipId, false, editorActive());
+            return;
+        case VB_START: viewerSeek(v, 0); return;
+        case VB_END: viewerSeek(v, viewerLength(v)); return;
+        case VB_BACK: case VB_FWD: stepFrame(i == VB_FWD ? 1 : -1); return;
+        }
+    }
+    // One frame back or on, of whatever the viewer shows. Playing, it pauses first.
+    void stepFrame(int dir) {
+        ViewerTarget v = viewerTarget();
+        if (v.playing) {
+            if (v.timeline) playAll(); else togglePreview(v.clipId, false, false);
+            v = viewerTarget();
+        }
+        int64_t t = v.t;
+        const int64_t len = viewerLength(v);
+        if (v.timeline) {
+            const VideoFormat f = doc.effectiveFormat();
+            const int num = f.set() ? f.fpsNum : 30, den = f.set() ? f.fpsDen : 1;
+            const int64_t k = tb::gridIndex(t, num, den) + dir;
+            t = tb::gridStart(std::max<int64_t>(0, k), num, den);
+        } else {
+            const int64_t step = clipFrameStep(v.clipId, dir > 0 ? t : std::max<int64_t>(0, t - 1));
+            t = snapClipId(v.clipId, t + dir * step);
+        }
+        viewerSeek(v, std::max<int64_t>(0, std::min(t, std::max<int64_t>(0, len - 1))));
+    }
     // --------------------------------------------------------- undo / redo
     // The document history node doubles as the "are these entries still reachable"
     // token for the selection stack.
@@ -3384,8 +3038,8 @@ struct App {
     void recordSelChangeFromDrag() { recordSelChange({ selSaveClipId, selSaveStart, selSaveEnd }); }
 
     // Undo and redo announce what they moved. Most edits show their own result --
-    // a clip reappears, a track shifts -- but an effect changes only the audio, so
-    // undoing one otherwise looks exactly like a key that did nothing. Naming the
+    // a clip reappears, a track shifts -- but a volume or a muted stretch changes only
+    // what is heard, so undoing one otherwise looks like a key that did nothing. Naming the
     // step covers both cases without having to guess which one it is, and telling
     // the user there is nothing left to undo is worth as much as the undo itself.
     void doUndo() {
@@ -3507,8 +3161,8 @@ struct App {
 
     // The History window. Jumping is done through the callback rather than by
     // returning a chosen row, so the window stays open while the project moves
-    // behind it -- checking "was the timbre match undone?" usually means trying a
-    // couple of positions and listening, not one decision.
+    // behind it -- checking "was that undone?" usually means trying a couple of
+    // positions and looking or listening, not one decision.
     void showHistory() {
         dlg::HistoryContext ctx;
         for (const auto& e : doc.history())
@@ -3525,8 +3179,11 @@ struct App {
     // Called after an edit that may have replaced or removed clips: undo / redo, or
     // deleting a clip, a track, or a clip's placement on a track.
     void afterHistory() {
-        stopAll();            // playback may reference buffers this edit replaced
+        stopAll();            // what plays may have changed under playback
         validateSelection();
+        requestMedia();       // a clip brought back may use a file not read yet
+        armedPreview.reset(); armedPreviewClipId = -1;
+        viewerJumped = true;
         // The document has moved, so the selection stack no longer describes
         // reachable states. Dropping it here (rather than only letting the base
         // check ignore it) stops an undo-then-redo from reviving a stale stack.
@@ -3624,7 +3281,7 @@ struct App {
 
     // Keep the playhead on screen while the timeline plays. Paging by most of a
     // screen (rather than recentring every tick) keeps the lanes still enough to
-    // read: continuous scrolling at playback speed makes the waveforms crawl and
+    // read: continuous scrolling at playback speed makes the pictures crawl and
     // is much harder to follow than an occasional jump.
     void followPlayheadIfPlaying() {
         if (!timelinePlaying) return;
@@ -3668,6 +3325,7 @@ struct App {
         return msgFlag || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     }
 
+
     // --------------------------------------------------------- mouse
     void onLDown(POINT p, bool dbl, bool shift) {
         selSaveClipId = selClipId; selSaveStart = selStart; selSaveEnd = selEnd;
@@ -3696,12 +3354,16 @@ struct App {
             if (tb >= 0) handleTB(tb);
             return;
         }
+        if (PtInRect(&rcSplit, p)) {
+            mode = Mode::SplitDrag; splitGrab = p.x - rcSplit.left;
+            SetCapture(hwnd); refresh(); return;
+        }
+        if (viewerDown(p, dbl)) return;
 
         // library
         if (PtInRect(&rcLibrary, p)) {
             const CardLayout* cl = cardAt(p);
             if (!cl) { return; }
-            // selection-action buttons (overlay the top of the waveform)
             if (hasSel() && selClipId == cl->clipId) {
                 if (PtInRect(&cl->crop, p))    { cropSelection(); return; }
                 if (PtInRect(&cl->savesel, p)) { saveSelectionAsClip(); return; }
@@ -3709,9 +3371,6 @@ struct App {
             if (PtInRect(&cl->play, p)) { togglePlayClip(cl->clipId); return; }
             if (PtInRect(&cl->stop, p)) { stopClip(cl->clipId); return; }
             if (PtInRect(&cl->del, p)) { deleteClipConfirm(cl->clipId); return; }
-            // Before the slider, whose grab area reaches S(6) past its end -- just to
-            // where this begins (cardMetrics' pctGap) -- so a click here is never a
-            // slider click, should the two ever meet (see the mix volume's).
             if (PtInRect(&cl->volPct, p)) { if (dbl) editClipVolume(cl->clipId); return; }
             { RECT vh = sliderHit(cl->vol);
               if (PtInRect(&vh, p)) {
@@ -3724,13 +3383,12 @@ struct App {
               } }
             if (PtInRect(&cl->wave, p)) {
                 if (dbl) { openClipEditor(cl->clipId); return; }
-                // begin selection / seek
                 mode = Mode::WaveSelect; dragClipId = cl->clipId;
                 const Clip* c = doc.project().findClip(cl->clipId);
                 int64_t nf = c ? c->frames() : 0;
-                int64_t f = waveFrameAt(*cl, nf, p.x);
-                // If a selection already exists on this clip, grab its nearer edge
-                // so one side can be adjusted without redrawing the whole selection.
+                int64_t f = snapClipId(cl->clipId, waveFrameAt(*cl, nf, p.x));
+                // A selection already on this clip: grab its nearer edge, so one side
+                // can be adjusted without redrawing the whole selection.
                 waveEdgeDrag = false;
                 if (hasSel() && selClipId == cl->clipId && nf > 0) {
                     int ww = std::max(1, (int)(cl->wave.right - cl->wave.left));
@@ -3745,7 +3403,6 @@ struct App {
             }
             if (PtInRect(&cl->top, p)) {
                 if (dbl) { openClipEditor(cl->clipId); return; }
-                // start drag-to-timeline
                 mode = Mode::CardDrag; dragClipId = cl->clipId; moveGrabOffset = 0;
                 dragSnap.begin(xToFrame(p.x));
                 SetCapture(hwnd); return;
@@ -3755,8 +3412,6 @@ struct App {
 
         // timeline
         if (PtInRect(&rcTimeline, p)) {
-            // Scrollbars take priority over lane/header hits: the lane rects run
-            // underneath them, so testing the lanes first would swallow the click.
             {
                 RECT gutter, thumb;
                 if (tlVScrollGeom(gutter, thumb) && PtInRect(&gutter, p)) {
@@ -3767,24 +3422,25 @@ struct App {
                 }
                 if (tlHScrollGeom(gutter, thumb) && PtInRect(&gutter, p)) {
                     mode = Mode::TlHScroll; followPlayhead = false;
-                    // Clicking the gutter beside the thumb jumps there and then
-                    // keeps dragging, so a click and a drag are the same gesture.
                     if (PtInRect(&thumb, p)) hscrollGrab = p.x - thumb.left;
                     else { hscrollGrab = (thumb.right - thumb.left) / 2; setHScrollFromThumbLeft(p.x - hscrollGrab); }
                     SetCapture(hwnd); refresh(); return;
                 }
             }
-            // A track scrolled up under the ruler isn't drawn there (paintTimeline clips
-            // the tracks to start below it), so it takes no clicks there either: the
-            // ruler row is the ruler's, and the header corner beside it is nobody's.
             const bool belowRuler = p.y >= rcTimeline.top + rulerH;
-            // header hits
             for (auto& tl : trackLays) {
                 if (!belowRuler) break;
                 if (PtInRect(&tl.delRc, p) && doc.project().tracks.size() > 1) {
                     doc.removeTrack(tl.trackId); afterHistory(); return;
                 }
-                // Before the slider, whose grab area it overlaps (see the mix volume's).
+                if (PtInRect(&tl.muteRc, p)) {
+                    if (const Track* t = doc.project().findTrack(tl.trackId)) doc.setTrackMuted(tl.trackId, !t->muted);
+                    refresh(); return;
+                }
+                if (PtInRect(&tl.hideRc, p)) {
+                    if (const Track* t = doc.project().findTrack(tl.trackId)) doc.setTrackHidden(tl.trackId, !t->hidden);
+                    viewerJumped = true; refresh(); return;
+                }
                 if (PtInRect(&tl.volLab, p)) { if (dbl) editTrackVolume(tl.trackId); return; }
                 { RECT vh = sliderHit(tl.volRc);
                   if (PtInRect(&vh, p) && p.x < tl.header.right) {
@@ -3795,40 +3451,30 @@ struct App {
                     }
                     return;
                   } }
-                if (PtInRect(&tl.nameRc, p) && dbl) {
-                    const Track* t=nullptr; for(auto&tt:doc.project().tracks) if(tt.id==tl.trackId)t=&tt;
-                    std::wstring nm = t?t->name:L""; if (dlg::promptText(hwnd,L"Rename track",L"Track name:",nm)){doc.renameTrack(tl.trackId,nm);refresh();} return;
-                }
+                if (PtInRect(&tl.nameRc, p) && dbl) { renameTrack(tl.trackId); return; }
             }
             const PlacedLayout* pl = belowRuler ? placedAt(p) : nullptr;
             if (pl) {
+                if (dbl) { openClipEditor(pl->clipId); return; }
                 mode = Mode::ClipMove; moveTrackId = pl->trackId; moveIndex = pl->index; dragClipId = pl->clipId;
-                // Ripple or plain move? See the rippleDrag declaration for the
-                // mode/modifier rule and shiftHeld() for how Shift is read.
                 rippleShift = shiftHeld(shift);
                 rippleDrag = rippleMode != rippleShift;
-                const Track* t=nullptr; for(auto&tt:doc.project().tracks) if(tt.id==pl->trackId)t=&tt;
+                const Track* t = doc.project().findTrack(pl->trackId);
                 int64_t clipStart = t->clips[pl->index].startFrame;
                 moveGrabOffset = xToFrame(p.x) - clipStart;
-                // Seed with where the clip already is, so one that is already
-                // flush against a neighbour resists the first nudge.
                 dragSnap.begin(clipStart);
                 dragSnapStart = clipStart; dragSnapTrackId = pl->trackId;
                 SetCapture(hwnd); return;
             }
-            // seek playhead by clicking a lane / ruler
             int tid;
             if (trackAtPoint(p, tid) || (p.y < rcTimeline.top + rulerH && p.x > rcTimeline.left + trackHeaderW)) {
-                // Placing the playhead hands the transport to the timeline, as Play All
-                // does: a library clip's preview -- playing, paused or played out -- is
-                // stopped and let go, so the readout shows the playhead and Space plays
-                // the timeline from here rather than carrying on with the clip.
+                // Placing the playhead hands the viewer and the transport to the
+                // timeline: a library clip's preview is stopped and let go.
                 if (!timelinePlaying && previewClipId >= 0) stopAll();
-                playheadFrame = xToFrame(p.x);
+                playheadFrame = snapTimeline(xToFrame(p.x));
                 if (timelinePlaying) engine.seek(playheadFrame);
-                // Putting the playhead somewhere you can see re-arms following:
-                // you have just said where you want to be watching.
                 followPlayhead = true;
+                viewerJumped = true;
                 mode = Mode::TimelineSeek; SetCapture(hwnd); refresh(); return;
             }
         }
@@ -3840,16 +3486,15 @@ struct App {
         return (int64_t)(t * nf);
     }
 
-    // Apply Shift to the clip move already in flight. Called from every pointer
-    // move and from Shift's own key-down, so it catches the modifier however
-    // late it arrives -- including a Shift pressed after the drag was under way,
-    // when no mouse message may follow.
+    // Apply Shift to the clip move already in flight. Called from every pointer move
+    // and from Shift's own key-down, so it catches the modifier however late it
+    // arrives.
     void latchRippleShift() {
         if (mode != Mode::ClipMove || rippleShift) return;
         rippleShift = true;
         rippleDrag = !rippleMode;
         POINT cp; GetCursorPos(&cp); ScreenToClient(hwnd, &cp);
-        updateDragSnap(cp, mode);   // a ripple is lane-locked; re-resolve the ghost
+        updateDragSnap(cp, mode);
         refresh();
     }
 
@@ -3858,7 +3503,9 @@ struct App {
         if (mode == Mode::ClipMove && shiftHeld(shift)) latchRippleShift();
         int oldHot = hotTB;
         hotTB = PtInRect(&rcTransport, p) ? tbAt(p) : -1;
-        if (hotTB != oldHot) refresh();
+        bool repaint = hotTB != oldHot;
+        if (mode != Mode::ViewerScrub) repaint = viewerHover(p) || repaint;
+        if (repaint) refresh();
 
         if (mode == Mode::None) {
             int hc = -1, hw = 0;
@@ -3874,13 +3521,21 @@ struct App {
         if (!dragged) {
             if (std::abs(p.x - downPt.x) > S(4) || std::abs(p.y - downPt.y) > S(4)) dragged = true;
         }
-        if (mode == Mode::WaveSelect) {
-            // Forgiving drag-to-timeline: if the pointer leaves the library and
-            // enters the tracks area, treat this as a clip placement drag.
+        if (mode == Mode::SplitDrag) {
+            RECT rc; GetClientRect(hwnd, &rc);
+            const int left = p.x - splitGrab + (rcSplit.right - rcSplit.left);
+            viewerFrac = std::max(0.1f, std::min(0.85f, (float)(rc.right - left) / std::max(1, (int)rc.right)));
+            clampScroll(); refresh();
+        } else if (mode == Mode::ViewerScrub) {
+            viewerScrubTo(p.x);
+        } else if (mode == Mode::WaveSelect) {
+            // Forgiving drag-to-timeline: if the pointer leaves the library and enters
+            // the tracks area, treat this as a clip placement drag.
             if (dragged && !PtInRect(&rcLibrary, p) && PtInRect(&rcTimeline, p)) {
                 mode = Mode::CardDrag; moveGrabOffset = 0;
                 selClipId = -1; selStart = selEnd = 0;
-                dragSnap.begin(xToFrame(p.x));   // the drag only becomes a placement here
+                scrubClipId = -1;
+                dragSnap.begin(xToFrame(p.x));
                 updateDragSnap(p, Mode::CardDrag);
                 refresh();
                 return;
@@ -3888,11 +3543,10 @@ struct App {
             const CardLayout* cl = nullptr; for (auto& c : cards) if (c.clipId == dragClipId) cl = &c;
             if (cl) {
                 const Clip* c = doc.project().findClip(dragClipId);
-                int64_t f = waveFrameAt(*cl, c ? c->frames() : 0, p.x);
-                // Anchor-based min/max keeps the selection sorted even when the
-                // dragged edge crosses the fixed one (no blink, no swap on up).
+                int64_t f = snapClipId(dragClipId, waveFrameAt(*cl, c ? c->frames() : 0, p.x));
                 selStart = std::min(waveAnchor, f);
                 selEnd   = std::max(waveAnchor, f);
+                if (dragged) scrubTo(dragClipId, f);   // the viewer shows the moving edge
                 refresh();
             }
         } else if (mode == Mode::ClipVolume) {
@@ -3915,7 +3569,11 @@ struct App {
         } else if (mode == Mode::TlHScroll) {
             setHScrollFromThumbLeft(p.x - hscrollGrab); refresh();
         } else if (mode == Mode::CardDrag || mode == Mode::ClipMove || mode == Mode::TimelineSeek) {
-            if (mode == Mode::TimelineSeek) { playheadFrame = xToFrame(p.x); if (timelinePlaying) engine.seek(playheadFrame); }
+            if (mode == Mode::TimelineSeek) {
+                playheadFrame = snapTimeline(xToFrame(p.x));
+                if (timelinePlaying) engine.seek(playheadFrame);
+                viewerJumped = true;
+            }
             else updateDragSnap(p, mode);   // the one place the snap state advances
             refresh();
         }
@@ -3929,18 +3587,18 @@ struct App {
         if (GetCapture() == hwnd) ReleaseCapture();
 
         if (m == Mode::WaveSelect) {
+            scrubClipId = -1;
             if (!dragged && !waveEdgeDrag) {
                 // plain click (not on an edge) => seek, clear selection
                 selClipId = -1; selStart = selEnd = 0;
                 const CardLayout* cl = nullptr; for (auto& c : cards) if (c.clipId == dragClipId) cl = &c;
                 if (cl) {
                     const Clip* c = doc.project().findClip(dragClipId);
-                    seekClip(dragClipId, waveFrameAt(*cl, c ? c->frames() : 0, p.x));
+                    seekClip(dragClipId, snapClipId(dragClipId, waveFrameAt(*cl, c ? c->frames() : 0, p.x)));
                 }
             }
-            // (anchor-based sweep keeps selStart/selEnd sorted; a no-move edge grab
-            //  simply leaves the selection unchanged.)
             waveEdgeDrag = false;
+            viewerJumped = true;
             recordSelChangeFromDrag();   // covers the sweep and the click-that-clears
             refresh();
         } else if (m == Mode::CardDrag) {
@@ -3949,8 +3607,8 @@ struct App {
                 if (trackAtPoint(p, tid)) {
                     const Clip* c = doc.project().findClip(dragClipId);
                     if (c) {
-                        // Drop where the ghost was, not where a fresh calculation
-                        // would put it: with directional snapping those can differ.
+                        // Drop where the ghost was, not where a fresh calculation would
+                        // put it: with directional snapping those can differ.
                         updateDragSnap(p, Mode::CardDrag);
                         int64_t start = dragSnapStart;
                         if (!doc.placeClip(tid, dragClipId, start, placeDesc(c->name, tid)))
@@ -3958,19 +3616,15 @@ struct App {
                         else afterPlaceRefresh();
                     }
                 } else if (PtInRect(&rcLibrary, p)) {
-                    // dropped back inside the library -> reorder to the drop position
                     doc.moveClipInLibrary(dragClipId, libInsertIndex(p));
                     clampScroll(); refresh();
                 }
             }
         } else if (m == Mode::ClipMove) {
             if (dragged) {
-                updateDragSnap(p, Mode::ClipMove);   // land where the ghost was (see CardDrag above)
+                updateDragSnap(p, Mode::ClipMove);   // land where the ghost was
                 const int64_t newStart = dragSnapStart;
                 if (rippleDrag) {
-                    // The drag set where the grabbed clip lands; the ripple is
-                    // expressed as how far that is from where it started, since
-                    // that same shift is what every clip behind it takes.
                     const Track* t = doc.project().findTrack(moveTrackId);
                     if (t && moveIndex >= 0 && moveIndex < (int)t->clips.size()) {
                         const int64_t delta = newStart - t->clips[moveIndex].startFrame;
@@ -3978,27 +3632,25 @@ struct App {
                     }
                 } else {
                     int tid = moveTrackId; trackAtPoint(p, tid);
-                    // A refused move used to be silent: the clip sprang back to where
-                    // it started and nothing said why, which is exactly what a broken
-                    // drag looks like. It is also the one moment the ripple gesture is
-                    // wanted, so the refusal names it -- but only when it would help,
-                    // i.e. when the obstruction is on the clip's own lane. A ripple is
-                    // lane-locked, so it is no answer to "that track is already full".
-                    if (!doc.moveClip(moveTrackId, moveIndex, tid, newStart, L"Move clip"))
+                    const Track* t = doc.project().findTrack(moveTrackId);
+                    const bool same = t && tid == moveTrackId && moveIndex >= 0 && moveIndex < (int)t->clips.size() &&
+                                      t->clips[moveIndex].startFrame == newStart;
+                    if (!same && !doc.moveClip(moveTrackId, moveIndex, tid, newStart, L"Move clip"))
                         toast(tid == moveTrackId
-                              ? L"Won\u2019t fit \u2014 hold Shift while dragging to carry the "
-                                L"later clips along (Arrange \u25B8 Ripple drag makes that standing)"
-                              : L"Won\u2019t fit \u2014 there is already a clip in that spot");
+                              ? L"Won’t fit — hold Shift while dragging to carry the "
+                                L"later clips along (Arrange ▸ Ripple drag makes that standing)"
+                              : L"Won’t fit — there is already a clip in that spot");
                 }
                 afterPlaceRefresh();
             }
             rippleDrag = rippleShift = false;
         } else if (isVolumeDrag(m)) {
             finishVolumeDrag(m, true);
+        } else if (m == Mode::ViewerScrub) {
+            viewerJumped = true;
         }
         refresh();
     }
-
     static bool isVolumeDrag(Mode m) {
         return m == Mode::ClipVolume || m == Mode::TrackVolume || m == Mode::MixVolume;
     }
@@ -4092,77 +3744,6 @@ struct App {
     // Add a track and scroll the tracks pane so the new (bottom) track is visible.
     void addTrackAndReveal() { doc.addTrack(); tlScrollY = INT_MAX; clampScroll(); refresh(); }
 
-    void onRDown(POINT p) {
-        if (editorActive()) return;
-        // Not mid-gesture: a menu would take the capture the left button's drag holds.
-        if (mode != Mode::None) return;
-        if (PtInRect(&rcLibrary, p)) {
-            const CardLayout* cl = cardAt(p);
-            if (cl) { clipContextMenu(cl->clipId, p); return; }
-            libraryContextMenu(p); return;
-        }
-        // Below the ruler only, as in onLDown: a track scrolled up under it isn't there.
-        if (PtInRect(&rcTimeline, p) && p.y >= rcTimeline.top + rulerH) {
-            const PlacedLayout* pl = placedAt(p);
-            if (pl) {
-                // Read the identity out now: the menu is modal, and acting on it
-                // mutates the track, so the layout entry `pl` points into is not
-                // safe to touch afterwards.
-                const int gTrack = pl->trackId, gIndex = pl->index, gClip = pl->clipId;
-                HMENU m = CreatePopupMenu();
-                AppendMenuW(m, MF_STRING, IDM_TL_GAP, L"Space before this clip\u2026");
-                AppendMenuW(m, MF_STRING, IDM_TL_CLOSEGAP, L"Close the space before this clip");
-                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                // The same toggle as Timeline > Ripple drag, repeated here because
-                // this is the menu someone spacing out an arrangement actually opens
-                // -- the two gap commands next to it are what brought them. A
-                // gesture that lives only behind a modifier and a menu-bar item
-                // nobody has reason to open is a gesture nobody finds.
-                AppendMenuW(m, MF_STRING | (rippleMode ? MF_CHECKED : 0), IDM_TL_RIPPLE,
-                            L"Dragging a clip carries the later ones (Shift inverts)");
-                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                // Here, unlike on a library card, "the rest" has an obvious meaning:
-                // the other clips on the lane this one was right-clicked on.
-                // Greyed only if no track at all holds another clip to match it to:
-                // alone on its own track, the dialog's tick-list can reach others.
-                const UINT rest = match::clipToTracks(doc.project(), gClip, allTrackIds()).usable()
-                                ? 0 : MF_GRAYED;
-                AppendMenuW(m, MF_STRING | rest, IDM_TL_TIMBRE,
-                            L"Match this clip's timbre to the rest of the track\u2026");
-                AppendMenuW(m, MF_STRING | rest, IDM_TL_VOLUME,
-                            L"Match this clip's volume to the rest of the track\u2026");
-                // The clip's own volume -- the one its card's slider sets. A placement
-                // has none of its own, which the dialog says.
-                if (const Clip* c = doc.project().findClip(gClip))
-                    AppendMenuW(m, MF_STRING, IDM_TL_SETVOL,
-                                (L"Set this clip's volume (now " + gainLabel(c->gain) + L")\u2026").c_str());
-                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, IDM_TL_REMOVE, L"Remove from timeline");
-                POINT sp = p; ClientToScreen(hwnd, &sp);
-                int cmd = TrackPopupMenu(m, TPM_RETURNCMD, sp.x, sp.y, 0, hwnd, nullptr);
-                DestroyMenu(m);
-                if (cmd == IDM_TL_REMOVE) { doc.removePlaced(gTrack, gIndex, L"Remove clip from track"); afterHistory(); }
-                else if (cmd == IDM_TL_GAP) editGapBefore(gTrack, gIndex);
-                else if (cmd == IDM_TL_CLOSEGAP) setGapBefore(gTrack, gIndex, 0, L"Close space before clip");
-                else if (cmd == IDM_TL_RIPPLE) toggleRippleMode();
-                else if (cmd == IDM_TL_TIMBRE)
-                    matchTimbreClips(match::clipToTrack(doc.project(), gClip, gTrack),
-                                     TrackPick({ gTrack }, gClip));
-                else if (cmd == IDM_TL_VOLUME)
-                    matchVolumeClips(match::clipToTrack(doc.project(), gClip, gTrack),
-                                     TrackPick({ gTrack }, gClip));
-                else if (cmd == IDM_TL_SETVOL) editClipVolume(gClip);
-                return;
-            }
-            // right-click a track header or empty lane -> track menu
-            for (auto& tl : trackLays) {
-                bool onHeader = PtInRect(&tl.header, p);
-                bool onLane = PtInRect(&tl.lane, p);
-                if (onHeader || onLane) { trackContextMenu(tl.trackId, p); return; }
-            }
-        }
-    }
-
     // Set the space in front of a placed clip to exactly `frames`, rippling
     // everything after it by the difference so the arrangement downstream keeps
     // its timing. Shrinking past zero isn't possible -- Track::ripple clamps the
@@ -4183,7 +3764,7 @@ struct App {
         {   // Scoped so no Track* is held across the modal prompt below.
             const Track* t = doc.project().findTrack(trackId);
             if (!t || index < 0 || index >= (int)t->clips.size()) return;
-            wchar_t buf[64]; swprintf(buf, 64, L"%.3f", (double)t->gapBefore(index) / rate);
+            wchar_t buf[64]; swprintf(buf, 64, L"%.3f", (double)t->gapBefore(index) / kRate);
             shown = buf;
         }
         std::wstring s = shown;
@@ -4204,7 +3785,7 @@ struct App {
                         L"Space before clip", MB_ICONINFORMATION);
             return;
         }
-        setGapBefore(trackId, index, (int64_t)(secs * rate + 0.5), L"Set space before clip");
+        setGapBefore(trackId, index, snapTimeline((int64_t)(secs * kRate + 0.5)), L"Set space before clip");
     }
 
     // --------------------------------------------------------- volume
@@ -4264,208 +3845,172 @@ struct App {
     void editMixVolume() {
         dlg::VolumeContext ctx;
         ctx.title = L"Mix volume";
-        ctx.scopeLabel = L"the whole mix — Play All, and Export Mixdown";
+        ctx.scopeLabel = L"the whole mix \u2014 Play All, and Export";
         ctx.note = L"On top of every track's and every clip's own volume. A clip played on its "
                    L"card, or exported on its own, isn't affected.";
         ctx.gain = doc.project().mixGain;
         if (dlg::volume(hwnd, ctx)) setMixVolume(ctx.gain);
     }
 
+
+    void renameTrack(int trackId) {
+        const Track* t = doc.project().findTrack(trackId);
+        if (!t) return;
+        std::wstring nm = t->name;
+        if (dlg::promptText(hwnd, L"Rename track", L"Track name:", nm)) { doc.renameTrack(trackId, nm); refresh(); }
+    }
+
+    void onRDown(POINT p) {
+        if (editorActive()) return;
+        // Not mid-gesture: a menu would take the capture the left button's drag holds.
+        if (mode != Mode::None) return;
+        if (PtInRect(&rcLibrary, p)) {
+            const CardLayout* cl = cardAt(p);
+            if (cl) { clipContextMenu(cl->clipId, p); return; }
+            libraryContextMenu(p); return;
+        }
+        if (PtInRect(&rcTimeline, p) && p.y >= rcTimeline.top + rulerH) {
+            const PlacedLayout* pl = placedAt(p);
+            if (pl) {
+                // Read the identity out now: the menu is modal, and acting on it mutates
+                // the track, so the layout entry `pl` points into is not safe afterwards.
+                const int gTrack = pl->trackId, gIndex = pl->index, gClip = pl->clipId;
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, IDM_TL_EDIT, L"Open the clip in the editor…");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, IDM_TL_GAP, L"Space before this clip…");
+                AppendMenuW(m, MF_STRING, IDM_TL_CLOSEGAP, L"Close the space before this clip");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING | (rippleMode ? MF_CHECKED : 0), IDM_TL_RIPPLE,
+                            L"Dragging a clip carries the later ones (Shift inverts)");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                if (const Clip* c = doc.project().findClip(gClip))
+                    AppendMenuW(m, MF_STRING, IDM_TL_SETVOL,
+                                (L"Set this clip's volume (now " + gainLabel(c->gain) + L")…").c_str());
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, IDM_TL_REMOVE, L"Remove from timeline");
+                POINT sp = p; ClientToScreen(hwnd, &sp);
+                int cmd = TrackPopupMenu(m, TPM_RETURNCMD, sp.x, sp.y, 0, hwnd, nullptr);
+                DestroyMenu(m);
+                if (cmd == IDM_TL_REMOVE) { doc.removePlaced(gTrack, gIndex, L"Remove clip from track"); afterHistory(); }
+                else if (cmd == IDM_TL_EDIT) openClipEditor(gClip);
+                else if (cmd == IDM_TL_GAP) editGapBefore(gTrack, gIndex);
+                else if (cmd == IDM_TL_CLOSEGAP) setGapBefore(gTrack, gIndex, 0, L"Close space before clip");
+                else if (cmd == IDM_TL_RIPPLE) toggleRippleMode();
+                else if (cmd == IDM_TL_SETVOL) editClipVolume(gClip);
+                return;
+            }
+            for (auto& tl : trackLays) {
+                if (PtInRect(&tl.header, p) || PtInRect(&tl.lane, p)) { trackContextMenu(tl.trackId, p); return; }
+            }
+        }
+    }
+
     void trackContextMenu(int trackId, POINT p) {
         const Track* t = doc.project().findTrack(trackId);
         if (!t) return;
-        bool hasClips = !t->clips.empty();
+        const auto& tracks = doc.project().tracks;
+        int idx = 0;
+        for (int i = 0; i < (int)tracks.size(); ++i) if (tracks[(size_t)i].id == trackId) idx = i;
         HMENU m = CreatePopupMenu();
-        AppendMenuW(m, MF_STRING | (hasClips ? 0 : MF_GRAYED), IDM_TRK_DENOISE,
-                    L"Voice cleaner \u2014 this track\u2026");
-        AppendMenuW(m, MF_STRING | (hasClips ? 0 : MF_GRAYED), IDM_TRK_VOICEISO,
-                    L"Remove non-voice \u2014 this track\u2026");
-        // Matching needs two distinct clips to have anything to match. "All tracks"
-        // lives here too because this is the menu someone thinking in tracks opens.
-        // Greyed only when no choice of tracks could give anything to match: a track
-        // with one clip can still open the dialog and tick another track.
-        const UINT all = match::timelineSet(doc.project()).usable() ? 0 : MF_GRAYED;
-        const UINT trk = t->clips.empty() ? MF_GRAYED : all;
-        AppendMenuW(m, MF_STRING | trk, IDM_TRK_TIMBRE, L"Match timbre \u2014 this track\u2026");
-        AppendMenuW(m, MF_STRING | trk, IDM_TRK_VOLUME, L"Match volume \u2014 this track\u2026");
+        AppendMenuW(m, MF_STRING | (t->hidden ? MF_CHECKED : 0), IDM_TRK_HIDE, L"Hide its pictures");
+        AppendMenuW(m, MF_STRING | (t->muted ? MF_CHECKED : 0), IDM_TRK_MUTE, L"Mute its sound");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | all, IDM_TRK_TIMBRE_ALL, L"Match timbre \u2014 all tracks\u2026");
-        AppendMenuW(m, MF_STRING | all, IDM_TRK_VOLUME_ALL, L"Match volume \u2014 all tracks\u2026");
-        bool trackEq = false;
-        for (const auto& pc : t->clips)
-            if (const Clip* c = doc.project().findClip(pc.clipId)) trackEq = trackEq || c->hasEq();
-        AppendMenuW(m, MF_STRING | (trackEq ? 0 : MF_GRAYED), IDM_TRK_EQ_OFF,
-                    L"Remove the EQ \u2014 this track");
+        // Up is toward the front: the top track's pictures cover the ones below.
+        AppendMenuW(m, MF_STRING | (idx > 0 ? 0 : MF_GRAYED), IDM_TRK_UP, L"Move up (in front)");
+        AppendMenuW(m, MF_STRING | (idx + 1 < (int)tracks.size() ? 0 : MF_GRAYED), IDM_TRK_DOWN,
+                    L"Move down (behind)");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        // The two volumes a track's level in the mix is set by besides its clips'.
         AppendMenuW(m, MF_STRING, IDM_TRK_SETVOL,
-                    (L"Set track volume (now " + gainLabel(t->gain) + L")\u2026").c_str());
+                    (L"Set track volume (now " + gainLabel(t->gain) + L")…").c_str());
         AppendMenuW(m, MF_STRING, IDM_TRK_MIXVOL,
-                    (L"Mix volume \u2014 all tracks (now " + gainLabel(doc.project().mixGain) + L")\u2026").c_str());
+                    (L"Mix volume — all tracks (now " + gainLabel(doc.project().mixGain) + L")…").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, IDM_TRK_RENAME, L"Rename track\u2026");
-        AppendMenuW(m, MF_STRING | (doc.project().tracks.size() > 1 ? 0 : MF_GRAYED),
-                    IDM_TRK_REMOVE, L"Remove track");
+        AppendMenuW(m, MF_STRING, IDM_TRK_RENAME, L"Rename track…");
+        AppendMenuW(m, MF_STRING | (tracks.size() > 1 ? 0 : MF_GRAYED), IDM_TRK_REMOVE, L"Remove track");
         POINT sp = p; ClientToScreen(hwnd, &sp);
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD, sp.x, sp.y, 0, hwnd, nullptr);
         DestroyMenu(m);
-        if (cmd == IDM_TRK_DENOISE) voiceCleanTrack(trackId);
-        else if (cmd == IDM_TRK_VOICEISO) removeNonVoiceTrack(trackId);
-        else if (cmd == IDM_TRK_TIMBRE)
-            matchTimbreClips(match::trackSet(doc.project(), trackId), TrackPick({ trackId }));
-        else if (cmd == IDM_TRK_VOLUME)
-            matchVolumeClips(match::trackSet(doc.project(), trackId), TrackPick({ trackId }));
-        else if (cmd == IDM_TRK_TIMBRE_ALL)
-            matchTimbreClips(match::timelineSet(doc.project()), TrackPick(allTrackIds()));
-        else if (cmd == IDM_TRK_VOLUME_ALL)
-            matchVolumeClips(match::timelineSet(doc.project()), TrackPick(allTrackIds()));
-        else if (cmd == IDM_TRK_EQ_OFF) {
-            std::vector<int> ids;
-            for (const auto& pc : t->clips) ids.push_back(pc.clipId);
-            removeEq(ids, L"track '" + t->name + L"'");
+        const bool hidden = t->hidden, muted = t->muted;   // `t` may dangle past an edit
+        if (cmd == IDM_TRK_HIDE) { doc.setTrackHidden(trackId, !hidden); viewerJumped = true; refresh(); }
+        else if (cmd == IDM_TRK_MUTE) { doc.setTrackMuted(trackId, !muted); refresh(); }
+        else if (cmd == IDM_TRK_UP || cmd == IDM_TRK_DOWN) {
+            doc.moveTrack(trackId, cmd == IDM_TRK_UP ? -1 : 1); viewerJumped = true; clampScroll(); refresh();
         }
         else if (cmd == IDM_TRK_SETVOL) editTrackVolume(trackId);
         else if (cmd == IDM_TRK_MIXVOL) editMixVolume();
-        else if (cmd == IDM_TRK_RENAME) {
-            std::wstring nm = t->name;
-            if (dlg::promptText(hwnd, L"Rename track", L"Track name:", nm)) { doc.renameTrack(trackId, nm); refresh(); }
-        }
+        else if (cmd == IDM_TRK_RENAME) renameTrack(trackId);
         else if (cmd == IDM_TRK_REMOVE) {
             if (doc.project().tracks.size() > 1) { doc.removeTrack(trackId); afterHistory(); }
         }
     }
 
-    // Right-click on the empty library area: sort the clip grid.
+    // Right-click on the empty library area: add media, sort the clip grid.
     void libraryContextMenu(POINT p) {
         HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, IDM_ADDMEDIA, L"Add media…");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         UINT flags = doc.project().library.size() > 1 ? MF_STRING : (MF_STRING | MF_GRAYED);
-        AppendMenuW(m, flags, IDM_SORT_NAME, L"Sort clips by name (A\u2013Z)");
+        AppendMenuW(m, flags, IDM_SORT_NAME, L"Sort clips by name (A–Z)");
         AppendMenuW(m, flags, IDM_SORT_TIME, L"Sort clips by time (oldest first)");
         POINT sp = p; ClientToScreen(hwnd, &sp);
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD, sp.x, sp.y, 0, hwnd, nullptr);
         DestroyMenu(m);
-        if (cmd == IDM_SORT_NAME) { doc.sortLibrary(true);  clampScroll(); refresh(); }
+        if (cmd == IDM_ADDMEDIA) addFiles();
+        else if (cmd == IDM_SORT_NAME) { doc.sortLibrary(true);  clampScroll(); refresh(); }
         else if (cmd == IDM_SORT_TIME) { doc.sortLibrary(false); clampScroll(); refresh(); }
     }
 
     void clipContextMenu(int clipId, POINT p) {
+        const Clip* self = doc.project().findClip(clipId);
+        if (!self) return;
         HMENU m = CreatePopupMenu();
-        bool sel = hasSel() && selClipId == clipId;
-        AppendMenuW(m, MF_STRING, IDM_EDIT, L"Open in editor (full window)\u2026");
+        const bool sel = selectionCovers(clipId);
+        AppendMenuW(m, MF_STRING, IDM_EDIT, L"Open in editor (full window)…");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_PLAY, L"Play / Pause");
         AppendMenuW(m, MF_STRING | (canStopClip(clipId) ? 0 : MF_GRAYED), IDM_STOPCLIP, L"Stop");
         AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_PLAYSEL, L"Play selection");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_SAVESEL, L"New clip from selection");
-        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_CROP, L"Crop to selection\u2026");
-        // The manual way to get rid of something "Remove non-voice" won't touch.
-        // Silencing keeps the clip's length (so a pause between sentences stays
-        // the length it was); deleting closes the gap.
-        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_SILENCESEL,
-                    L"Silence selection (keep timing)");
-        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_DELETESEL,
-                    L"Delete selection (close gap)");
+        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_CROP, L"Crop to selection");
+        // The sound of the selection silenced, keeping its length and its pictures --
+        // or brought back, where it was silenced before.
+        const bool allMuted = sel && selectionAllMuted(clipId);
+        AppendMenuW(m, MF_STRING | (sel && !allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
+                    L"Mute sound in selection (keep pictures)");
+        bool anyMuted = false;
+        if (sel) for (const Segment& s : segs::slice(self->segments, selStart, selEnd)) anyMuted = anyMuted || s.muted;
+        AppendMenuW(m, MF_STRING | (anyMuted ? 0 : MF_GRAYED), IDM_UNMUTESEL, L"Unmute sound in selection");
+        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_DELETESEL, L"Delete selection (close gap)");
         AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_CLEARSEL, L"Clear selection");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        // Writing audio back out. Edits only ever live in the .acep, so this is
-        // the one way to get an edited clip out as a file; "New clip from
-        // selection" above is its in-project counterpart. Greyed like the other
-        // selection entries so the option reads as available before there is one.
-        AppendMenuW(m, MF_STRING, IDM_EXPORTCLIP, L"Export clip to file\u2026");
-        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_EXPORTSEL,
-                    L"Export selection to file\u2026");
-        // The keep-the-good-part gesture in one command: the three entries above and
-        // below it (new clip from selection, export, delete clip) done back to back
-        // without the three dialogs, since the answers are the same every time. No
-        // ellipsis: it asks nothing unless the clip is on the timeline.
-        AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_SPLITOUTSEL,
-                    L"Split selection out to a WAV file (replaces this clip)");
+        // Edits live in the project; these are how they leave it as files. The file the
+        // clip came from is never written to.
+        const bool pictures = clipHasVideo(*self);
+        AppendMenuW(m, MF_STRING | (pictures ? 0 : MF_GRAYED), IDM_EXPORTCLIP, L"Export clip to video file…");
+        AppendMenuW(m, MF_STRING | (pictures && sel ? 0 : MF_GRAYED), IDM_EXPORTSEL,
+                    L"Export selection to video file…");
+        AppendMenuW(m, MF_STRING, IDM_EXPORTCLIPAUDIO, L"Export clip sound to audio file…");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        // Where the clip goes when you'd rather not drag it: the end of a track.
-        // With a single track that is one destination, and a submenu holding one
-        // item is a second click that asks a question with only one answer -- and
-        // "Add to timeline ▸" gave no hint that the answer inside was a track at
-        // all. So it flattens to a plain item naming the track. With several
-        // tracks the submenu lists them by name, which is the only way to tell
-        // them apart once they have been renamed.
         auto& tracks = doc.project().tracks;
         if (tracks.size() == 1) {
-            AppendMenuW(m, MF_STRING, IDM_ADDTL_BASE,
-                        (L"Add to \u201C" + tracks[0].name + L"\u201D").c_str());
+            AppendMenuW(m, MF_STRING, IDM_ADDTL_BASE, (L"Add to “" + tracks[0].name + L"”").c_str());
         } else if (!tracks.empty()) {
             HMENU sub = CreatePopupMenu();
-            for (int i = 0; i < (int)tracks.size(); ++i)
-                AppendMenuW(sub, MF_STRING, IDM_ADDTL_BASE + i, tracks[i].name.c_str());
+            for (int i = 0; i < (int)tracks.size() && i < 99; ++i)
+                AppendMenuW(sub, MF_STRING, IDM_ADDTL_BASE + i, tracks[(size_t)i].name.c_str());
             AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Add to track");
         }
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        // The range an effect runs over is picked here rather than inside the
-        // dialog, so it's visible before committing to opening one. The selection
-        // entry is greyed (not hidden) so it reads as an available option even
-        // when nothing is selected yet.
-        HMENU vc = CreatePopupMenu();
-        AppendMenuW(vc, MF_STRING | (selectionCovers(clipId) ? 0 : MF_GRAYED), IDM_DENOISE_SEL,
-                    L"This clip (selection)\u2026");
-        AppendMenuW(vc, MF_STRING, IDM_DENOISE, L"This clip\u2026");
-        AppendMenuW(vc, MF_STRING, IDM_DENOISE_ALL, L"All clips (whole project)\u2026");
-        AppendMenuW(vc, MF_SEPARATOR, 0, nullptr);
-        // Always enabled: capturing uses whatever clip currently holds the
-        // drag-selection (not necessarily the one right-clicked). If there is no
-        // selection yet, the handler explains how to make one.
-        AppendMenuW(vc, MF_STRING, IDM_GETPROFILE,
-                    hasSel() ? L"Capture noise from selection"
-                             : L"Capture noise from selection\u2026");
-        AppendMenuW(vc, MF_STRING, IDM_GETPROFILE_CLIP, L"Capture noise from whole clip");
-        // Apply a remembered background-noise capture straight to this clip.
-        HMENU rec = CreatePopupMenu();
-        if (noiseCaptures.empty()) {
-            AppendMenuW(rec, MF_STRING | MF_GRAYED, 0, L"(no captures yet \u2014 capture noise from a selection)");
-        } else {
-            for (size_t i = 0; i < noiseCaptures.size(); ++i)
-                AppendMenuW(rec, MF_STRING, IDM_APPLYCAP_BASE + (int)i, noiseCaptures[i].desc.c_str());
-        }
-        AppendMenuW(vc, MF_POPUP, (UINT_PTR)rec, L"Apply noise capture \u25B8");
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)vc, L"Voice cleaner (reduce noise)");
-        HMENU vi = CreatePopupMenu();
-        AppendMenuW(vi, MF_STRING | (selectionCovers(clipId) ? 0 : MF_GRAYED), IDM_VOICEISO_SEL,
-                    L"This clip (selection)\u2026");
-        AppendMenuW(vi, MF_STRING, IDM_VOICEISO, L"This clip\u2026");
-        AppendMenuW(vi, MF_STRING, IDM_VOICEISO_ALL, L"All clips (whole project)\u2026");
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)vi, L"Remove non-voice (bumps, shuffling)");
-        // The two matchers take the same ranges, in the same order, so that what
-        // "the others" means can't differ between them: this clip made like the rest
-        // of the library, the clips on the timeline made alike, or the whole library.
-        // Each entry is greyed when it has nothing to match.
-        const UINT one = match::clipToLibrary(doc.project(), clipId).usable() ? 0 : MF_GRAYED;
-        const UINT tl  = match::timelineSet(doc.project()).usable() ? 0 : MF_GRAYED;
-        const UINT lib = match::librarySet(doc.project()).usable() ? 0 : MF_GRAYED;
-        auto matchMenu = [&](int idOne, int idTl, int idLib) {
-            HMENU sub = CreatePopupMenu();
-            AppendMenuW(sub, MF_STRING | one, idOne, L"This clip, to match the others\u2026");
-            AppendMenuW(sub, MF_STRING | tl, idTl, L"Clips on the timeline (all tracks)\u2026");
-            AppendMenuW(sub, MF_STRING | lib, idLib, L"All clips (whole project)\u2026");
-            return sub;
-        };
-        HMENU tm = matchMenu(IDM_TIMBRE_ONE, IDM_TIMBRE_TL, IDM_TIMBRE_LIB);
-        // A match's EQ is a setting on the clip, so it can come off again exactly.
-        {
-            const Clip* self = doc.project().findClip(clipId);
-            bool anyEq = false;
-            for (const Clip& c : doc.project().library) anyEq = anyEq || c.hasEq();
-            AppendMenuW(tm, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(tm, MF_STRING | (self && self->hasEq() ? 0 : MF_GRAYED), IDM_EQ_OFF_ONE,
-                        L"Remove the EQ \u2014 this clip");
-            AppendMenuW(tm, MF_STRING | (anyEq ? 0 : MF_GRAYED), IDM_EQ_OFF_LIB,
-                        L"Remove the EQ \u2014 all clips");
-        }
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)tm, L"Match timbre (EQ)");
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)matchMenu(IDM_VOL_ONE, IDM_VOL_TL, IDM_VOL_LIB),
-                    L"Match volume");
-        if (const Clip* self = doc.project().findClip(clipId))
-            AppendMenuW(m, MF_STRING, IDM_SETVOL,
-                        (L"Set volume (now " + gainLabel(self->gain) + L")\u2026").c_str());
+        if (isStillClip(*self))
+            AppendMenuW(m, MF_STRING, IDM_STILLLEN,
+                        (L"Picture length (now " + fmtTime(self->durationSec()) + L")…").c_str());
+        AppendMenuW(m, MF_STRING, IDM_SETVOL, (L"Set volume (now " + gainLabel(self->gain) + L")…").c_str());
+        if (!missingSources(*self).empty())
+            AppendMenuW(m, MF_STRING, IDM_LOCATE, L"Locate the missing file…");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, IDM_RENAME, L"Rename\u2026");
+        AppendMenuW(m, MF_STRING, IDM_RENAME, L"Rename…");
         AppendMenuW(m, MF_STRING, IDM_DELETE, L"Delete clip");
 
         POINT sp = p; ClientToScreen(hwnd, &sp);
@@ -4475,82 +4020,52 @@ struct App {
         if (cmd == IDM_EDIT) openClipEditor(clipId);
         else if (cmd == IDM_PLAY) togglePlayClip(clipId);
         else if (cmd == IDM_STOPCLIP) stopClip(clipId);
-        else if (cmd == IDM_PLAYSEL) { selClipId = clipId; playSelection(); }
-        else if (cmd == IDM_SAVESEL) { selClipId = clipId; saveSelectionAsClip(); }
-        else if (cmd == IDM_CROP) { selClipId = clipId; cropSelection(); }
-        else if (cmd == IDM_SILENCESEL) removeSelectedRange(clipId, true);
-        else if (cmd == IDM_DELETESEL) removeSelectedRange(clipId, false);
+        else if (cmd == IDM_PLAYSEL) playSelection();
+        else if (cmd == IDM_SAVESEL) saveSelectionAsClip();
+        else if (cmd == IDM_CROP) cropSelection();
+        else if (cmd == IDM_MUTESEL) muteSelection(clipId, true);
+        else if (cmd == IDM_UNMUTESEL) muteSelection(clipId, false);
+        else if (cmd == IDM_DELETESEL) deleteSelection(clipId);
         else if (cmd == IDM_CLEARSEL) {
             selhist::Sel prev = curSel();
             selClipId = -1; selStart = selEnd = 0;
             recordSelChange(prev); refresh();      // undoable, like the editor's Clear selection
         }
-        else if (cmd == IDM_EXPORTCLIP) exportClipAudio(clipId, false);
-        else if (cmd == IDM_EXPORTSEL) exportClipAudio(clipId, true);
-        else if (cmd == IDM_SPLITOUTSEL) { selClipId = clipId; splitSelectionOutToFile(clipId); }
-        else if (cmd == IDM_DENOISE) voiceCleanClip(clipId);
-        else if (cmd == IDM_DENOISE_SEL) voiceCleanClipSelection(clipId);
-        else if (cmd == IDM_DENOISE_ALL) voiceCleanAllClips();
-        else if (cmd == IDM_GETPROFILE) captureNoiseProfileFromSelection();
-        else if (cmd == IDM_GETPROFILE_CLIP) captureNoiseProfileFromClip(clipId);
-        else if (cmd == IDM_VOICEISO) removeNonVoiceClip(clipId);
-        else if (cmd == IDM_VOICEISO_SEL) removeNonVoiceClipSelection(clipId);
-        else if (cmd == IDM_VOICEISO_ALL) removeNonVoiceAllClips();
-        else if (cmd == IDM_TIMBRE_ONE) matchTimbreClips(match::clipToLibrary(doc.project(), clipId));
-        else if (cmd == IDM_TIMBRE_TL)
-            matchTimbreClips(match::timelineSet(doc.project()), TrackPick(allTrackIds()));
-        else if (cmd == IDM_TIMBRE_LIB) matchTimbreClips(match::librarySet(doc.project()));
-        else if (cmd == IDM_VOL_ONE) matchVolumeClips(match::clipToLibrary(doc.project(), clipId));
-        else if (cmd == IDM_VOL_TL)
-            matchVolumeClips(match::timelineSet(doc.project()), TrackPick(allTrackIds()));
-        else if (cmd == IDM_VOL_LIB) matchVolumeClips(match::librarySet(doc.project()));
-        else if (cmd == IDM_EQ_OFF_ONE) {
-            if (const Clip* c = doc.project().findClip(clipId)) removeEq({ clipId }, L"'" + c->name + L"'");
-        }
-        else if (cmd == IDM_EQ_OFF_LIB) {
-            std::vector<int> ids;
-            for (const Clip& c : doc.project().library) ids.push_back(c.id);
-            removeEq(ids, L"all clips");
-        }
-        else if (cmd >= IDM_APPLYCAP_BASE && cmd < IDM_APPLYCAP_BASE + 100)
-            applyCaptureToClip(clipId, cmd - IDM_APPLYCAP_BASE);
+        else if (cmd == IDM_EXPORTCLIP) exportClipVideo(clipId, false);
+        else if (cmd == IDM_EXPORTSEL) exportClipVideo(clipId, true);
+        else if (cmd == IDM_EXPORTCLIPAUDIO) exportSound(clipId);
+        else if (cmd == IDM_STILLLEN) editStillLength(clipId);
         else if (cmd == IDM_SETVOL) editClipVolume(clipId);
+        else if (cmd == IDM_LOCATE) locateSources(clipId);
         else if (cmd == IDM_RENAME) renameClip(clipId);
         else if (cmd == IDM_DELETE) deleteClipConfirm(clipId);
-        else if (cmd >= IDM_ADDTL_BASE && cmd < IDM_TL_REMOVE) {
-            int idx = cmd - IDM_ADDTL_BASE;
-            if (idx < (int)tracks.size()) {
-                const Clip* c = doc.project().findClip(clipId);
-                // place at end of the track (no overlap)
-                int64_t start = 0;
-                for (auto& pc : tracks[idx].clips) start = std::max(start, pc.endFrame());
-                if (c) {
-                    // Everything needed after the edit is copied out first: placing
-                    // writes through the tracks vector `tracks` refers to, and the
-                    // Clip lives in the library vector, which can reallocate.
-                    const int trackId = tracks[idx].id;
-                    const std::wstring trackName = tracks[idx].name;
-                    const std::wstring clipName = c->name;
-                    const int64_t len = c->frames();
-                    doc.placeClip(trackId, clipId, start, placeDesc(clipName, trackId));
-                    // Scroll it into view and say where it went. Appending puts it
-                    // past everything already on the track, which on a long
-                    // arrangement is somewhere the user isn't looking; without both
-                    // of these the command appears to have done nothing at all.
-                    revealPlacement(trackId, start, start + len);
-                    toast(L"Added \u2018" + clipName + L"\u2019 to " + trackName +
-                          L" at " + fmtTime((double)start / (rate > 0 ? rate : 48000)));
-                }
-            }
-        }
+        else if (cmd >= IDM_ADDTL_BASE && cmd < IDM_TL_REMOVE) addToTrack(clipId, cmd - IDM_ADDTL_BASE);
+    }
+    // Place a clip at the end of track `idx`, show where it went and say so.
+    void addToTrack(int clipId, int idx) {
+        const auto& tracks = doc.project().tracks;
+        const Clip* c = doc.project().findClip(clipId);
+        if (!c || idx < 0 || idx >= (int)tracks.size()) return;
+        int64_t start = 0;
+        for (auto& pc : tracks[(size_t)idx].clips) start = std::max(start, pc.endFrame());
+        // Everything needed after the edit is copied out first: placing writes through
+        // the tracks vector, and the Clip lives in the library vector.
+        const int trackId = tracks[(size_t)idx].id;
+        const std::wstring trackName = tracks[(size_t)idx].name;
+        const std::wstring clipName = c->name;
+        const int64_t len = c->frames();
+        doc.placeClip(trackId, clipId, start, placeDesc(clipName, trackId));
+        revealPlacement(trackId, start, start + len);
+        toast(L"Added ‘" + clipName + L"’ to " + trackName + L" at " + fmtTime((double)start / kRate));
     }
 
     void deleteClipConfirm(int clipId) {
         const Clip* c = doc.project().findClip(clipId);
         if (!c) return;
-        if (MessageBoxW(hwnd, (L"Delete clip \"" + c->name + L"\"?\nThis also removes it from any tracks.").c_str(),
+        if (MessageBoxW(hwnd, (L"Delete clip \"" + c->name + L"\"?\nThis also removes it from any tracks. "
+                               L"The file it came from isn't touched.").c_str(),
                         L"Delete clip", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-            if (previewClipId == clipId) stopAll();
+            if (previewClipId == clipId || editClipId == clipId) { closeClipEditor(); stopAll(); }
             doc.removeClip(clipId); afterHistory();
         }
     }
@@ -4559,6 +4074,7 @@ struct App {
         switch (id) {
         case TB_ADD: addFiles(); break;
         case TB_TRACK: addTrackAndReveal(); break;
+        case TB_EXPORT: exportTimeline(); break;
         case TB_PLAYALL: playAll(); break;
         case TB_STOP: stopToStart(); break;
         case TB_UNDO: doUndo(); break;
@@ -4573,18 +4089,17 @@ struct App {
         HMENU file = CreatePopupMenu();
         AppendMenuW(file, MF_STRING, IDC_NEWPROJ, L"New Project\tCtrl+N");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(file, MF_STRING, IDC_ADDFILES, L"Add Files\u2026\tCtrl+O");
+        AppendMenuW(file, MF_STRING, IDC_ADDFILES, L"Add Media…\tCtrl+O");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(file, MF_STRING, IDC_OPENPROJ, L"Open Project\u2026");
+        AppendMenuW(file, MF_STRING, IDC_OPENPROJ, L"Open Project…");
         AppendMenuW(file, MF_STRING, IDC_SAVEPROJ, L"Save Project\tCtrl+S");
-        AppendMenuW(file, MF_STRING, IDC_SAVEPROJAS, L"Save Project As\u2026");
-        // Ticked while double-clicking a .acep file opens it with this copy of the app
-        // (setAssocCheck, as the menu opens).
-        AppendMenuW(file, MF_STRING, IDC_ASSOC, L"Open .acep projects with this app when double-clicked");
+        AppendMenuW(file, MF_STRING, IDC_SAVEPROJAS, L"Save Project As…");
+        AppendMenuW(file, MF_STRING, IDC_ASSOC, L"Open .vcep projects with this app when double-clicked");
         AppendMenuW(file, MF_STRING | (saveHistory ? MF_CHECKED : 0), IDC_SAVEHISTORY,
                     L"Store the edit history in project files");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(file, MF_STRING, IDC_EXPORTMIX, L"Export Mixdown\u2026");
+        AppendMenuW(file, MF_STRING, IDC_EXPORTVIDEO, L"Export Video…\tCtrl+E");
+        AppendMenuW(file, MF_STRING, IDC_EXPORTAUDIO, L"Export Sound…");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(file, MF_STRING, IDC_EXIT, L"Exit");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, L"File");
@@ -4594,7 +4109,7 @@ struct App {
         AppendMenuW(edit, MF_STRING, IDC_UNDO, L"Undo\tCtrl+Z");
         AppendMenuW(edit, MF_STRING, IDC_REDO, L"Redo\tCtrl+Shift+Z");
         AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(edit, MF_STRING, IDC_HISTORY, L"History\u2026\tCtrl+H");
+        AppendMenuW(edit, MF_STRING, IDC_HISTORY, L"History…\tCtrl+H");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)edit, L"Edit");
 
         HMENU track = CreatePopupMenu();
@@ -4603,35 +4118,41 @@ struct App {
         AppendMenuW(track, MF_STRING, IDC_MIXVOL, L"Mix volume (all tracks)…");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)track, L"Track");
 
-        // "Arrange", not "Timeline": this menu is about the track lanes, but a
-        // menu-bar entry called Timeline reads as "the timeline of what I have
-        // done to this project" -- i.e. the edit history, which is Edit ▸ History.
-        // One user opened it looking for exactly that. Nothing else in the app is
-        // called Arrange, so there is nothing left to confuse it with.
         HMENU arrange = CreatePopupMenu();
         AppendMenuW(arrange, MF_STRING | (rippleMode ? MF_CHECKED : 0), IDC_RIPPLEMODE,
                     L"Ripple drag: a clip carries the later ones\tShift");
+        AppendMenuW(arrange, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(arrange, MF_STRING, IDC_FORMAT, L"Project picture (size and frame rate)…");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)arrange, L"Arrange");
 
         HMENU help = CreatePopupMenu();
-        AppendMenuW(help, MF_STRING, IDC_CONTROLS, L"Controls\u2026");
+        AppendMenuW(help, MF_STRING, IDC_CONTROLS, L"Controls…");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)help, L"Help");
 
         SetMenu(hwnd, bar);
     }
 
     // Reachable from two places (the Arrange menu and a placed clip's right-click
-    // menu), so the tick on the menu-bar item and the toast both live here rather
-    // than at each call site, where they could drift apart. The toast says which way
-    // the toggle just went, because a menu that was dismissed to read its own tick
-    // is a poor way to find out.
+    // menu), so the tick and the toast both live here.
     void toggleRippleMode() {
         rippleMode = !rippleMode;
-        CheckMenuItem(GetMenu(hwnd), IDC_RIPPLEMODE,
-                      MF_BYCOMMAND | (rippleMode ? MF_CHECKED : MF_UNCHECKED));
-        toast(rippleMode ? L"Dragging a clip now carries the later ones \u2014 hold Shift for just the one"
-                         : L"Dragging a clip now moves just that one \u2014 hold Shift to carry the later ones");
+        CheckMenuItem(GetMenu(hwnd), IDC_RIPPLEMODE, MF_BYCOMMAND | (rippleMode ? MF_CHECKED : MF_UNCHECKED));
+        toast(rippleMode ? L"Dragging a clip now carries the later ones — hold Shift for just the one"
+                         : L"Dragging a clip now moves just that one — hold Shift to carry the later ones");
         refresh();
+    }
+
+    // Arrange > Project picture: the size and frame rate the timeline is made at.
+    void editFormat() {
+        VideoFormat f = doc.effectiveFormat();
+        if (!dlg::videoFormat(hwnd, f,
+                L"The timeline is shown and exported at this size and frame rate. A clip of another "
+                L"shape is fitted inside it, with black around it."))
+            return;
+        wchar_t d[96];
+        swprintf(d, 96, L"Set the project picture to %d × %d at %s fps", f.width, f.height,
+                 tb::fpsText(f.fpsNum, f.fpsDen).c_str());
+        if (doc.setFormat(f, d)) { viewerJumped = true; refresh(); }
     }
 
     void onCommand(int id) {
@@ -4641,7 +4162,8 @@ struct App {
         case IDC_OPENPROJ: openProjectFile(); break;
         case IDC_SAVEPROJ: saveProjectFile(); break;
         case IDC_SAVEPROJAS: saveProjectAs(); break;
-        case IDC_EXPORTMIX: exportMix(); break;
+        case IDC_EXPORTVIDEO: exportTimeline(); break;
+        case IDC_EXPORTAUDIO: exportSound(-1); break;
         case IDC_EXIT: SendMessageW(hwnd, WM_CLOSE, 0, 0); break;
         case IDC_UNDO: doUndo(); break;
         case IDC_REDO: doRedo(); break;
@@ -4652,38 +4174,34 @@ struct App {
         case IDC_RIPPLEMODE: toggleRippleMode(); break;
         case IDC_SAVEHISTORY: toggleSaveHistory(); break;
         case IDC_ASSOC: toggleProjectAssociation(); break;
+        case IDC_FORMAT: editFormat(); break;
         }
     }
 
-    // The mouse capture went elsewhere (`to`, or nowhere) while a gesture held it: a
-    // dialog took it, or the window was disabled under a drag. The button's release
-    // will never reach us, so the gesture would otherwise go on following the pointer
-    // with no button held -- a volume drag audibly. It is cancelled as Esc would
-    // cancel it, and one that can't be (zoom, scrolling: nothing to take back) just ends.
+    // The mouse capture went elsewhere while a gesture held it: the button's release
+    // will never reach us, so the gesture is cancelled as Esc would cancel it, and
+    // one that can't be (zoom, scrolling) just ends.
     void onCaptureLost(HWND to) {
         if (to == hwnd) return;
-        // The full-window editor keeps its gestures in editDrag, not in `mode`.
-        if (editorActive()) { if (editDrag != 0) cancelDrag(); return; }
+        scrubClipId = -1;
+        if (editorActive()) {
+            if (mode == Mode::ViewerScrub) { mode = Mode::None; refresh(); return; }
+            if (editDrag != 0) cancelDrag();
+            return;
+        }
         if (mode == Mode::None) return;
         if (!cancelDrag()) { mode = Mode::None; dragged = false; refresh(); }
     }
 
     // --------------------------------------------------------- keyboard
-    // Esc abandons the gesture in progress and puts things back as they were when
-    // it started: a selection sweep or edge-nudge restores the previous selection,
-    // a clip drag drops nothing, a volume drag puts the volume it started from back.
-    // Returns false when no such drag was running, so the caller can fall through to
-    // Esc's other meaning (closing the editor).
-    //
-    // Zoom and the scrollbars are not cancellable: they only move the view, which
-    // is no edit to take back.
+    // Esc abandons the gesture in progress and puts things back as they were when it
+    // started. Returns false when no such drag was running.
     bool cancelDrag() {
+        scrubClipId = -1;
         if (editorActive()) {
             if (editDrag == 0) return false;    // main sweep, or either fine-tune strip
             editDrag = 0; mainEdgeDrag = false;
         } else {
-            // A volume drag is put back where it started; the selection was never
-            // touched by it.
             if (isVolumeDrag(mode)) {
                 const Mode m = mode;
                 mode = Mode::None;
@@ -4693,9 +4211,6 @@ struct App {
                 refresh();
                 return true;
             }
-            // CardDrag is included because a sweep on a card *becomes* one when the
-            // pointer leaves the library, and that conversion clears the selection;
-            // cancelling has to undo that too, not just skip the drop.
             if (mode != Mode::WaveSelect && mode != Mode::CardDrag && mode != Mode::ClipMove)
                 return false;
             mode = Mode::None; waveEdgeDrag = false; rippleDrag = rippleShift = false;
@@ -4703,6 +4218,7 @@ struct App {
         selClipId = selSaveClipId; selStart = selSaveStart; selEnd = selSaveEnd;
         if (GetCapture() == hwnd) ReleaseCapture();
         dragged = false;
+        viewerJumped = true;
         refresh();
         return true;
     }
@@ -4710,19 +4226,17 @@ struct App {
     void onKey(WPARAM k) {
         bool ctrl = GetKeyState(VK_CONTROL) & 0x8000;
         bool shift = GetKeyState(VK_SHIFT) & 0x8000;
+        // A frame back or on, in whatever the viewer shows.
+        if (!ctrl && (k == VK_OEM_COMMA || k == VK_OEM_PERIOD)) { stepFrame(k == VK_OEM_PERIOD ? 1 : -1); return; }
         if (editorActive()) {
-            // Cancelling a drag takes precedence over closing: mid-gesture, Esc
-            // means "undo what I'm doing", not "throw away the whole editor".
             if (k == VK_ESCAPE) { if (!cancelDrag()) closeClipEditor(); return; }
-            // Space is the universal play/pause, not a third transport: it acts
-            // on whatever is armed (so it resumes a paused selection audition as
-            // a selection audition) and pauses anything playing, rather than
-            // taking over as a whole-clip play the way the Play button would.
             if (k == VK_SPACE) {
                 togglePreview(editClipId, previewClipId == editClipId && previewIsSel, false);
                 return;
             }
+            if (k == VK_LEFT || k == VK_RIGHT) { stepFrame(k == VK_RIGHT ? 1 : -1); return; }
             if (ctrl && (k == 'Z')) { if (shift) doRedo(); else doUndo(); return; }
+            if (ctrl && (k == 'Y')) { doRedo(); return; }
             return;
         }
         if (k == VK_ESCAPE) { cancelDrag(); return; }
@@ -4732,21 +4246,18 @@ struct App {
         if (ctrl && (k == 'O')) { addFiles(); return; }
         if (ctrl && (k == 'N')) { newProject(); return; }
         if (ctrl && (k == 'H')) { showHistory(); return; }
+        if (ctrl && (k == 'E')) { exportTimeline(); return; }
         if (k == VK_SPACE) {
             if (previewClipId >= 0 && !timelinePlaying) togglePlayClip(previewClipId);
             else playAll();
             return;
         }
-        // Scrolling the arrangement from the keyboard. A long timeline is mostly
-        // off-screen, so reaching a distant point by wheel alone is tedious; End
-        // in particular is the only quick way to get to where the arrangement
-        // actually stops.
         const int step = std::max(S(24), tlLaneVisW() / 12);
         const int page = std::max(step, tlLaneVisW() - S(40));
         if (k == VK_LEFT)  { scrollTimelineBy(-(ctrl ? page : step)); return; }
         if (k == VK_RIGHT) { scrollTimelineBy(  ctrl ? page : step);  return; }
-        if (k == VK_PRIOR) { scrollTimelineBy(-page); return; }   // Page Up
-        if (k == VK_NEXT)  { scrollTimelineBy( page); return; }   // Page Down
+        if (k == VK_PRIOR) { scrollTimelineBy(-page); return; }
+        if (k == VK_NEXT)  { scrollTimelineBy( page); return; }
         if (k == VK_HOME)  { scrollTimelineTo(0); return; }
         if (k == VK_END)   { scrollTimelineTo(INT_MAX); return; }
     }
@@ -4760,15 +4271,10 @@ struct App {
         if (PtInRect(&rcTimeline, p)) {
             bool overHeader = p.x < rcTimeline.left + trackHeaderW;
             if (ctrl) {
-                // About the pointer: the point being looked at stays under it. That
-                // is a deliberate view move, like a hand scroll, so a playhead the zoom
-                // pushes out of view isn't paged back to, undoing it (layout::followTick).
                 const int ax = std::max(0, std::min(tlLaneVisW(), (int)p.x - (int)(rcTimeline.left + trackHeaderW)));
                 zoomAbout(pxPerSec * (delta > 0 ? 1.15 : 1 / 1.15), layout::anchorAtPixel(tlScrollX, ax, pxPerFrame()));
                 followPlayhead = false;
             } else if (shift || overHeader) {
-                // Shift+wheel anywhere, or a plain wheel over the track-header
-                // column, scrolls the tracks vertically.
                 tlScrollY -= delta / 2;
             } else {
                 tlScrollX -= delta; followPlayhead = false;
@@ -4777,21 +4283,11 @@ struct App {
         }
     }
 
-    // --------------------------------------------------------- timer / playend
-    // The playhead is the only thing in the window that animates, so the timer
-    // runs fast enough for it to look continuous while something is playing and
-    // drops back to the idle housekeeping rate when nothing is. The rate matters
-    // most in the fine-tune strips: at their zoom (a few hundred ms across half
-    // the window) a 33 ms step is over a hundred pixels, which reads as a
-    // stutter however accurate the position underneath it is.
-    //
-    // The fast period is 15 ms, not 16, on purpose. WM_TIMER fires on the system
-    // clock tick, which is ~15.6 ms by default, and a requested period is rounded
-    // *up* to a whole number of ticks -- so asking for 16 ms waits two ticks and
-    // yields ~31 ms, no better than idle. (Measured: with 16 ms the playhead
-    // stepped every 33-35 ms.) Anything at or below one tick fires once per tick,
-    // and 15 ms stays sane if some other component has raised the timer
-    // resolution: it caps the repaint rate at ~66 Hz instead of running away.
+    // --------------------------------------------------------- timer / events
+    // The playhead and the picture animate, so the timer runs fast enough for them to
+    // look continuous while something plays and drops back to the idle rate when
+    // nothing does. 15 ms, not 16: WM_TIMER rounds a period up to whole system ticks
+    // (~15.6 ms), so 16 would wait two of them.
     void setTimerRate(bool playing) {
         if (playing == timerFast) return;
         timerFast = playing;
@@ -4799,31 +4295,26 @@ struct App {
     }
 
     void onTimer() {
-        // Keep the title's unsaved-changes marker (" *") in sync as edits happen.
         if (projectModified() != lastTitleDirty) { lastTitleDirty = projectModified(); setTitle(); }
         if (toastExpired()) { toastText.clear(); refresh(); }
         const bool playing = engine.isPlaying();
-        // Without a device playback waits where it is: nothing moves, so no fast ticks.
         setTimerRate(playing && engine.hasDevice());
         if (playing) {
             const uint64_t fp = timelinePlaying ? timelineFingerprint() : 0;
             syncTimelineSource(fp);
-            // A volume, however it was changed, is heard within a tick. (A paused
-            // source is brought up to date when it resumes.)
             syncPlaybackGains(fp);
             if (timelinePlaying) { playheadFrame = engine.position(); followPlayheadIfPlaying(); }
-            else if (previewClipId >= 0) previewCursor = previewBegin + engine.position();
+            else if (previewClipId >= 0) previewCursor = engine.position();
             refresh();
         }
+        updateViewer();
     }
-    // Where the sound goes, as last told the user (onDeviceChanged), so each change is
-    // told once: two messages handled after the second change say the same thing.
+    // More of a file has been read: draw it, and use its sound if it is playing.
+    void onMedia() {
+        if (store.drain()) { viewerJumped = true; refresh(); }
+    }
     PlaybackEngine::DeviceStatus outputShown;
     bool outputTold = false;
-    // Tell the user where the sound goes now (WM_APP_DEVICE): another device
-    // (headphones plugged in or unplugged, a choice in Settings), none -- playback then
-    // waits where it is and carries on once one is connected -- or one that won't open.
-    // At startup only a missing or unusable device is worth a word.
     void onDeviceChanged(bool atStartup = false) {
         const PlaybackEngine::DeviceStatus s = engine.deviceStatus();
         const bool same = outputTold && s.open == outputShown.open && s.name == outputShown.name &&
@@ -4839,22 +4330,17 @@ struct App {
             toast(L"Audio output unavailable", s.problem);
     }
     void onPlayEnd() {
-        // Source drained -- unless, by the time this arrives, the engine has been set
-        // going again (a ruler click's seek, a re-arm): the message is then about a
-        // source no longer playing, and acting on it would mark playback stopped, and
-        // move the playhead, under audio that carries on.
+        // Source drained -- unless the engine has been set going again since.
         if (engine.isPlaying()) return;
-        // Its playhead or cursor goes to the very end (transport::timelineRestAtEnd),
-        // so the next play starts from the beginning rather than replaying the tail.
         if (timelinePlaying) {
             timelinePlaying = false;
             playheadFrame = transport::timelineRestAtEnd(doc.project().timelineLengthFrames());
         }
         else if (previewClipId >= 0) previewCursor = previewEnd;
+        viewerJumped = true;
         refresh();
     }
 };
-
 // ----------------------------------------------------------------- window plumbing
 static App* g_app = nullptr;
 static void saveWindowPlacement(HWND hwnd);   // defined below (registry persistence)
@@ -4916,11 +4402,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UINT dpi = GetDpiForWindow(hwnd);
         if (dpi == 0) dpi = 96;
         const layout::CardMetrics cm = layout::cardMetrics(dpi / 96.0f);
-        RECT r = { 0, 0, cm.minW + 2 * cm.pad, 0 };
+        // One card beside the narrowest viewer, and the splitter between them.
+        RECT r = { 0, 0, cm.minW + 2 * cm.pad + MulDiv(260 + 6, (int)dpi, 96), MulDiv(560, (int)dpi, 96) };
         AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), TRUE,
                                  (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE), dpi);
         auto* mm = (MINMAXINFO*)lp;
         mm->ptMinTrackSize.x = std::max<LONG>(mm->ptMinTrackSize.x, r.right - r.left);
+        mm->ptMinTrackSize.y = std::max<LONG>(mm->ptMinTrackSize.y, r.bottom - r.top);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -4937,16 +4425,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc; GetClientRect(hwnd, &rc);
         a->computeLayout();
         a->updateTooltipRects();
+        // What the viewer shows may have changed since the last tick (a click that
+        // seeked, a drag): tell the player before drawing what it has.
+        a->updateViewer();
         a->paint(hdc, rc);
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_SETCURSOR:
         if (a && LOWORD(lp) == HTCLIENT) {
-            if (a->draggingSelEdge()) { SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); return TRUE; }
+            if (a->draggingSelEdge() || a->mode == Mode::SplitDrag) { SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); return TRUE; }
             if (a->draggingCard())   { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return TRUE; }
             POINT cp; GetCursorPos(&cp); ScreenToClient(hwnd, &cp);
-            if (a->overSelEdge(cp))        { SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); return TRUE; }
+            if (a->overSelEdge(cp) || a->overSplitter(cp)) { SetCursor(LoadCursor(nullptr, IDC_SIZEWE)); return TRUE; }
             if (a->overCardDragHandle(cp)) { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return TRUE; }
         }
         break;
@@ -4974,7 +4465,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_SHIFT) { a->latchRippleShift(); return 0; }
         a->onKey(wp); return 0;
     case WM_COMMAND: if (HIWORD(wp) == 0 && lp == 0) { a->onCommand(LOWORD(wp)); return 0; } break;
-    case WM_TIMER: a->onTimer(); return 0;
+    case WM_TIMER:
+        if (wp == kBoxTimer) {
+            // The viewer's size has settled: decode to fit it.
+            KillTimer(hwnd, kBoxTimer);
+            a->player.setBox(a->boxW, a->boxH);
+            a->viewerJumped = true;
+            a->updateViewer();
+            return 0;
+        }
+        a->onTimer();
+        return 0;
+    // More of a file has been read, or a frame decoded: draw it.
+    case WM_APP_MEDIA: if (a) a->onMedia(); return 0;
+    case WM_APP_FRAME:
+        if (a) InvalidateRect(hwnd, a->editorActive() ? &a->edViewer : &a->rcViewer, FALSE);
+        return 0;
     // Only wakes the main loop, which opens what is queued itself once it can
     // (App::openLaunchRequests). Dispatched by a modal loop, it changes nothing.
     case WM_APP_LAUNCH: return 0;
@@ -4994,7 +4500,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ---- window size/state persistence (HKCU\Software\AudioClipEditor) ----------
+// ---- window size/state persistence (HKCU\Software\VideoClipEditor) ----------
 
 static bool loadWindowPlacement(WINDOWPLACEMENT& wp) {
     HKEY k;
@@ -5016,7 +4522,7 @@ static void saveWindowPlacement(HWND hwnd) {
     RegCloseKey(k);
 }
 
-static const wchar_t* kMainClass = L"AudioClipEditorMain";
+static const wchar_t* kMainClass = L"VideoClipEditorMain";
 
 // Held by every copy from the start of runApp until its main window exists, so that
 // whether a copy is running has one answer: a copy started while another is still
@@ -5025,7 +4531,7 @@ static const wchar_t* kMainClass = L"AudioClipEditorMain";
 // copy that dies while starting leaves it abandoned, which still passes it on.
 class StartupLock {
 public:
-    StartupLock() : h(CreateMutexW(nullptr, FALSE, L"Local\\AudioClipEditor.Startup")) {}
+    StartupLock() : h(CreateMutexW(nullptr, FALSE, L"Local\\VideoClipEditor.Startup")) {}
     ~StartupLock() { release(); if (h) CloseHandle(h); }
     StartupLock(const StartupLock&) = delete;
     StartupLock& operator=(const StartupLock&) = delete;
@@ -5084,7 +4590,7 @@ static const DWORD kQuietWaitMs = 1500;
 // holding it, unless the user chose to open without waiting for another copy.
 //
 // A copy still starting is waited for (see StartupLock), and so is one busy with a
-// long job (loading a big project, a denoise): it answers once it is done, and
+// long job (an export, a big project): it answers once it is done, and
 // opening here instead would put the project in two windows. After kQuietWaitMs a
 // window says what it is waiting for and lets the user stop waiting -- open the files
 // in a new window anyway, or not at all. Stopping is safe even with the message on
@@ -5097,7 +4603,7 @@ static HandOff handToRunningCopy(const std::vector<std::wstring>& files, Startup
         if (lock.acquire(kQuietWaitMs)) return std::nullopt;
         if (files.empty()) return HandOff::OpenHere;
         switch (dlg::waitForOtherCopy(
-                    L"Audio Clip Editor is still starting in another window. " + describeFiles(files) +
+                    L"Video Clip Editor is still starting in another window. " + describeFiles(files) +
                         L" will open there once it\u2019s ready.",
                     [&] { return lock.acquire(0); })) {
         case dlg::WaitChoice::Done: return std::nullopt;
@@ -5147,7 +4653,7 @@ static HandOff handToRunningCopy(const std::vector<std::wstring>& files, Startup
                 return true;
             };
             const dlg::WaitChoice c = dlg::waitForOtherCopy(
-                L"Audio Clip Editor is busy in another window. " + describeFiles(files) +
+                L"Video Clip Editor is busy in another window. " + describeFiles(files) +
                     L" will open there as soon as it has finished.\n\nOpening in a new window "
                     L"instead could put a project in two windows, each saving over the other.",
                 [&] { return ticket.claimant() != nullptr || allGone(); });
@@ -5195,7 +4701,8 @@ static bool startCopy(const std::vector<std::wstring>& files) {
 int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args) {
     // Before any window, the hand-off's waiting window included. Tooltips are a "bar"
     // class; the matching dialogs' track list a list view.
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES |
+                                            ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icc);
     const std::vector<std::wstring> files = launchFiles(args);
     StartupLock startup;
@@ -5205,19 +4712,16 @@ int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args)
         MessageBoxW(nullptr, L"Media Foundation failed to start.", L"Error", MB_ICONERROR);
         return 1;
     }
+    media::startup(true);
 
     App app;
     if (!files.empty()) app.launchQueue.push_back(files);
     std::wstring engErr;
     const bool engineOk = app.engine.init(&engErr);
-    // Project runs at >= 48 kHz internally regardless of the device mix rate; the
-    // engine resamples to the device on playback. Source files are decoded to this
-    // rate on load, so clips of any rate/bit depth are unified into the project.
-    int devRate = app.engine.sampleRate() > 0 ? app.engine.sampleRate() : 48000;
-    app.rate = std::max(48000, devRate);
-    app.nativeRate = app.rate;
-    app.engine.setSourceRate(app.rate);
-    app.doc.init(app.rate);
+    // Every source's sound is decoded at the project's rate (kRate); the engine
+    // resamples to the device's on playback.
+    app.engine.setSourceRate(kRate);
+    app.doc.init();
 
     WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc);
     wc.style = CS_DBLCLKS;   // deliver WM_LBUTTONDBLCLK (needed for the clip editor)
@@ -5232,20 +4736,24 @@ int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args)
     // Wide enough for the whole transport toolbar on one row at 150% DPI (the
     // toolbar wraps rather than clipping when it doesn't fit, but the default
     // window shouldn't be the case that needs wrapping).
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Audio Clip Editor",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Video Clip Editor",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1700, 950,
         nullptr, nullptr, hInst, &app);
     if (!hwnd) {
         MessageBoxW(nullptr, L"The main window could not be created.", L"Error", MB_ICONERROR);
         app.engine.shutdown();
+        media::shutdown();
         mfio::shutdown();
         return 1;
     }
     g_app = &app;
+    // The workers that read files and decode pictures, reporting to this window.
+    app.store.start(hwnd, WM_APP_MEDIA);
+    app.player.start(hwnd, WM_APP_FRAME);
     // The window exists, so a copy started from here on finds it and hands over; what
     // it hands over queues behind this copy's own request, queued above.
     startup.release();
-    // A registration of .acep made by an earlier build is brought up to what this one
+    // A registration of .vcep made by an earlier build is brought up to what this one
     // writes (the project icon, say); nothing is written if this copy isn't registered.
     if (assoc::refreshRegistration(assoc::kClassesRoot, app.exe))
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
@@ -5292,8 +4800,15 @@ int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args)
             for (const std::wstring& f : files) lost += L"\n" + f;
     if (!lost.empty())
         MessageBoxW(nullptr, (L"A new window couldn't be started to open:\n" + lost).c_str(),
-                    L"Audio Clip Editor", MB_ICONWARNING);
+                    L"Video Clip Editor", MB_ICONWARNING);
+    // The workers first: they hold Media Foundation and Direct3D objects, which must
+    // go before those libraries do.
+    app.exporter.cancel();
+    app.exporter.join();
+    app.player.stop();
+    app.store.stop();
     app.engine.shutdown();
+    media::shutdown();
     mfio::shutdown();
     return 0;
 }

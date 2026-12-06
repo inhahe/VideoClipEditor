@@ -11,7 +11,7 @@ constexpr LONG64 kWaiting = 0;
 constexpr LONG64 kAbandoned = -1;
 
 std::wstring ticketName(DWORD pid, LPARAM serial) {
-    return L"Local\\AudioClipEditor.HandOff." + std::to_wstring(pid) + L"." +
+    return L"Local\\VideoClipEditor.HandOff." + std::to_wstring(pid) + L"." +
            std::to_wstring((unsigned long long)serial);
 }
 
@@ -26,7 +26,7 @@ struct TicketMemory {
 };
 
 UINT message() {
-    static const UINT m = RegisterWindowMessageW(L"AudioClipEditor.HandOff");
+    static const UINT m = RegisterWindowMessageW(L"VideoClipEditor.HandOff");
     return m;
 }
 

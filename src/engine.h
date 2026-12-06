@@ -93,31 +93,23 @@ private:
     int left_ = 0;
 };
 
-// Plays a sub-range [begin,end) of a stereo AudioBuffer at engine rate.
-class BufferSource : public IPlaybackSource {
-public:
-    BufferSource(AudioBufferPtr buf, int64_t begin, int64_t end, float gain = 1.0f);
-    int render(float* outStereo, int frames) override;
-    void seek(int64_t frame) override;      // frame relative to begin
-    int64_t position() const override { return pos_ - begin_; }
-    int64_t total() const override { return end_ - begin_; }
-    // Change the volume while it plays (any thread); `now` as LiveGain::set.
-    void setGain(float g, bool now = false) { gain_.set(g, now); }
-private:
-    AudioBufferPtr buf_;
-    int64_t begin_, end_, pos_;
-    LiveGain gain_;
-};
-
-// One placed clip on the timeline, captured for realtime mixing.
+// One stretch of sound to play: `length` frames of `buf` from its frame `bufStart`,
+// at `timelineStart` in the source's own time, captured for realtime mixing.
 struct TimelineSegment {
     AudioBufferPtr buf;
+    int64_t bufStart = 0;           // first frame of buf it plays
     int64_t timelineStart = 0;      // engine frames
     int64_t length = 0;
     float gain = 1.0f;              // clip x track x mix volume, as armed
+    // Frames faded in at the start and out at the end. A stretch begins and ends at
+    // a cut -- the edges of a clip, and the joins a deleted range leaves -- and sound
+    // cut off mid-wave clicks; a fade a couple of milliseconds long is too short to
+    // hear as one and long enough to take the click away.
+    int32_t fadeIn = 0, fadeOut = 0;
 };
 
-// Mixes all placed clips across all (unmuted) tracks from a global playhead.
+// Mixes stretches of sound -- every placed clip on the timeline, or one clip's
+// segments for its preview -- from one playhead.
 class TimelineSource : public IPlaybackSource {
 public:
     TimelineSource(std::vector<TimelineSegment> segs, int64_t totalFrames);

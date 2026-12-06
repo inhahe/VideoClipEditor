@@ -5,7 +5,9 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 
 using Microsoft::WRL::ComPtr;
@@ -40,7 +42,8 @@ void shutdown() {
     if (comStarted) { CoUninitialize(); comStarted = false; }
 }
 
-AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring* err) {
+AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring* err,
+                          int64_t offsetHns) {
     auto fail = [&](const wchar_t* m) -> AudioBufferPtr {
         if (err) *err = m;
         return nullptr;
@@ -82,17 +85,34 @@ AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring
     out->sampleRate = (int)rate;
     out->channels = (int)chans;
 
+    // Where the first sample belongs, decided by the first timestamp: frames still to
+    // skip (priming before time 0), or silence put in front (a sound starting late).
+    bool placed = false;
+    int64_t skip = 0;
     for (;;) {
         DWORD flags = 0;
+        LONGLONG ts = 0;
         ComPtr<IMFSample> sample;
         hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                                0, nullptr, &flags, nullptr, &sample);
+                                0, nullptr, &flags, &ts, &sample);
         if (FAILED(hr)) return fail(L"Error while decoding audio.");
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
             // Format changed mid-stream (rare) - just continue with what we have.
         }
         if (!sample) continue;
+        if (!placed) {
+            placed = true;
+            const int64_t startFrames =
+                (int64_t)std::llround((double)(ts - offsetHns) * (double)rate / 1e7);
+            if (startFrames > 0) {
+                // Far-fetched delays (a damaged time stamp) aren't padded to the moon.
+                const int64_t pad = std::min<int64_t>(startFrames, (int64_t)rate * 3600);
+                out->samples.assign((size_t)(pad * chans), 0.0f);
+            } else {
+                skip = -startFrames;
+            }
+        }
 
         ComPtr<IMFMediaBuffer> mbuf;
         if (FAILED(sample->ConvertToContiguousBuffer(&mbuf))) continue;
@@ -102,7 +122,9 @@ AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring
         if (FAILED(mbuf->Lock(&data, &maxLen, &curLen))) continue;
         const float* f = reinterpret_cast<const float*>(data);
         size_t n = curLen / sizeof(float);
-        out->samples.insert(out->samples.end(), f, f + n);
+        const size_t drop = (size_t)std::min<int64_t>(skip * (int64_t)chans, (int64_t)n);
+        out->samples.insert(out->samples.end(), f + drop, f + n);
+        skip -= (int64_t)(drop / chans);
         mbuf->Unlock();
     }
 
