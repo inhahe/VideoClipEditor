@@ -76,10 +76,20 @@ void draw(HDC hdc, const RECT& rc, const AudioBuffer& buf, const PeakCache& pc,
     // Stroking vertical segments is trivial by comparison and, because each column
     // is drawn independently, it also can't produce the tangles the polygon did
     // where the two edges crossed.
+    // Only the columns the clip region reaches (a playback tick repaints a strip or
+    // two), each computed exactly as in a whole draw so the two meet without a seam.
+    int xFrom = 0, xTo = W;
+    RECT clipBox;
+    if (GetClipBox(hdc, &clipBox) != ERROR) {
+        xFrom = std::max(0, (int)(clipBox.left - rc.left));
+        xTo = std::min(W, (int)(clipBox.right - rc.left));
+    }
     std::vector<POINT> pts;
     std::vector<DWORD> counts;
-    pts.reserve((size_t)W * 2);
-    counts.assign((size_t)W, 2);
+    if (xTo > xFrom) {
+        pts.reserve((size_t)(xTo - xFrom) * 2);
+        counts.assign((size_t)(xTo - xFrom), 2);
+    }
 
     auto colMinMax = [&](int64_t a, int64_t b, float& lo, float& hi) {
         if (useRaw) {
@@ -93,7 +103,7 @@ void draw(HDC hdc, const RECT& rc, const AudioBuffer& buf, const PeakCache& pc,
         }
     };
 
-    for (int x = 0; x < W; ++x) {
+    for (int x = xFrom; x < xTo; ++x) {
         int64_t a = f0 + (int64_t)(x * framesPerPx);
         int64_t b = f0 + (int64_t)((x + 1) * framesPerPx);
         if (b <= a) b = a + 1;
@@ -107,7 +117,7 @@ void draw(HDC hdc, const RECT& rc, const AudioBuffer& buf, const PeakCache& pc,
         pts.push_back({ rc.left + x, yBot });
     }
 
-    PolyPolyline(hdc, pts.data(), counts.data(), (DWORD)counts.size());
+    if (!counts.empty()) PolyPolyline(hdc, pts.data(), counts.data(), (DWORD)counts.size());
     SelectObject(hdc, op); SelectObject(hdc, ob);
     DeleteObject(pen); DeleteObject(br);
 }

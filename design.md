@@ -1488,8 +1488,42 @@ is forced to `yBot = yTop + 1` rather than vanishing; and the columns come from
 the raw samples when `framesPerPx < pc.bucketFrames` (else the cache would look
 blocky) and from `PeakCache::rangeMinMax` otherwise.
 
-`paint()` was already double-buffered (`CreateCompatibleDC` + `CreateCompatibleBitmap`
-+ `BitBlt`, with `WM_ERASEBKGND` returning 1), so no tearing work was needed.
+`paint()` was already double-buffered (a back buffer copied out with `BitBlt`,
+`WM_ERASEBKGND` returning 1), so no tearing work was needed.
+
+**4. A playback tick repaints only what moves (`ui.cpp`).** Redrawing the whole
+window each tick cost 6.5–7 ms with a library of 36 clips (nine cards on screen,
+each a strip of thumbnails over a waveform) — 45% of the 15 ms between ticks. Now:
+
+- `refreshPlaying` invalidates the toolbar's position readout (`timeRc`), the
+  viewer's header and scrub bar, and either the timeline playhead's column where it
+  was last drawn and where it is now (`paintedPlayheadX`, `playheadColumn`) or the
+  previewed card's cursor, likewise (`paintedCursorX`). The full-window editor, a
+  gesture in progress and a toast still repaint everything: what they draw follows
+  the pointer or floats over several panels.
+- The viewer's picture is invalidated only when the frame to show changes
+  (`pollViewerFrame` compares `VideoPlayer::frameFor` with `paintedFrame`). Asking
+  every tick is what keeps the player going: its queue moves on only as frames are
+  asked for, and it posts `WM_APP_FRAME` only when it fills an empty one.
+- Starting and stopping — reaching the end included — repaint everything
+  (`onTimer` sees `engine.isPlaying()` differ from the timer's rate): the play
+  buttons and the viewer's header change then.
+- `WM_PAINT` takes the update **region** (`GetUpdateRgn` before `BeginPaint`), not
+  `ps.rcPaint`: the strips a tick invalidates lie in the toolbar, the viewer and the
+  timeline, and their bounding box is most of the window. `paint()` selects it as the
+  back buffer's clip region, skips a panel, card or lane clip it doesn't reach
+  (`RectVisible`), and the drawing helpers (`fill`, `roundFill`, `textOut`, the
+  slider and icons) return early for a shape outside it — GDI lays out text and
+  shapes in full before clipping them away. `wf::draw` computes only the columns the
+  clip box reaches, each exactly as a whole draw would, so a partial redraw meets
+  the rest without a seam.
+- The back buffer (`BackBuffer`) is kept between paints and remade only when the
+  window's size changes; `paint()` brackets its drawing in `SaveDC`/`RestoreDC` so
+  nothing a painter leaves selected outlives the paint.
+
+Measured on the same library: 1.7–2.2 ms a tick, timeline or card playing, of which
+about 0.9 ms is the viewer's picture (a `StretchDIBits` of a frame decoded to the
+viewer's size, at the video's frame rate) and 0.1 ms layout.
 
 **The audio driver's clock is not linear for the first ~130 ms.** After
 `IAudioClient::Start()`, `IAudioClock` reports exactly one **~12 ms (510–530

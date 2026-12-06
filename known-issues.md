@@ -30,13 +30,3 @@ belongs in `design.md`.
 - **Proper fix:** keep frames on the GPU for the viewer: a Direct3D 11 swap chain in the
   viewer's rectangle, drawing the decoder's textures with the video processor, so only
   thumbnails and exports come back to system memory.
-
-### The whole window repaints at 66 Hz while anything plays
-
-- **Where:** `App::onTimer` → `refresh()` → `paint()`, which redraws every card,
-  thumbnail and lane into a back buffer each tick.
-- **Symptom:** with many clips in the library, playback ticks cost more than they
-  should; not yet measured where it starts to show.
-- **Proper fix:** invalidate only what moves (the viewer, the playhead's column, the
-  playing card's cursor), and draw only what intersects the update region (cards
-  outside it skipped), or cache the library in a bitmap redrawn only when it changes.

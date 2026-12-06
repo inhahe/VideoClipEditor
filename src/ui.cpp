@@ -266,6 +266,11 @@ struct App {
     int64_t shownT = -1;
     bool shownPlaying = false;
     bool viewerJumped = false;     // the position moved by a seek, not by playing on
+    // What is on screen, for invalidating only what a playback tick moves
+    // (refreshPlaying, pollViewerFrame): the picture last drawn in the viewer, and
+    // where the timeline's playhead was last drawn.
+    media::FramePtr paintedFrame;
+    int paintedPlayheadX = INT_MIN / 2, paintedCursorX = INT_MIN / 2;
     // While a selection edge is dragged, the viewer shows the frame at the edge.
     int scrubClipId = -1;
     int64_t scrubFrame = 0;
@@ -899,27 +904,98 @@ struct App {
     }
 
     // --------------------------------------------------------- painting
-    void paint(HDC hdc, const RECT& client) {
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
-        HGDIOBJ oldb = SelectObject(mem, bmp);
+    // Draw the update region `upd` (client coordinates; `bounds` is its bounding box)
+    // into a back buffer and copy it to the window. Drawing is clipped to the region,
+    // and a panel -- or a card, or a clip on a lane -- the region misses isn't drawn at
+    // all (RectVisible): while something plays, only what moves is invalidated
+    // (refreshPlaying), and the library's thumbnails and the lanes' filmstrips are
+    // most of what a whole-window paint costs.
+    void paint(HDC hdc, const RECT& client, HRGN upd, const RECT& bounds) {
+        HDC mem = back.dc(hdc, client.right, client.bottom);
+        SaveDC(mem);   // what the painters leave selected doesn't outlive the paint
         SetBkMode(mem, TRANSPARENT);
+        SelectClipRgn(mem, upd);
+        auto touches = [&](const RECT& r) { return RectVisible(mem, &r) != FALSE; };
 
-        fill(mem, client, col::bg);
+        fill(mem, bounds, col::bg);
         if (editorActive()) {
             paintEditor(mem, client);
         } else {
-            paintLibrary(mem);
-            paintViewer(mem, rcViewer);
-            fill(mem, rcSplit, mode == Mode::SplitDrag ? col::accentDk : col::bg);
-            paintTimeline(mem);
-            paintTransport(mem);
+            if (touches(rcLibrary)) paintLibrary(mem);
+            if (touches(rcViewer)) paintViewer(mem, rcViewer);
+            if (touches(rcSplit)) fill(mem, rcSplit, mode == Mode::SplitDrag ? col::accentDk : col::bg);
+            if (touches(rcTimeline)) paintTimeline(mem);
+            if (touches(rcTransport)) paintTransport(mem);
             paintDragOverlay(mem);
         }
         paintToast(mem, client);   // above both views: it reports on either
 
-        BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldb); DeleteObject(bmp); DeleteDC(mem);
+        BitBlt(hdc, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+               mem, bounds.left, bounds.top, SRCCOPY);
+        RestoreDC(mem, -1);
+    }
+    // The back buffer paint() draws in, kept from one paint to the next: a playback
+    // tick repaints a few strips, and a window-sized bitmap made for each would cost
+    // more than drawing them.
+    struct BackBuffer {
+        HDC mem = nullptr; HBITMAP bmp = nullptr; HGDIOBJ old = nullptr; int w = 0, h = 0;
+        // The buffer's DC, holding a bitmap of wantW x wantH compatible with `like`
+        // (remade when the size changes; what it held is then gone).
+        HDC dc(HDC like, int wantW, int wantH) {
+            wantW = std::max(wantW, 1); wantH = std::max(wantH, 1);
+            if (!mem) mem = CreateCompatibleDC(like);
+            if (!bmp || w != wantW || h != wantH) {
+                release();
+                bmp = CreateCompatibleBitmap(like, wantW, wantH);
+                old = SelectObject(mem, bmp);
+                w = wantW; h = wantH;
+            }
+            return mem;
+        }
+        void release() { if (bmp) { SelectObject(mem, old); DeleteObject(bmp); bmp = nullptr; } }
+        ~BackBuffer() { release(); if (mem) DeleteDC(mem); }
+    } back;
+    void invalidate(const RECT& r) { InvalidateRect(hwnd, &r, FALSE); }
+    // The strip the timeline's playhead covers at x: its line, and its handle on the ruler.
+    RECT playheadColumn(int x) const {
+        return { x - S(6), rcTimeline.top, x + S(6) + 1, rcTimeline.bottom };
+    }
+    // What moves on a playback tick: the toolbar's position readout, the viewer's
+    // timecode and scrub bar (its picture when the frame changes: pollViewerFrame), and
+    // the timeline's playhead or the previewed card's cursor. Starting and stopping
+    // repaint everything (onTimer). The full-window editor, a gesture in progress and a
+    // toast over the panels repaint everything too: what they draw follows the cursor
+    // or floats over several panels.
+    void refreshPlaying() {
+        if (editorActive() || mode != Mode::None || !toastText.empty()) { refresh(); return; }
+        invalidate(timeRc);
+        invalidate(vHead);
+        invalidate({ vScrub.left - S(5), vScrub.top, vScrub.right + S(5), vScrub.bottom });   // the knob overhangs the ends
+        if (timelinePlaying) {
+            const int x = frameToX(playheadFrame);
+            if (x != paintedPlayheadX) { invalidate(playheadColumn(paintedPlayheadX)); invalidate(playheadColumn(x)); }
+        } else if (previewClipId >= 0) {
+            const Clip* c = doc.project().findClip(previewClipId);
+            for (const CardLayout& cl : cards) {
+                if (!c || cl.clipId != previewClipId) continue;
+                const int x = cardCursorX(cl, *c);
+                if (x == paintedCursorX) continue;
+                for (int at : { paintedCursorX, x }) invalidate({ at - S(1), cl.wave.top, at + S(1) + 1, cl.wave.bottom });
+            }
+        }
+    }
+    // Where a card's playback cursor is drawn: previewCursor across its strip.
+    int cardCursorX(const CardLayout& cl, const Clip& c) const {
+        const int64_t nf = std::max<int64_t>(1, c.frames());
+        const double perPx = (double)nf / std::max(1, (int)(cl.wave.right - cl.wave.left));
+        return cl.wave.left + (int)(previewCursor / perPx);
+    }
+    // While something plays, the player's queue moves on only as frames are asked for
+    // (VideoPlayer::frameFor), and the picture changes only when the frame for now is a
+    // different one: ask each tick, and redraw the picture when it is.
+    void pollViewerFrame() {
+        if (editorActive()) return;   // repainted whole each tick, which asks
+        if (player.frameFor(viewerTarget().t) != paintedFrame) invalidate(vPic);
     }
 
     static std::wstring fmtHMSms(double s) {
@@ -1141,18 +1217,20 @@ struct App {
         textOut(h, hl, what, col::dim, fNorm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // The picture, in the shape of what is shown, on black.
-        fill(h, vPic, col::panel);
-        int sw, sh; viewerShape(v, sw, sh);
-        const RECT pic = fitRect(sw, sh, { vPic.left + S(4), vPic.top + S(4), vPic.right - S(4), vPic.bottom - S(4) });
-        fill(h, pic, col::picture);
-        bool exact = false;
-        media::FramePtr f = player.frameFor(v.t, &exact);
-        if (f) drawFrame(h, *f, fitRect(f->w, f->h, pic), f->w > pic.right - pic.left || f->h > pic.bottom - pic.top);
-        else {
-            const std::wstring why = viewerMessage(v);
-            if (!why.empty()) {
-                RECT m = { pic.left + S(10), pic.top, pic.right - S(10), pic.bottom };
-                textOut(h, m, why, col::dim, fNorm, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+        if (RectVisible(h, &vPic)) {
+            fill(h, vPic, col::panel);
+            int sw, sh; viewerShape(v, sw, sh);
+            const RECT pic = fitRect(sw, sh, { vPic.left + S(4), vPic.top + S(4), vPic.right - S(4), vPic.bottom - S(4) });
+            fill(h, pic, col::picture);
+            media::FramePtr f = player.frameFor(v.t);
+            paintedFrame = f;
+            if (f) drawFrame(h, *f, fitRect(f->w, f->h, pic), f->w > pic.right - pic.left || f->h > pic.bottom - pic.top);
+            else {
+                const std::wstring why = viewerMessage(v);
+                if (!why.empty()) {
+                    RECT m = { pic.left + S(10), pic.top, pic.right - S(10), pic.bottom };
+                    textOut(h, m, why, col::dim, fNorm, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+                }
             }
         }
         // The scrub bar: the whole of what is shown, its selection, the cursor.
@@ -1387,16 +1465,22 @@ struct App {
         }
     }
 
+    // The drawing helpers skip what falls outside the DC's clip region: a playback
+    // tick repaints a few strips (refreshPlaying), and GDI lays out text and shapes
+    // in full before clipping them away.
     static void fill(HDC h, const RECT& r, COLORREF c) {
+        if (!RectVisible(h, &r)) return;
         HBRUSH b = CreateSolidBrush(c); FillRect(h, &r, b); DeleteObject(b);
     }
     static void roundFill(HDC h, RECT r, COLORREF c, COLORREF edge, int rad) {
+        if (!RectVisible(h, &r)) return;
         HBRUSH b = CreateSolidBrush(c); HPEN p = CreatePen(PS_SOLID, 1, edge);
         HGDIOBJ ob = SelectObject(h, b), op = SelectObject(h, p);
         RoundRect(h, r.left, r.top, r.right, r.bottom, rad, rad);
         SelectObject(h, ob); SelectObject(h, op); DeleteObject(b); DeleteObject(p);
     }
     void textOut(HDC h, const RECT& r, const std::wstring& s, COLORREF c, HFONT f, UINT fmt) {
+        if (!RectVisible(h, &r)) return;   // DrawText clips to `r`
         SetTextColor(h, c); HGDIOBJ of = SelectObject(h, f);
         RECT rr = r; DrawTextW(h, s.c_str(), -1, &rr, fmt | DT_NOPREFIX);
         SelectObject(h, of);
@@ -1431,6 +1515,9 @@ struct App {
 
     void drawSlider(HDC h, const RECT& r, float gain) { drawSliderFrac(h, r, gainToFrac(gain)); }
     void drawSliderFrac(HDC h, const RECT& r, float frac) {
+        const RECT reach = { r.left - S(4), std::min<LONG>(r.top, (r.top + r.bottom) / 2 - S(6)),
+                             r.right + S(4), std::max<LONG>(r.bottom, (r.top + r.bottom) / 2 + S(6)) };   // the knob overhangs
+        if (!RectVisible(h, &reach)) return;
         int cy = (r.top + r.bottom) / 2;
         RECT trk = { r.left, cy - S(2), r.right, cy + S(2) };
         roundFill(h, trk, col::btn, col::cardEdge, S(2));
@@ -1445,6 +1532,7 @@ struct App {
     static std::wstring gainLabel(float g) { return vol::percent(g); }
 
     void paintPlayIcon(HDC h, const RECT& r, bool playing) {
+        if (!RectVisible(h, &r)) return;
         roundFill(h, r, col::accent, col::accentDk, S(4));
         int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, s = (r.right - r.left) / 4;
         HBRUSH b = CreateSolidBrush(col::bg); HGDIOBJ ob = SelectObject(h, b);
@@ -1463,6 +1551,7 @@ struct App {
     // something to stop, and dimmed otherwise, as the toolbar dims Play All when there
     // is nothing to play.
     void paintStopIcon(HDC h, const RECT& r, bool enabled) {
+        if (!RectVisible(h, &r)) return;
         roundFill(h, r, enabled ? col::accent : col::btn, enabled ? col::accentDk : col::cardEdge, S(4));
         const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, s = (r.right - r.left) / 4;
         const RECT sq = { cx - s, cy - s, cx + s, cy + s };
@@ -1670,7 +1759,7 @@ struct App {
         }
 
         for (const auto& cl : cards) {
-            if (cl.card.bottom < rcLibrary.top || cl.card.top > rcLibrary.bottom) continue;
+            if (!RectVisible(h, &cl.card)) continue;   // scrolled off, or not being repainted
             const Clip* c = doc.project().findClip(cl.clipId);
             if (!c) continue;
             bool selHere = (selClipId == cl.clipId);
@@ -1690,7 +1779,8 @@ struct App {
             const double perPx = (double)nf / std::max(1, (int)(cl.wave.right - cl.wave.left));
             if (selectionCovers(cl.clipId)) paintSelection(h, cl.wave, 0, perPx, selStart, selEnd);
             if (previewClipId == cl.clipId) {
-                const int cx = cl.wave.left + (int)(previewCursor / perPx);
+                const int cx = cardCursorX(cl, *c);
+                paintedCursorX = cx;
                 drawVLine(h, cx, cl.wave.top, cl.wave.bottom, col::playhead);
             }
             // What is wrong with it, if anything, over the pictures.
@@ -1808,7 +1898,7 @@ struct App {
         IntersectClipRect(h, rcTimeline.left + trackHeaderW, rcTimeline.top + rulerH,
                           rcTimeline.right, laneClipBottom());
         for (const auto& pl : placed) {
-            if (pl.rc.right < rcTimeline.left + trackHeaderW || pl.rc.left > rcTimeline.right) continue;
+            if (!RectVisible(h, &pl.rc)) continue;   // scrolled off, or not being repainted
             const Clip* c = doc.project().findClip(pl.clipId);
             const bool moving = dragCarries(pl.trackId, pl.index);
             if (moving && dragged) { roundFill(h, pl.rc, col::panel, col::cardEdge, S(6)); continue; }
@@ -1883,6 +1973,7 @@ struct App {
         }
         {
             int px = frameToX(playheadFrame);
+            paintedPlayheadX = px;
             if (px >= rcTimeline.left + trackHeaderW && px <= rcTimeline.right) {
                 HPEN pen = CreatePen(PS_SOLID, S(1), col::playhead); HGDIOBJ op = SelectObject(h, pen);
                 MoveToEx(h, px, rcTimeline.top + rulerH, nullptr); LineTo(h, px, laneClipBottom());
@@ -4315,6 +4406,9 @@ struct App {
         if (projectModified() != lastTitleDirty) { lastTitleDirty = projectModified(); setTitle(); }
         if (toastExpired()) { toastText.clear(); refresh(); }
         const bool playing = engine.isPlaying();
+        // Starting or stopping -- reaching the end included -- changes the play buttons
+        // and the viewer's header, which refreshPlaying leaves alone.
+        if (playing != timerFast) refresh();
         setTimerRate(playing);   // without a device it plays on a silent clock: still moving
         if (playing) {
             const uint64_t fp = timelinePlaying ? timelineFingerprint() : 0;
@@ -4322,9 +4416,10 @@ struct App {
             syncPlaybackGains(fp);
             if (timelinePlaying) { playheadFrame = engine.position(); followPlayheadIfPlaying(); }
             else if (previewClipId >= 0) previewCursor = engine.position();
-            refresh();
+            refreshPlaying();
         }
         updateViewer();
+        if (playing) pollViewerFrame();
     }
     // More of a file has been read: draw it, and use its sound if it is playing.
     void onMedia() {
@@ -4438,14 +4533,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
+        // The region itself, not just its bounds (ps.rcPaint): a tick invalidates
+        // strips in the toolbar, the viewer and the timeline, whose bounds are most
+        // of the window. A paint the system asks for without one (a PrintWindow, say)
+        // gets the bounds.
+        HRGN upd = CreateRectRgn(0, 0, 0, 0);
+        const int kind = GetUpdateRgn(hwnd, upd, FALSE);
         PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+        if (kind == NULLREGION || kind == ERROR) SetRectRgn(upd, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
         RECT rc; GetClientRect(hwnd, &rc);
         a->computeLayout();
         a->updateTooltipRects();
         // What the viewer shows may have changed since the last tick (a click that
         // seeked, a drag): tell the player before drawing what it has.
         a->updateViewer();
-        a->paint(hdc, rc);
+        a->paint(hdc, rc, upd, ps.rcPaint);
+        DeleteObject(upd);
         EndPaint(hwnd, &ps);
         return 0;
     }
