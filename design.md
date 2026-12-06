@@ -749,6 +749,12 @@ fitted and centred (`blitFit`: black bars around another shape), then the sound 
 that frame's time, mixed by a `TimelineSource` exactly as playback mixes it. A
 `Job` carries everything (spans, paths, `TimelineSegment`s holding the sound buffers),
 gathered on the UI thread. Measured in the selftest: 2 s of 480 × 270 in ~200 ms.
+Its readers are opened to **enlarge** (`Reader::open`'s `enlarge`; the viewer's and the
+thumbnails' never do): a picture smaller than the export comes out of the reader's
+video processor at the export's size, scaled as it is decoded, a still once. Without
+it `blitFit` scaled every frame in software (`media::scaled`): measured on 720p footage
+exported at 1080p, 1.0 ms to decode and 26.2 ms to scale a frame, against 2.6 ms to
+decode it straight to 1080p.
 
 **From the window.** *Export Video* (Ctrl+E, the toolbar's Export) is the timeline;
 a clip's menu exports the clip or its selection at the clip's volume, defaulting to

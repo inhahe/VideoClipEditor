@@ -233,7 +233,9 @@ bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>
         std::unique_ptr<media::Reader> rd;
         if (p != job.paths.end()) {
             rd = std::make_unique<media::Reader>();
-            if (!rd->open(p->second, W, H, nullptr)) rd.reset();
+            // Decoded at the export's size, a smaller picture enlarged by the reader's
+            // video processor: blitFit would otherwise scale every frame in software.
+            if (!rd->open(p->second, W, H, nullptr, true)) rd.reset();
         }
         if (open.size() >= 6) open.erase(open.begin());
         open.push_back({ id, std::move(rd) });

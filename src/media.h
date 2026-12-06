@@ -79,9 +79,11 @@ public:
     Reader(const Reader&) = delete;
     Reader& operator=(const Reader&) = delete;
 
-    // Open `path` for frames that fit in boxW x boxH (shape kept, upright, never
-    // enlarged). False, with the reason in `err`, if there are no pictures to read.
-    bool open(const std::wstring& path, int boxW, int boxH, std::wstring* err = nullptr);
+    // Open `path` for frames that fit in boxW x boxH (shape kept, upright), enlarged to
+    // fit only if `enlarge` -- an export, which would otherwise scale every frame of a
+    // smaller picture itself: the reader's video processor does it as it decodes. False,
+    // with the reason in `err`, if there are no pictures to read.
+    bool open(const std::wstring& path, int boxW, int boxH, std::wstring* err = nullptr, bool enlarge = false);
     bool isOpen() const;
     const Info& info() const;
     int outW() const;

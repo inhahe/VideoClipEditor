@@ -262,7 +262,7 @@ static WICBitmapTransformOptions wicTransform(UINT orientation) {
 
 // A still picture, upright, fitted into boxW x boxH (0 = full size). Null if WIC
 // can't read it; `info` is filled either way.
-static FramePtr loadStill(const std::wstring& path, int boxW, int boxH, Info& info) {
+static FramePtr loadStill(const std::wstring& path, int boxW, int boxH, Info& info, bool enlarge = false) {
     ComPtr<IWICImagingFactory> f = wicFactory();
     if (!f) return nullptr;
     ComPtr<IWICBitmapDecoder> dec;
@@ -287,7 +287,7 @@ static FramePtr loadStill(const std::wstring& path, int boxW, int boxH, Info& in
         SUCCEEDED(rot->Initialize(src.Get(), wicTransform(orient))))
         src = rot;
     int ow = info.width, oh = info.height;
-    if (boxW > 0 && boxH > 0) fitSize(info.width, info.height, boxW, boxH, false, ow, oh);
+    if (boxW > 0 && boxH > 0) fitSize(info.width, info.height, boxW, boxH, enlarge, ow, oh);
     ComPtr<IWICBitmapScaler> sc;
     if ((ow != info.width || oh != info.height) && SUCCEEDED(f->CreateBitmapScaler(&sc)) &&
         SUCCEEDED(sc->Initialize(src.Get(), (UINT)ow, (UINT)oh, WICBitmapInterpolationModeFant)))
@@ -394,7 +394,7 @@ struct Reader::Impl {
 
     void reset() { cur.reset(); pending.reset(); eos = false; landedFor = INT64_MIN; }
 
-    bool configure(bool useGpu, int boxW, int boxH, std::wstring* err) {
+    bool configure(bool useGpu, int boxW, int boxH, bool enlarge, std::wstring* err) {
         rd.Reset();
         reset();
         atStart = true;
@@ -424,7 +424,7 @@ struct Reader::Impl {
         info.rotation = vi.rotation; info.width = vi.width; info.height = vi.height;
         if (vi.fpsNum > 0) { info.fpsNum = vi.fpsNum; info.fpsDen = vi.fpsDen; }
 
-        fitSize(info.width, info.height, boxW, boxH, false, outW, outH);
+        fitSize(info.width, info.height, boxW, boxH, enlarge, outW, outH);
 
         auto setType = [&](int w, int h) -> bool {   // 0 x 0: the reader's own size
             ComPtr<IMFMediaType> t;
@@ -663,7 +663,7 @@ struct Reader::Impl {
 Reader::Reader() : d_(std::make_unique<Impl>()) {}
 Reader::~Reader() = default;
 
-bool Reader::open(const std::wstring& path, int boxW, int boxH, std::wstring* err) {
+bool Reader::open(const std::wstring& path, int boxW, int boxH, std::wstring* err, bool enlarge) {
     d_ = std::make_unique<Impl>();
     d_->path = path;
     d_->info = probe(path);
@@ -673,7 +673,7 @@ bool Reader::open(const std::wstring& path, int boxW, int boxH, std::wstring* er
     }
     if (d_->info.still) {
         Info in;
-        d_->still = loadStill(path, boxW, boxH, in);
+        d_->still = loadStill(path, boxW, boxH, in, enlarge);
         if (!d_->still) { if (err) *err = L"The picture can't be read."; return false; }
         d_->outW = d_->still->w; d_->outH = d_->still->h;
         return true;
@@ -686,8 +686,8 @@ bool Reader::open(const std::wstring& path, int boxW, int boxH, std::wstring* er
     // is on many PCs), so a reader that fails, or opens but can't produce a frame,
     // is tried again there.
     std::wstring swErr;
-    if (d_->configure(false, boxW, boxH, &swErr) && d_->frameAt(0)) return true;
-    if (hardwareDecoding() && d_->configure(true, boxW, boxH, nullptr) && d_->frameAt(0)) return true;
+    if (d_->configure(false, boxW, boxH, enlarge, &swErr) && d_->frameAt(0)) return true;
+    if (hardwareDecoding() && d_->configure(true, boxW, boxH, enlarge, nullptr) && d_->frameAt(0)) return true;
     d_->rd.Reset();
     if (err) *err = swErr.empty() ? L"The video can't be decoded (is its codec installed?)." : swErr;
     return false;

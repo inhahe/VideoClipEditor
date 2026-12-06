@@ -569,6 +569,15 @@ int runSelfTest() {
             check(halfSize.outW() == VW / 2 && f && f->w == VW / 2 && readIndex(*f, VW) == 33,
                   L"video: decoded straight to a smaller size, the right frame still");
         } else check(false, L"video: opens at a smaller size", err);
+        // An export bigger than the picture: decoded straight to it, enlarged, when asked
+        // -- and only then (the viewer and thumbnails never enlarge).
+        media::Reader twice, asIs;
+        if (twice.open(vid, VW * 2, VH * 2, &err, true) && asIs.open(vid, VW * 2, VH * 2, &err)) {
+            media::FramePtr f = twice.frameAt(tb::toHns(tb::gridStart(33, 30, 1)));
+            check(twice.outW() == VW * 2 && f && f->w == VW * 2 && f->h == VH * 2 && readIndex(*f, VW) == 33 &&
+                  asIs.outW() == VW,
+                  L"video: decoded straight to a bigger size when asked, the right frame still");
+        } else check(false, L"video: opens at a bigger size", err);
         // The sound, on the pictures' timeline: the beep that starts with frame 30.
         AudioBufferPtr snd = mfio::decodeFile(vid, kRate, &err, in.audioOffsetHns);
         const double onset = snd ? beepOnset(*snd) : -1;
@@ -713,6 +722,13 @@ int runSelfTest() {
         media::FramePtr a = ok ? rd.frameAt(0) : nullptr, b = ok ? rd.frameAt(123456789) : nullptr;
         check(a && a == b && a->w == 200 && a->h == 150 && readIndex(*a, 400) == 7 && colourAt(*a, 1, 1) == 'r',
               L"still: the same picture at any time, scaled to fit", err);
+        // Enlarged only when asked (an export bigger than the picture): the reader does
+        // it, once, rather than the export scaling every frame itself.
+        media::Reader enlarged, plain;
+        media::FramePtr bf = enlarged.open(png, 800, 600, &err, true) ? enlarged.frameAt(0) : nullptr;
+        media::FramePtr sf = plain.open(png, 800, 600, &err) ? plain.frameAt(0) : nullptr;
+        check(bf && bf->w == 800 && bf->h == 600 && readIndex(*bf, 400) == 7 && sf && sf->w == 400,
+              L"still: enlarged to fit when asked, and only then", err);
     }
 
     // ---- the mixer: offsets into a source, and the fades at every cut
