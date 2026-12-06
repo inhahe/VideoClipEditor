@@ -226,11 +226,12 @@ struct App {
     std::wstring tipText;
     RECT tipRects[TB_COUNT]{};
 
-    // A clip just made from a selection: its card is outlined until flashUntil, and one
-    // made in the full-window editor, which hides the library, is shown when it closes.
-    int flashClipId = -1;
+    // Clips just added to the library (revealClips): their cards are outlined until
+    // flashUntil. Those added while the full-window editor hides the library are shown
+    // when it closes.
+    std::vector<int> flashIds;
     DWORD flashUntil = 0;
-    int revealOnCloseId = -1;
+    std::vector<int> revealOnClose;
 
     // scroll / zoom
     int libScroll = 0, libContentH = 0;
@@ -544,7 +545,12 @@ struct App {
     }
     void closeClipEditor() {
         editClipId = -1; editDrag = 0; scrubClipId = -1; viewerJumped = true;
-        if (revealOnCloseId >= 0) { revealClip(revealOnCloseId); revealOnCloseId = -1; }
+        if (!revealOnClose.empty()) {
+            const std::vector<int> ids = std::move(revealOnClose);
+            revealOnClose.clear();
+            revealClips(ids);
+            toastText.clear();   // "...when you close the editor": the outline says it now
+        }
         refresh();
     }
 
@@ -1854,7 +1860,7 @@ struct App {
             textOut(h, spk, L"\U0001F509", col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             drawSlider(h, cl.vol, c->gain);
             textOut(h, cl.volPct, gainLabel(c->gain), col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (flashClipId == cl.clipId) {
+            if (std::find(flashIds.begin(), flashIds.end(), cl.clipId) != flashIds.end()) {
                 // Inside the card, so a repaint of the card alone takes all of it away.
                 HPEN pen = CreatePen(PS_INSIDEFRAME, S(3), col::accent);
                 HGDIOBJ op = SelectObject(h, pen), ob = SelectObject(h, GetStockObject(NULL_BRUSH));
@@ -2057,7 +2063,9 @@ struct App {
     // can arrive at once from a command line, and "unsupported" alone doesn't say which.
     void addMediaPaths(const std::vector<std::wstring>& paths) {
         std::wstring failed;
-        int added = 0;
+        std::vector<int> added;
+        std::wstring lastName;
+        const bool hadClips = !doc.project().library.empty();
         HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
         for (const auto& p : paths) {
             const media::Info in = media::probe(p);
@@ -2080,15 +2088,33 @@ struct App {
             Segment seg; seg.sourceId = id; seg.srcStart = 0;
             seg.length = in.still ? kStillDefaultFrames : s.frames;
             const std::wstring name = stemOf(p);
-            if (doc.addClip(name, { seg }, s.fileTime ? s.fileTime : nowStamp(), L"Add clip '" + name + L"'") >= 0) {
-                ++added;
+            const int clipId = doc.addClip(name, { seg }, s.fileTime ? s.fileTime : nowStamp(), L"Add clip '" + name + L"'");
+            if (clipId >= 0) {
+                added.push_back(clipId);
+                lastName = name;
                 if (const Source* so = doc.findSource(id)) store.request(*so);
             }
         }
         SetCursor(old);
         clampScroll(); refresh();
+        // New cards go at the end of the library, which in a long one is out of sight --
+        // and files can arrive from another copy of the app, unasked for in this window.
+        // Into an empty library there is nothing to tell them apart from.
+        if (!added.empty() && hadClips) {
+            const std::wstring what = added.size() == 1 ? L"‘" + lastName + L"’"
+                                                        : std::to_wstring(added.size()) + L" clips";
+            if (editorActive()) {
+                revealOnClose.insert(revealOnClose.end(), added.begin(), added.end());
+                toast(L"Added " + what + L" to the library",
+                      L"You will find " + std::wstring(added.size() == 1 ? L"it" : L"them") +
+                      L" at the end when you close the editor (Done)");
+            } else {
+                revealClips(added);
+                toast(L"Added " + what + L" to the end of the library");
+            }
+        }
         if (!failed.empty())
-            MessageBoxW(hwnd, failed.c_str(), added ? L"Some files could not be added" : L"Could not add",
+            MessageBoxW(hwnd, failed.c_str(), !added.empty() ? L"Some files could not be added" : L"Could not add",
                         MB_ICONWARNING);
     }
     static uint64_t nowStamp() {
@@ -2280,31 +2306,35 @@ struct App {
                                             L"New clip '" + name + L"' from selection");
         if (id < 0) return;
         if (editorActive()) {
-            revealOnCloseId = id;
+            revealOnClose.push_back(id);
             toast(L"Added ‘" + name + L"’ to the library",
                   L"You will find it next to ‘" + from + L"’ when you close the editor (Done)");
         } else {
-            revealClip(id);
+            revealClips({ id });
             toast(L"Added ‘" + name + L"’ to the library, next to ‘" + from + L"’",
                   L"Nothing was written to disk — right-click it ▸ " + exportCmd + L" to make a file");
         }
     }
-    // Scroll the library to `clipId`'s card and outline it for a moment: what a command
-    // just added is seen where it landed, rather than looked for.
-    void revealClip(int clipId) {
+    // Scroll the library to the cards of `ids` -- all of them if they fit, else from the
+    // first -- and outline them for a moment: what a command just added is seen where
+    // it landed, rather than looked for. Ids with no card (undone since) are skipped.
+    void revealClips(const std::vector<int>& ids) {
         clampScroll();   // lays the cards out as they are now
-        for (const CardLayout& cl : cards) {
-            if (cl.clipId != clipId) continue;
-            const int visH = rcLibrary.bottom - rcLibrary.top;
-            const int top = cl.card.top - rcLibrary.top + libScroll;   // in content space
-            libScroll = layout::scrollToReveal(libScroll, visH, top, top + (cl.card.bottom - cl.card.top),
-                                               layout::cardMetrics(sc).pad, std::max(0, libContentH - visH));
-            clampScroll();
-            flashClipId = clipId;
-            flashUntil = GetTickCount() + 2500;
-            refresh();
-            return;
-        }
+        int top = INT_MAX, bottom = INT_MIN;
+        for (const CardLayout& cl : cards)
+            if (std::find(ids.begin(), ids.end(), cl.clipId) != ids.end()) {
+                top = std::min(top, (int)cl.card.top);
+                bottom = std::max(bottom, (int)cl.card.bottom);
+            }
+        if (top > bottom) return;
+        const int visH = rcLibrary.bottom - rcLibrary.top;
+        const int toContent = libScroll - rcLibrary.top;
+        libScroll = layout::scrollToReveal(libScroll, visH, top + toContent, bottom + toContent,
+                                           layout::cardMetrics(sc).pad, std::max(0, libContentH - visH));
+        clampScroll();
+        flashIds = ids;
+        flashUntil = GetTickCount() + 2500;
+        refresh();
     }
 
     // Crop only trims the clip in the project (undoable). The file on disk is never
@@ -2485,9 +2515,9 @@ struct App {
     // deliberately survive: they are about how the user works, not about this project.
     void resetForAnotherProject() {
         stopAll();
-        revealOnCloseId = -1;   // before closing the editor, which would show it
+        revealOnClose.clear();   // before closing the editor, which would show them
         closeClipEditor();
-        flashClipId = -1;
+        flashIds.clear();
         // A volume drag still under way was on the old project. Cancelling it would put
         // its starting volume back -- into the new one, whose clip or track of the same
         // id is another, and whose mix volume is its own -- so it is just let go.
@@ -4744,7 +4774,7 @@ struct App {
     void onTimer() {
         if (projectModified() != lastTitleDirty) { lastTitleDirty = projectModified(); setTitle(); }
         if (toastExpired()) { toastText.clear(); refresh(); }
-        if (flashClipId >= 0 && (int)(GetTickCount() - flashUntil) >= 0) { flashClipId = -1; refresh(); }
+        if (!flashIds.empty() && (int)(GetTickCount() - flashUntil) >= 0) { flashIds.clear(); refresh(); }
         const bool playing = engine.isPlaying();
         // Starting or stopping -- reaching the end included -- changes the play buttons
         // and the viewer's header, which refreshPlaying leaves alone.

@@ -18,7 +18,8 @@ same way, with pictures.
   in a word-wrapped grid of cards, each with a **strip of thumbnails** over its
   **waveform**, and fill in as the files are read in the background. Card widths are
   **proportional to clip length** at the same scale as the timeline, and the **Scale**
-  slider in the toolbar zooms both together.
+  slider in the toolbar zooms both together. Clips added to a library that already
+  has some go at its end; it scrolls to them and outlines them for a moment.
 - **Nothing you load is ever changed.** A clip is a list of stretches of its file;
   cropping, cutting and muting change that list, never the file. Projects keep
   references to your files, not copies, so they stay small.

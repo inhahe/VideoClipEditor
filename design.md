@@ -1106,25 +1106,33 @@ which `placeClip` can reallocate, so the track id, track name, clip name and cli
 length are copied out *before* the edit and only the copies are used for
 `revealPlacement` and the toast.
 
-### Revealing a new clip in the library — `revealClip`
+### Revealing new clips in the library — `revealClips`
 
-*New clip from selection* has the same problem in the library: the new card can land
-off-screen, and a command whose result is not seen reads as one that did nothing — or,
-since the commands people look for beside it are *Crop to selection* (trim the clip
-itself) and an export (make a file), as one that did something else. So:
+The library has the same problem: a new card can land off-screen, and a command whose
+result is not seen reads as one that did nothing. `revealClips(ids)` scrolls the
+library with `layout::scrollToReveal` over the span of those cards (all of them if they
+fit, else from the first; the card padding as the margin) and outlines them in the
+accent colour (`flashIds`, cleared by the timer at `flashUntil`, 2.5 s). Clips added
+while the full-window editor hides the library are kept in `revealOnClose` and
+revealed by `closeClipEditor`, which also drops the toast that promised them.
+`resetForAnotherProject` clears both lists first: clip ids start at 1 in every project.
+
+**Add Media** (`addMediaPaths`, also how files handed over by another copy of the app
+arrive) appends at the end of the library; it reveals what it added and toasts
+"Added ‘x’ / N clips to the end of the library" — except into an empty library, where
+everything is new and nothing needs telling apart.
+
+**New clip from selection** is also mistaken for the two commands people look for
+beside it, *Crop to selection* (trim the clip itself) and an export (make a file). So:
 
 - `Document::addClipFromRange` inserts the clip right after its source, behind the run
   of clips there that use none but the source's media (`afterPieces`: the pieces cut
   from it before), so the pieces of a take sit beside it in the order they were made.
-- `revealClip(id)` scrolls the library with `layout::scrollToReveal` (the card's
-  content-space top and bottom, the card padding as the margin) and outlines the card
-  in the accent colour (`flashClipId`, cleared by the timer at `flashUntil`, 2.5 s).
 - The name prompt (`dlg::promptText`'s `note`) says beforehand where the clip goes,
   that the original is left as it is (Crop to selection is the other command), and
-  that nothing is written to disk until it is exported; a toast says it again after.
-- Made in the full-window editor, which hides the library, the clip is remembered in
-  `revealOnCloseId` and revealed by `closeClipEditor`. `resetForAnotherProject`
-  clears both ids first: clip ids start at 1 in every project.
+  that nothing is written to disk until it is exported, naming the export the clip's
+  menu offers (video, or sound for a piece without pictures); a toast says it again
+  after, and `revealClips` shows the card.
 
 There is one more coupling, in `computeLayout()`: the tracks pane is sized *to
 just fit* its tracks, so introducing a horizontal bar would push the bottom lane
