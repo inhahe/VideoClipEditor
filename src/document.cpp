@@ -50,22 +50,9 @@ void Document::init() {
     markSaved();
 }
 
-VideoFormat Document::effectiveFormat() const {
-    if (project_.format.set()) return project_.format;
-    VideoFormat f;
-    for (const Clip& c : project_.library)
-        for (const Segment& s : c.segments) {
-            const Source* so = findSource(s.sourceId);
-            if (!so || !so->hasVideo || so->width <= 0) continue;
-            f.width = so->width; f.height = so->height;
-            f.fpsNum = so->hasFps() ? so->fpsNum : 30;
-            f.fpsDen = so->hasFps() ? so->fpsDen : 1;
-            return f;
-        }
-    return f;
-}
-
 // The first video among `segs`, as a format: what a project without one takes on.
+// Not a still: a photo's size (a camera's 6000 x 4000) is no picture to make a video
+// in, and no frame rate.
 static bool formatFrom(const Document& d, const std::vector<Segment>& segs, VideoFormat& f) {
     for (const Segment& s : segs) {
         const Source* so = d.findSource(s.sourceId);
@@ -78,9 +65,32 @@ static bool formatFrom(const Document& d, const std::vector<Segment>& segs, Vide
     return false;
 }
 
+VideoFormat Document::effectiveFormat() const {
+    if (project_.format.set()) return project_.format;
+    VideoFormat f;
+    for (const Clip& c : project_.library)
+        if (formatFrom(*this, c.segments, f)) return f;
+    return VideoFormat{};
+}
+
+std::vector<Segment> Document::canonical(std::vector<Segment> segs) const {
+    std::vector<Segment> out;
+    for (Segment s : segs) {
+        const Source* so = findSource(s.sourceId);
+        const bool still = so && so->still;
+        if (still) { s.srcStart = 0; s.muted = false; }
+        if (still && s.length > 0 && !out.empty() && out.back().sourceId == s.sourceId) {
+            out.back().length += s.length;
+            continue;
+        }
+        out.push_back(s);
+    }
+    return segs::normalize(std::move(out));
+}
+
 int Document::addClip(const std::wstring& name, std::vector<Segment> segs, uint64_t timestamp,
                       const std::wstring& undoDesc) {
-    segs = segs::normalize(std::move(segs));
+    segs = canonical(std::move(segs));
     if (segs.empty()) return -1;
     Clip c;
     c.id = project_.nextClipId++;
@@ -101,7 +111,7 @@ int Document::addClipFromRange(int srcClipId, int64_t begin, int64_t end,
                                const std::wstring& name, const std::wstring& undoDesc) {
     const Clip* src = project_.findClip(srcClipId);
     if (!src) return -1;
-    std::vector<Segment> segs = segs::slice(src->segments, begin, end);
+    std::vector<Segment> segs = canonical(segs::slice(src->segments, begin, end));
     if (segs.empty()) return -1;
     Clip c;
     c.id = project_.nextClipId++;
@@ -207,7 +217,7 @@ void Document::refitPlacements(int clipId) {
 bool Document::setClipSegments(int id, std::vector<Segment> segs, const std::wstring& desc) {
     Clip* c = project_.findClip(id);
     if (!c) return false;
-    segs = segs::normalize(std::move(segs));
+    segs = canonical(std::move(segs));
     if (segs.empty()) return false;
     bool same = segs.size() == c->segments.size();
     for (size_t i = 0; same && i < segs.size(); ++i) same = sameSegment(segs[i], c->segments[i]);

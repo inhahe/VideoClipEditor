@@ -2804,10 +2804,12 @@ struct App {
         MessageBoxW(hwnd, msg.c_str(), title.c_str(), MB_ICONWARNING);
     }
 
-    // The export dialog's defaults: the project's picture, a standard bit rate.
+    // The export dialog's defaults: the project's picture -- made a size the encoder
+    // takes (vexport::fitEncoder) -- and a standard bit rate.
     vexport::Options exportDefaults(const VideoFormat& f) const {
         vexport::Options o;
-        if (f.set()) { o.width = f.width & ~1; o.height = f.height & ~1; o.fpsNum = f.fpsNum; o.fpsDen = f.fpsDen; }
+        if (f.set()) { o.width = f.width; o.height = f.height; o.fpsNum = f.fpsNum; o.fpsDen = f.fpsDen; }
+        vexport::fitEncoder(o.width, o.height);
         o.videoKbps = vexport::suggestedKbps(o.width, o.height, o.fpsNum, o.fpsDen, 1);
         return o;
     }
@@ -4219,8 +4221,13 @@ struct App {
         AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_CROP, L"Crop to selection");
         // The sound of the selection silenced, keeping its length and its pictures --
         // or brought back, where it was silenced before.
+        // Not where the selection has no sound to mute (a still, a silent video).
         const bool allMuted = sel && selectionAllMuted(clipId);
-        AppendMenuW(m, MF_STRING | (sel && !allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
+        bool soundInSel = false;
+        if (sel)
+            for (const Segment& s : segs::slice(self->segments, selStart, selEnd))
+                if (const Source* so = sourceOf(s.sourceId)) soundInSel = soundInSel || so->hasAudio;
+        AppendMenuW(m, MF_STRING | (soundInSel && !allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
                     L"Mute sound in selection (keep pictures)");
         bool anyMuted = false;
         if (sel) for (const Segment& s : segs::slice(self->segments, selStart, selEnd)) anyMuted = anyMuted || s.muted;

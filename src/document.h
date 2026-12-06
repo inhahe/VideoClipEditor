@@ -108,8 +108,9 @@ public:
 
     // --- The picture's size and rate -----------------------------------------
     bool setFormat(const VideoFormat& f, const std::wstring& desc);
-    // The format the project has, or failing that the one its first video would give
-    // it -- what the viewer and export use when the project has none set.
+    // The format the project has, or failing that the one its first video (not a
+    // still) would give it -- what the viewer and export use when the project has none
+    // set. Unset when it has neither.
     VideoFormat effectiveFormat() const;
 
     // --- Project I/O -----------------------------------------------------------
@@ -176,6 +177,13 @@ private:
     // Give every placement of `clipId` the clip's length, and push later clips along
     // any track where that made two overlap.
     void refitPlacements(int clipId);
+    // `segs` in the form a clip keeps them (segs::normalize), and with a still's made
+    // plain: every frame of a still is the one picture, and it has no sound, so where
+    // in it a segment starts and whether it is muted mean nothing -- they are made 0
+    // and unmuted, and neighbouring pieces of one still join. Deleting the middle of a
+    // still's selection leaves one shorter still, not two pieces (which would lose it
+    // its "Picture length…"), and muting it changes nothing.
+    std::vector<Segment> canonical(std::vector<Segment> segs) const;
 
     Project project_;
     ViewState view_;

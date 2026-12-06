@@ -896,6 +896,42 @@ int runSelfTest() {
         const int sb = d.addSource(s2);
         check(sa == sa2 && sb != sa && d.findSource(sb), L"document: the same file is one source; a changed one another");
         check(!d.effectiveFormat().set(), L"document: an empty project has no picture yet");
+        {
+            // Photos alone don't give a project its picture: a camera's 6000 x 4000 is no
+            // size to make a video in (Windows' encoder refuses it), and has no rate.
+            Document ph; ph.init();
+            Source st; st.path = L"C:\\fake\\photo.jpg"; st.frames = 0; st.hasVideo = true; st.still = true;
+            st.width = 6000; st.height = 4000;
+            const int sp = ph.addSource(st);
+            const int pc = ph.addClip(L"photo", { { sp, 0, kStillDefaultFrames } }, 1, L"Add clip 'photo'");
+            check(!ph.project().format.set() && !ph.effectiveFormat().set(),
+                  L"document: photos alone don't set the project's picture",
+                  std::to_wstring(ph.effectiveFormat().width) + L" x " + std::to_wstring(ph.effectiveFormat().height));
+            // A still's middle deleted: one shorter still, not two pieces of it (which
+            // lost it its "Picture length…"); its sound muted: nothing to do, no step.
+            const std::vector<Segment> whole = ph.project().findClip(pc)->segments;
+            ph.setClipSegments(pc, segs::cut(whole, kRate, 2 * kRate), L"Delete selection");
+            const Clip* cut = ph.project().findClip(pc);
+            const size_t steps = ph.history().size();
+            const bool muted = ph.setClipSegments(pc, segs::setMuted(cut->segments, 0, kRate, true), L"Mute");
+            cut = ph.project().findClip(pc);
+            check(cut->segments.size() == 1 && cut->segments[0].length == kStillDefaultFrames - kRate &&
+                  cut->segments[0].srcStart == 0 && !muted && ph.history().size() == steps,
+                  L"document: a still with its middle deleted is one shorter still; muting it changes nothing",
+                  std::to_wstring(cut->segments.size()) + L" pieces");
+        }
+        {
+            // An export's default size, made one Windows' encoder takes: 4096 a side and
+            // 36,864 macroblocks at most, the shape kept; sizes that fit are left alone.
+            int a = 6000, b = 4000, c = 1920, e = 1080, g = 3840, k = 2160, m = 5120, n = 2880, p = 2160, q = 3840;
+            vexport::fitEncoder(a, b); vexport::fitEncoder(c, e); vexport::fitEncoder(g, k);
+            vexport::fitEncoder(m, n); vexport::fitEncoder(p, q);
+            auto ok = [](int w, int h) { return w <= 4096 && h <= 4096 && ((w + 15) / 16) * ((h + 15) / 16) <= 36864 && !(w & 1) && !(h & 1); };
+            check(ok(a, b) && std::fabs((double)a / b - 1.5) < 0.01 && a > 3600 && ok(m, n) && m > 3900 &&
+                  c == 1920 && e == 1080 && g == 3840 && k == 2160 && p == 2160 && q == 3840,
+                  L"export: a default size too big for the encoder is made one it takes, in the same shape",
+                  std::to_wstring(a) + L" x " + std::to_wstring(b) + L", " + std::to_wstring(m) + L" x " + std::to_wstring(n));
+        }
         const int c = d.addClip(L"a", { { sa, 0, 480000 } }, 1, L"Add clip 'a'");
         check(d.project().format.width == 1920 && d.project().format.fpsNum == 30,
               L"document: the first video sets the project's picture");

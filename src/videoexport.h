@@ -28,6 +28,13 @@ struct Options {
 // file) .. 2 (high): bits per pixel per frame of 0.07 / 0.12 / 0.2.
 int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality);
 
+// `w` x `h` made the largest size of its shape, no larger, that Windows' own H.264
+// encoder takes: 4096 a side at most, and level 5.2's 36,864 macroblocks (4096 x 2304);
+// even. A graphics card's encoder may take more, and an export tries it first, but the
+// software one is what every PC has and what a default must fit: a camera's 6000 x 4000
+// photo, or a 5K video, is refused as it is.
+void fitEncoder(int& w, int& h);
+
 // The low level: frames and sound in, an MP4 out. Times are the caller's, in hns.
 // The file is written beside `path` (mfio::tempBeside) and moved there by finish():
 // until then, whatever is at `path` -- an earlier export being replaced -- is left

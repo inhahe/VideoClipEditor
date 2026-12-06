@@ -544,6 +544,16 @@ a clip of it lasts `kStillDefaultFrames` (5 s) to begin with and as long as its
 (`WICBitmapInterpolationModeFant`), premultiplied so transparency comes out over black,
 and answers every time with that one frame.
 
+A still never gives the project its picture: the first *video* does (`formatFrom`,
+which `effectiveFormat` uses too) — a camera's 6000 × 4000 is no size to make a video in
+(Windows' encoder refuses it) and a photo has no frame rate. A still's segments are kept
+plain (`Document::canonical`, wherever a clip's segments are set): start 0, unmuted, and
+neighbouring pieces of one still joined, since every frame is the one picture and there
+is no sound. Deleting the middle of a still's selection so leaves one shorter still,
+which keeps its *Picture length…* (`isStillClip` wants one segment), and muting it
+changes nothing (no history step); the menu's *Mute sound in selection* is greyed where
+the selection has no sound.
+
 
 ## Reading files in the background (`mediastore.{h,cpp}`)
 
@@ -724,6 +734,14 @@ out upside down — and the Sink Writer converts them for the encoder. It opens 
 graphics card's encoder allowed (`MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`), then
 without, then without the profile, since an encoder that refuses one setting has
 refused only that. `abandon()` releases it and deletes the file.
+
+**The default size fits the encoder.** `exportDefaults` makes the project's (or a
+clip's) size one Windows' H.264 encoder takes (`vexport::fitEncoder`: 4096 a side and
+level 5.2's 36,864 macroblocks — 4096 × 2304 — at most, the shape kept, even). Measured
+here: the graphics card's encoder took up to 4096 × 4096 but nothing wider than 4096,
+and 5120 × 2880, 4608 × 2592 and 6000 × 4000 were refused outright; Windows' software
+encoder, the fallback every PC has, takes level 5.2. A size typed into the dialog is
+taken as it is, and the encoder's refusal says why.
 
 **`render(job)`** writes each frame of the job's frame grid: black, then the span's
 frame there (`frameAt`, exact, at the output size — decoding forward, one frame each)

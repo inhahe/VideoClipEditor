@@ -98,8 +98,8 @@ same way, with pictures.
   a clip's menu, a clip's) as WAV, MP3, AAC or WMA. If an export's sound went past full
   scale (and so was clipped), it says by how much, and what mix volume — or clip
   volume — would fit.
-- **The project's picture.** The first video you add sets the project's size and frame
-  rate; *Arrange ▸ Project picture…* changes them. The timeline is shown and exported
+- **The project's picture.** The first video you add (not a photo) sets the project's
+  size and frame rate; *Arrange ▸ Project picture…* changes them. The timeline is shown and exported
   at that shape.
 - **Files that have moved.** A clip whose file isn't where it was says so on its card;
   right-click → *Locate the missing file…* and pick it, and every clip using it is

@@ -25,6 +25,20 @@ int suggestedKbps(int width, int height, int fpsNum, int fpsDen, int quality) {
     return std::max(1000, std::min(150000, k));
 }
 
+void fitEncoder(int& w, int& h) {
+    w = std::max(2, w); h = std::max(2, h);
+    auto fits = [](int a, int b) {
+        return a <= 4096 && b <= 4096 && (int64_t)((a + 15) / 16) * ((b + 15) / 16) <= 36864;
+    };
+    if (fits(w & ~1, h & ~1)) { w &= ~1; h &= ~1; return; }
+    // Scaled to the nearer limit, then down in small steps until the even sizes fit.
+    double s = std::min({ 4096.0 / w, 4096.0 / h, std::sqrt(36864.0 * 256.0 / ((double)w * h)) });
+    for (;; s *= 0.995) {
+        const int a = std::max(2, (int)(w * s) & ~1), b = std::max(2, (int)(h * s) & ~1);
+        if (fits(a, b)) { w = a; h = b; return; }
+    }
+}
+
 // ---------------------------------------------------------------- VideoWriter
 struct VideoWriter::Impl {
     ComPtr<IMFSinkWriter> w;
