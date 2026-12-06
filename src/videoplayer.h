@@ -61,8 +61,8 @@ public:
     // Open source `sourceId` afresh when it is next shown: its file was located, maybe
     // at the path it had (a file put back). What is shown is decoded again.
     void reload(int sourceId);
-    // Close every file and forget why any couldn't be opened: another project, whose
-    // source ids are its own.
+    // Close every file, forget why any couldn't be opened, and drop what is shown:
+    // another project, whose source ids are its own. Nothing shows until show().
     void forgetAll();
 
 private:

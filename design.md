@@ -398,7 +398,9 @@ came back normal-sized.) The saved size and position always apply.
     at once by `play`/`resume`, which signal the loop's event), the loop moves the
     source on by the time that has passed — rendering it into a scratch buffer, so a
     source's own end is reached and reported as it would be — and `position()`, having
-    no device clock, answers the source's position. The pictures follow it as they
+    no device clock, answers the source's position. While a device plays, the silent
+    clock is disarmed every pass of the loop: should the device go, it starts afresh
+    rather than making up the whole time since it last ran. The pictures follow it as they
     follow a device, and the sound is heard from wherever playback has got to once a
     device opens. A stall of more than a second (the machine asleep) moves it on by a
     second, not by the whole gap. (The audio editor waited where it was instead; with
@@ -575,6 +577,13 @@ playback with nothing said. Both lanes look into the file, so either may find it
 unreadable; each marks only its own part done, so the pictures failing (a video codec
 that isn't installed) leaves the sound still to come, and an export waits for it.
 
+**Pictures are checked before thumbnails.** The pictures lane takes every queued
+*check* (`checkPictures`: probe, and open a reader — decode the first frame) before any
+file's thumbnails, and marks `picturesChecked`, and `picturesFailed` with the reason where
+they can't be decoded. A video export waits for that as well as for the sound, so it
+knows of every file it would come out black for without waiting behind other files'
+thumbnails.
+
 **Thumbnails are key frames first.** One every half second, or 300 across the file if
 that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
 than the last). Where key frames are further apart than the step, several times land on
@@ -584,16 +593,24 @@ decoder), and a time landing where the last did isn't decoded again — on a 2-m
 screen recording with key frames 10 s apart, 12 decodes instead of 240. That pass is quick whatever the file (on 4K footage an exact decode of
 every target would take longer than the footage lasts), and the source is *Ready* once
 it is done. A file whose key frames are far apart gets few distinct ones that way; where
-fewer than 70% of the targets came out distinct, and decoding the whole file is
-estimated (from the key frames' own decode time, which overstates it) at under 20 s, a
-second pass decodes forward through the file once and replaces them with the exact
-frames (`Result::replaceThumbs`). `thumbAt(f)` picks the nearest by time. 160 × 90 at
+fewer than 70% of the targets came out distinct, a second pass decodes forward through
+the file once and replaces them with the exact frames (`Result::replaceThumbs`) — only
+where it is one pass forward (the step within the reader's forward reach,
+`media::kForwardHns`: 7.5 minutes of video at most), where decoding the whole file is
+estimated at under 20 s (from the time the key-frame pass's own decodes took, which
+overstates it; with none to go by, it is tried), and given up, the key frames kept, if
+it runs past 20 s all the same. `thumbAt(f)` picks the nearest by time. 160 × 90 at
 most, about 57 KB each.
 
 **Frame times.** Between the two passes the loader reads where every frame starts
-(`media::frameTimes`): the compressed samples' presentation times, read without
-decoding — demuxing an hour of video takes seconds — sorted (B-frames are stored out of
-order) and corrected by the edit list. `SourceMedia::frameEdges(f)` gives the frame
+(`media::frameTimes`): for an MP4 / QuickTime file, from its sample tables
+(`mp4::videoTimes`: `stts` the decode times, `ctts` the offsets to when each shows), in a
+moment however long the file; for anything else, the compressed samples' presentation
+times, read without decoding but read all the same — the whole video stream from disk,
+minutes for an hour of 4K on a hard disk. Sorted (B-frames are stored out of order) and
+corrected by the edit list. Tables that don't add up (a count past what is there, or not
+covering every sample) give nothing, and the samples are read instead; a fragmented
+file's tables hold no samples, so it is read too. `SourceMedia::frameEdges(f)` gives the frame
 showing at a source frame and where the next one starts.
 
 **Generations.** `clear()` (another project opened) and `stop()` bump a generation;
@@ -638,8 +655,11 @@ later spacing is kept.
 the clip plays at that point (`App::clipFrameEdges`, `snapClip`): the file's own frame
 times once the loader has read them, exact even for a variable frame rate, and its
 nominal rate's grid until then — and never out of the segment the edge is in. So a cut
-never splits a frame, and a stretch of sound alone keeps every sample. Frame steps
-(`,` `.`) and the fine-tune strips' frame ticks go by the same edges. Timeline positions — drops, moves, the
+never splits a frame, and a stretch of sound alone keeps every sample — past a file's
+last frame too, where its sound runs on (`frameEdges` says there is no frame there: the
+last lasts as long as the one before it). Before pictures that start late, the stretch up
+to the first is a frame of its own, so a step on from the start lands on the first
+picture. Frame steps (`,` `.`) and the fine-tune strips' frame ticks go by the same edges. Timeline positions — drops, moves, the
 playhead, a typed gap — snap to the project's grid (`snapTimeline`); a snap onto a
 neighbour's edge is exact, and wins.
 
@@ -698,7 +718,9 @@ small test video and asking continually. The clock is the engine's *heard* posit
 playhead uses, so the pictures follow what is heard rather than what was rendered.
 **Paused or scrubbing**, it decodes the one frame asked for: first the key frame
 (`keyFrameAt`, quick) when the exact frame is a seek away, posted at once, then the
-exact one. A newer request in between drops the older one, so scrubbing shows key
+exact one — unless the key frame starts at the very time asked for. A key frame's own
+duration doesn't say it is the frame there (a stored duration may be the nominal one,
+short of the next frame); the frame after it does, and reading that is the exact pass. A newer request in between drops the older one, so scrubbing shows key
 frames as fast as they decode and the exact frame where it stops.
 
 Readers are kept per source and path, the six least recently used open. A source id
@@ -707,8 +729,10 @@ a located source keeps its id with a new path, so a reader is found by both, and
 a file that wouldn't open (`problem(id, path)`, the reason, which the viewer says
 instead of showing black without a word). Locate also calls `reload(id)`, which closes
 the source's reader and forgets its problem: the file may have been put back where it
-was. Another project calls `forgetAll()`, which closes every file at once (the worker
-wakes for it even with nothing to show), so the old project's files aren't left open.
+was. Another project calls `forgetAll()`, which closes every file at once and drops
+what is shown (the worker wakes for it even with nothing to show; left the old picture,
+it would decode it again and reopen the files), so the old project's files aren't left
+open.
 Readers decode to fit the viewer's picture area, and a new size reopens them — so the
 window tells the player a new size only once a resize has settled (`kBoxTimer`, 300 ms
 after the last change). At the very end of what is shown (where
@@ -763,21 +787,24 @@ the clip's own picture (a portrait clip exports portrait). The dialog
 shape** (a portrait project gets portrait sizes), frame rates, and a quality step that
 fills in a bit rate (`suggestedKbps`: 0.07 / 0.12 / 0.2 bits per pixel per frame, in
 500 kbps steps) or one typed in. Before starting it waits for every file the export
-uses to have its sound read (`waitForMedia`, a progress window the user can give up
-on), since the sound comes from what has been read; the pictures it decodes itself.
-Then, if any of those files can't be read — `Failed`, or a `soundError` — it names them
-and asks before going on (`confirmUnreadable`, No the default): the export would come
-out black, or silent, where they are, and otherwise nothing would say so until someone
-watched the file. The export runs on `Exporter`'s thread behind
+uses to have its sound read, and — a video export — its pictures checked
+(`waitForMedia`, a progress window the user can give up on), since the sound comes from
+what has been read; the pictures it decodes itself. Then, if any of those files' parts
+the export uses can't be read — pictures that failed the check, sound that has none read
+though the file has sound — it names them and asks before going on (`confirmUnreadable`,
+No the default): the export would come out black, or silent, where they are, and
+otherwise nothing would say so until someone watched the file. A sound export asks only
+about sound: a video whose pictures can't be decoded may have sound that reads fine. The export runs on `Exporter`'s thread behind
 `dlg::progress`, which polls it and keeps the window behind it disabled; Cancel stops
 it.
 
 **Files are replaced only when the new one is complete.** `VideoWriter` and
 `mfio::encodeFile` write beside the destination (`mfio::tempBeside`: the name with
-`.exporting` before the extension, which the sound encoder tells the format by) and move
-the finished file into place (`moveIntoPlace`, `MoveFileEx` replacing). A cancel or a
-failure deletes only that: re-exporting over last week's good file and cancelling at 5%
-used to delete the old file. If the move itself fails (the old file open in a player),
+`.exporting` before the extension, which the sound encoder tells the format by, numbered
+past any file of that name already there — the work of an export whose move failed, or a
+file of the user's, is never deleted) and move the finished file into place
+(`moveIntoPlace`, `MoveFileEx` replacing). A cancel or a failure deletes only what it
+wrote. If the move itself fails (the old file open in a player),
 the message names the file the work is in. The WAV writer checks every write, so a full
 disk fails rather than leaving a short file that would be moved into place.
 
@@ -785,8 +812,10 @@ disk fails rather than leaving a short file that would be moved into place.
 clip's export is the clip's name in its file's folder — for a clip named after its
 file, the file itself. The default names are made fresh (`freshName`: "name (2)" and
 on, past any file already there), and a destination that is one of the project's
-sources — by path, case aside, or by file identity, which catches a short name or a
-link (`folders::sameFile`) — is refused, saying why, and the dialog asked again
+sources — by path (`folders::samePath`: full paths, case aside), or, both on this
+machine's drives (`folders::onLocalDrive`: a share that has gone away would hang the
+window while it is asked), by file identity (`launch::fileIdentity`), which catches a
+short name or a link — is refused, saying why, and the dialog asked again
 (`askVideoExport`, and the same loop for sound). *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).
 
@@ -819,9 +848,10 @@ its bytes), and a state is a list of indices, so a history step that changed one
 costs one clip record and a few indices. The history is therefore written by default;
 *Store the edit history in project files* can turn it off.
 
-**Saving** writes `name.saving` beside the project and swaps it in
-(`MoveFileEx(…, REPLACE_EXISTING | WRITE_THROUGH)`), so a save that fails part way
-leaves the last good file. **Loading** reads the whole file, checks every count against
+**Saving** writes beside the project (`mfio::tempBeside(path, "saving")`: `name.saving.vcep`,
+numbered past a file of that name) and swaps it in (`mfio::moveIntoPlace`), as exports
+do, so a save that fails part way leaves the last good file; it then deletes what it
+wrote, the project being still in memory to save again. **Loading** reads the whole file, checks every count against
 what is left of it and every index against its table, and changes nothing unless all of
 it is good. A damaged history (one that doesn't rebuild into a tree) costs the history,
 not the project. Ids are raised past every id any state uses. Paths are kept as they
@@ -1604,7 +1634,9 @@ each a strip of thumbnails over a waveform) — 45% of the 15 ms between ticks. 
   gesture in progress and a toast still repaint everything: what they draw follows
   the pointer or floats over several panels.
 - The viewer's picture is invalidated only when the frame to show changes
-  (`pollViewerFrame` compares `VideoPlayer::frameFor` with `paintedFrame`). Asking
+  (`pollViewerFrame` compares `VideoPlayer::frameFor` with `paintedFrame`), and every
+  tick while there is no frame: what is said there instead (a gap, a file that can't be
+  shown, which one) changes while the frame stays null, and costs no picture to draw. Asking
   every tick is what keeps the player going: its queue moves on only as frames are
   asked for, and it posts `WM_APP_FRAME` only when it fills an empty one.
 - Starting and stopping — reaching the end included — repaint everything

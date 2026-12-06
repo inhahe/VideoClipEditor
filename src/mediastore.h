@@ -27,6 +27,9 @@ struct SourceMedia {
     PeakCachePtr peaks;
     bool audioDone = false;          // the sound has been read (or there is none, or it failed)
     std::wstring soundError;         // the file has sound that couldn't be read: why
+    // Whether the pictures can be decoded is known (the pictures lane checks every
+    // file first, before any thumbnails), and whether they can't (then `error` says why).
+    bool picturesChecked = false, picturesFailed = false;
 
     // Pictures for filmstrips, in time order, each with the time it shows at (pts,
     // source hns). Key frames first, which are as dense as the file's key frames
@@ -42,7 +45,8 @@ struct SourceMedia {
     // The thumbnail nearest to source frame `f`, or null if there is none yet.
     const media::Frame* thumbAt(int64_t f) const;
     // The frame showing at source frame `f`: where it starts and where the next one
-    // does. False without an index.
+    // does. False without an index, or past the last frame's end (no picture there:
+    // the sound may run on); before pictures that start late, the stretch up to the first.
     bool frameEdges(int64_t f, int64_t& start, int64_t& next) const;
 };
 
@@ -54,6 +58,9 @@ struct SourceMedia {
 // one reads the sound, the other the pictures (thumbnails, frame times). Playback
 // and export need the sound of every file they use, and a lane of its own keeps it
 // from waiting behind other files' thumbnails, which on long 4K footage take a while.
+// The pictures lane first checks every file it has been given -- can its pictures be
+// decoded at all -- before making any file's thumbnails, so an export knows of a file
+// it would come out black for without waiting for anything else.
 class MediaStore {
 public:
     MediaStore();
@@ -96,6 +103,8 @@ private:
         AudioBufferPtr audio;             // there is none), or why it couldn't be
         PeakCachePtr peaks;
         std::wstring soundError;
+        bool picturesChecked = false;     // carries whether the pictures decode
+        bool picturesFailed = false;      // ...and they don't (with `failed`)
         std::vector<media::FramePtr> thumbs;   // more thumbnails, appended...
         bool replaceThumbs = false;            // ...or all of them, in place of what there was
         bool thumbsDone = false;
@@ -104,6 +113,7 @@ private:
     };
     void run(Lane lane);
     void readSound(const Job& job);
+    void checkPictures(const Job& job);
     void readPictures(const Job& job);
     void post(Result&& r);
     bool cancelled(uint64_t generation) const;
@@ -117,6 +127,7 @@ private:
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     std::deque<Job> jobs_[kLanes];
+    std::deque<Job> checks_;             // the pictures lane's checks, taken before its jobs
     std::deque<Result> done_;
     uint64_t generation_ = 1;            // bumped by clear(): older work is dropped
     bool quit_ = false;

@@ -161,6 +161,12 @@ enum {
 // A laid-out card: its clip, its frame, and its parts (layout::cardRects) -- `volPct`
 // is the readout beside the volume slider, which a double-click types a volume into.
 struct CardLayout : layout::CardRects { int clipId = -1; RECT card{}; };
+// A 64-bit FNV-1a hash of the values mixed into it: the fingerprints that say whether
+// what something is made of has changed (a playing source re-armed, pictures rebuilt).
+struct Fingerprint {
+    uint64_t h = 1469598103934665603ull;
+    void mix(uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; } }
+};
 struct PlacedLayout { int trackId, index, clipId; RECT rc; };
 // `volLab` is the "Volume  100%" row above the track's slider; `hideRc` and `muteRc`
 // the toggles for its pictures and its sound.
@@ -993,10 +999,13 @@ struct App {
     }
     // While something plays, the player's queue moves on only as frames are asked for
     // (VideoPlayer::frameFor), and the picture changes only when the frame for now is a
-    // different one: ask each tick, and redraw the picture when it is.
+    // different one: ask each tick, and redraw the picture when it is. With no frame,
+    // always: what is said there instead (a gap, a file that can't be shown, which
+    // one) can change while the frame stays null, and it costs no picture to draw.
     void pollViewerFrame() {
         if (editorActive()) return;   // repainted whole each tick, which asks
-        if (player.frameFor(viewerTarget().t) != paintedFrame) invalidate(vPic);
+        const media::FramePtr f = player.frameFor(viewerTarget().t);
+        if (!f || f != paintedFrame) invalidate(vPic);
     }
 
     static std::wstring fmtHMSms(double s) {
@@ -2031,8 +2040,7 @@ struct App {
             const int id = doc.addSource(s);
             Segment seg; seg.sourceId = id; seg.srcStart = 0;
             seg.length = in.still ? kStillDefaultFrames : s.frames;
-            std::wstring name = PathFindFileNameW(p.c_str());
-            const size_t dot = name.find_last_of(L'.'); if (dot != std::wstring::npos) name = name.substr(0, dot);
+            const std::wstring name = stemOf(p);
             if (doc.addClip(name, { seg }, s.fileTime ? s.fileTime : nowStamp(), L"Add clip '" + name + L"'") >= 0) {
                 ++added;
                 if (const Source* so = doc.findSource(id)) store.request(*so);
@@ -2158,13 +2166,12 @@ struct App {
     // Which of clip `c`'s files' sound has been read: a preview armed before some of
     // it was is silent there (segmentsFor), and is made again once it is.
     uint64_t previewSoundFp(const Clip& c) const {
-        uint64_t h = 1469598103934665603ull;                 // FNV-1a, 64-bit
+        Fingerprint fp;
         for (const Segment& s : c.segments) {
             const SourceMedia* m = mediaOf(s.sourceId);
-            const uint64_t v = m && m->audio ? (uint64_t)(uintptr_t)m->audio.get() : 0;
-            for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; }
+            fp.mix(m && m->audio ? (uint64_t)(uintptr_t)m->audio.get() : 0);
         }
-        return h;
+        return fp.h;
     }
     // A playing preview armed before its sound was read is heard from where it is
     // once it has been (the timeline's counterpart is syncTimelineSource).
@@ -2687,9 +2694,18 @@ struct App {
     // An export asked to write over a file this project uses -- the default name of a
     // clip's export is its file's, in its folder -- is refused, saying why: it would
     // replace the footage the clips are cut from. True if refused (the caller asks again).
+    // A source is the file by path, or -- both on this machine's drives, so nothing waits
+    // on a share that has gone away -- by identity (a short name, a link to it).
     bool refuseProjectFile(const std::wstring& path, const std::wstring& title) {
+        const bool local = folders::onLocalDrive(path);
+        const launch::FileIdentity target = local ? launch::fileIdentity(path) : launch::FileIdentity{};
         for (const Source& s : doc.sources()) {
-            if (!folders::sameFile(path, s.path)) continue;
+            bool same = folders::samePath(path, s.path);
+            if (!same && target.known && folders::onLocalDrive(s.path)) {
+                const launch::FileIdentity src = launch::fileIdentity(s.path);
+                same = src.known && launch::sameFile(path, target, s.path, src);
+            }
+            if (!same) continue;
             MessageBoxW(hwnd, (L"“" + std::wstring(PathFindFileNameW(path.c_str())) +
                                L"” is a file this project uses: writing over it would replace what its "
                                L"clips are cut from.\n\nChoose another name.").c_str(),
@@ -2715,12 +2731,15 @@ struct App {
     // been read: an export takes the sound from what has been read, so it can't start
     // before. (The pictures it decodes itself; thumbnails still coming don't hold it
     // up.) False if the user gave up waiting.
-    bool waitForMedia(const std::vector<int>& ids) {
+    // With `pictures`, also until each file's pictures have been checked to decode
+    // (quick: the pictures lane checks every file before any thumbnails), so that
+    // confirmUnreadable knows of one an export would come out black for.
+    bool waitForMedia(const std::vector<int>& ids, bool pictures) {
         auto pending = [&] {
             int n = 0;
             for (int id : ids) {
                 const SourceMedia* m = mediaOf(id);
-                if (!m || !m->audioDone) ++n;
+                if (!m || !m->audioDone || (pictures && !m->picturesChecked)) ++n;
             }
             return n;
         };
@@ -2733,19 +2752,27 @@ struct App {
                       [&] { gaveUp = true; });
         return !gaveUp;
     }
-    // Before an export of what files `ids` hold: name those that can't be read --
-    // missing, or a codec that isn't installed -- or whose sound can't be, and ask
-    // whether to export anyway, with black and silence where they would be. Not
-    // asking would write a file that looks fine and isn't. True to go ahead.
-    bool confirmUnreadable(const std::vector<int>& ids, const std::wstring& title) {
+    // Before an export of what files `ids` hold -- their pictures too if `pictures`, or
+    // only their sound -- name those whose part can't be read (missing, a codec that
+    // isn't installed), and ask whether to export anyway, with black or silence where
+    // they would be. Not asking would write a file that looks fine and isn't. A video
+    // whose pictures can't be decoded is no reason to refuse its sound. True to go ahead.
+    bool confirmUnreadable(const std::vector<int>& ids, bool pictures, const std::wstring& title) {
         std::wstring list;
         for (int id : ids) {
             const SourceMedia* m = mediaOf(id);
-            if (!m) continue;
             const Source* so = sourceOf(id);
-            const std::wstring name = so ? PathFindFileNameW(so->path.c_str()) : L"(a file)";
-            if (m->state == SourceMedia::State::Failed) list += L"• " + name + L": " + m->error + L"\n";
-            else if (!m->soundError.empty()) list += L"• " + name + L" (its sound): " + m->soundError + L"\n";
+            if (!m || !so) continue;
+            const std::wstring name = PathFindFileNameW(so->path.c_str());
+            const bool picturesBad = pictures && so->hasVideo && m->picturesFailed;
+            const bool soundBad = so->hasAudio && m->audioDone && !m->audio;   // it has sound, and none was read
+            const std::wstring soundWhy = m->soundError.empty() ? m->error : m->soundError;
+            if (picturesBad && soundBad && soundWhy == m->error)    // one cause: the file can't be read at all
+                list += L"• " + name + L": " + m->error + L"\n";
+            else {
+                if (picturesBad) list += L"• " + name + L" (its pictures): " + m->error + L"\n";
+                if (soundBad) list += L"• " + name + L" (its sound): " + soundWhy + L"\n";
+            }
         }
         if (list.empty()) return true;
         return MessageBoxW(hwnd, (L"Some of what this export uses can't be read:\n\n" + list +
@@ -2853,8 +2880,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::timelineVideo(doc.project(), doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::timelineAudio(doc.project(), doc.lookup());
-        if (!waitForMedia(sourcesOf(job.video, audio)) ||
-            !confirmUnreadable(sourcesOf(job.video, audio), L"Export video")) return;
+        if (!waitForMedia(sourcesOf(job.video, audio), true) ||
+            !confirmUnreadable(sourcesOf(job.video, audio), true, L"Export video")) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = len;
@@ -2901,8 +2928,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::clipVideo(part, doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::clipAudio(part, doc.lookup(), part.gain);
-        if (!waitForMedia(sourcesOf(job.video, audio)) ||
-            !confirmUnreadable(sourcesOf(job.video, audio), ctx.title)) return;
+        if (!waitForMedia(sourcesOf(job.video, audio), true) ||
+            !confirmUnreadable(sourcesOf(job.video, audio), true, ctx.title)) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = part.frames();
@@ -2948,7 +2975,8 @@ struct App {
                         L"Export sound", MB_ICONINFORMATION);
             return;
         }
-        if (!waitForMedia(sourcesOf({}, spans)) || !confirmUnreadable(sourcesOf({}, spans), L"Export sound")) return;
+        if (!waitForMedia(sourcesOf({}, spans), false) || !confirmUnreadable(sourcesOf({}, spans), false, L"Export sound"))
+            return;
         mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
         o.bitsPerSample = 24; o.bitrateKbps = 192;
         std::wstring outPath;
@@ -3009,10 +3037,8 @@ struct App {
     // much of each source has been read is: sound that arrives while the timeline
     // plays is heard from then on.
     uint64_t timelineFingerprint() const {
-        uint64_t h = 1469598103934665603ull;                 // FNV-1a, 64-bit
-        auto mix = [&h](uint64_t v) {
-            for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; }
-        };
+        Fingerprint fp;
+        auto mix = [&fp](uint64_t v) { fp.mix(v); };
         for (const auto& t : doc.project().tracks) {
             mix((uint64_t)t.id); mix(t.muted ? 1 : 0);
             for (const auto& pc : t.clips) {
@@ -3027,7 +3053,7 @@ struct App {
             }
         }
         mix((uint64_t)doc.project().timelineLengthFrames());
-        return h;
+        return fp.h;
     }
     void armTimeline(int64_t atFrame) {
         const int64_t total = doc.project().timelineLengthFrames();
@@ -3126,8 +3152,8 @@ struct App {
         return v.timeline ? timelinePic : (clipPicId == v.clipId ? clipPic : nullptr);
     }
     uint64_t pictureFingerprint(const Clip* c) const {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&h](uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; } };
+        Fingerprint fp;
+        auto mix = [&fp](uint64_t v) { fp.mix(v); };
         auto clip = [&](const Clip& k, int64_t at, int64_t len) {
             mix((uint64_t)k.id); mix((uint64_t)at); mix((uint64_t)len);
             for (const Segment& s : k.segments) { mix((uint64_t)s.sourceId); mix((uint64_t)s.srcStart); mix((uint64_t)s.length); }
@@ -3142,7 +3168,7 @@ struct App {
             mix((uint64_t)doc.project().timelineLengthFrames());
         }
         for (const Source& s : doc.sources()) for (wchar_t ch : s.path) mix((uint64_t)ch);
-        return h;
+        return fp.h;
     }
     void rebuildPictures(const ViewerTarget& v) {
         const uint64_t tfp = pictureFingerprint(nullptr);

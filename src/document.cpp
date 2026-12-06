@@ -1,4 +1,5 @@
 #include "document.h"
+#include "encoder.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -613,8 +614,8 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
     // branch, its name and its state, which is the node's own index.
     w.u8(withHistory ? 1 : 0);
     if (withHistory) {
-        // Each node's index, looked up once per node: a history carried across sessions
-        // grows without bound, and a search for each parent made saving quadratic in it.
+        // Each node's index from a map built once: a history carried across sessions
+        // grows without bound, and saving has to stay linear in it.
         std::unordered_map<const UndoNode*, int> index;
         index.reserve(nodes.size());
         for (size_t i = 0; i < nodes.size(); ++i) index.emplace(nodes[i], (int)i);
@@ -633,14 +634,16 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
 
     // Written beside the old file and swapped in, so a save that fails part way
     // leaves the last good project where it was.
-    const std::wstring tmp = path + L".saving";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring tmp = mfio::tempBeside(path, L"saving");
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
     const bool ok = WriteFile(h, w.b.data(), (DWORD)w.b.size(), &wrote, nullptr) && wrote == w.b.size() &&
                     FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    // The project is still in memory: a save that can't be finished leaves nothing
+    // beside the file, and is tried again.
+    if (!ok || !mfio::moveIntoPlace(tmp, path, nullptr)) {
         DeleteFileW(tmp.c_str());
         return false;
     }

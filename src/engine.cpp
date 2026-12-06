@@ -707,6 +707,12 @@ void PlaybackEngine::renderLoop() {
             continue;
         }
         if (asked || (changed && !onDefaultDevice())) { reopenStream(); continue; }
+        {
+            // A device is playing: should it go, the silent clock starts afresh then --
+            // its last tick was before this, and would make up the whole time at once.
+            std::lock_guard<std::mutex> lk(d_->mtx);
+            d_->silentArmed = false;
+        }
 
         UINT32 padding = 0;
         HRESULT hr = d_->client->GetCurrentPadding(&padding);

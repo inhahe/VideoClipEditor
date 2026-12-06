@@ -19,16 +19,20 @@ const media::Frame* SourceMedia::thumbAt(int64_t f) const {
 bool SourceMedia::frameEdges(int64_t f, int64_t& start, int64_t& next) const {
     if (frameStarts.size() < 2) return false;
     auto it = std::upper_bound(frameStarts.begin(), frameStarts.end(), f);
-    if (it == frameStarts.begin()) {           // before the first frame: the first
-        start = frameStarts[0]; next = frameStarts[1];
+    if (it == frameStarts.begin()) {
+        // Before the first frame. Pictures that start late: the stretch from the start
+        // is a frame of its own (the first picture shows there), so a step on lands on
+        // the first; otherwise (a time before 0) the first.
+        if (frameStarts[0] > 0 && f >= 0) { start = 0; next = frameStarts[0]; }
+        else { start = frameStarts[0]; next = frameStarts[1]; }
         return true;
     }
     start = *(it - 1);
     // Past the last frame's start (there are at least two): it lasts as long as the
-    // one before it did.
+    // one before it did -- and after that there is no frame (the sound may run on).
     next = it != frameStarts.end() ? *it : start + (start - *(it - 2));
     if (next <= start) next = start + 1;
-    return true;
+    return f < next;
 }
 
 MediaStore::MediaStore() = default;
@@ -49,6 +53,7 @@ void MediaStore::stop() {
         quit_ = true;
         ++generation_;
         for (auto& j : jobs_) j.clear();
+        checks_.clear();
     }
     cv_.notify_all();
     for (auto& t : threads_) if (t.joinable()) t.join();
@@ -66,11 +71,15 @@ void MediaStore::request(const Source& s, bool reload) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         // A reload replaces any read of the same source still waiting.
+        auto unqueue = [&](std::deque<Job>& q) {
+            q.erase(std::remove_if(q.begin(), q.end(), [&](const Job& j) { return j.sourceId == s.id; }), q.end());
+        };
         for (auto& jobs : jobs_) {
-            jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
-                                      [&](const Job& j) { return j.sourceId == s.id; }), jobs.end());
+            unqueue(jobs);
             jobs.push_back({ s.id, s.path, generation_, serial });
         }
+        unqueue(checks_);
+        checks_.push_back({ s.id, s.path, generation_, serial });
     }
     cv_.notify_all();
 }
@@ -80,6 +89,7 @@ void MediaStore::clear() {
         std::lock_guard<std::mutex> lk(mtx_);
         ++generation_;
         for (auto& j : jobs_) j.clear();
+        checks_.clear();
         done_.clear();
     }
     media_.clear();
@@ -89,7 +99,7 @@ void MediaStore::clear() {
 bool MediaStore::busy() const {
     std::lock_guard<std::mutex> lk(mtx_);
     for (int l = 0; l < kLanes; ++l) if (working_[l] || !jobs_[l].empty()) return true;
-    return false;
+    return !checks_.empty();
 }
 
 bool MediaStore::drain() {
@@ -115,6 +125,8 @@ bool MediaStore::drain() {
             m.state = SourceMedia::State::Failed;
             m.error = r.error;
         }
+        if (r.picturesChecked) m.picturesChecked = true;
+        if (r.picturesFailed) m.picturesFailed = true;
         if (r.soundDone) {
             m.audio = r.audio;
             m.peaks = r.peaks;
@@ -150,16 +162,21 @@ void MediaStore::run(Lane lane) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         Job job;
+        bool check = false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             working_[lane] = false;
-            cv_.wait(lk, [&] { return quit_ || !jobs_[lane].empty(); });
+            const bool checks = lane == kPictures;
+            cv_.wait(lk, [&] { return quit_ || !jobs_[lane].empty() || (checks && !checks_.empty()); });
             if (quit_) break;
-            job = jobs_[lane].front();
-            jobs_[lane].pop_front();
+            check = checks && !checks_.empty();
+            std::deque<Job>& q = check ? checks_ : jobs_[lane];
+            job = q.front();
+            q.pop_front();
             working_[lane] = true;
         }
         if (lane == kSound) readSound(job);
+        else if (check) checkPictures(job);
         else readPictures(job);
     }
     if (SUCCEEDED(co)) CoUninitialize();
@@ -194,6 +211,19 @@ void MediaStore::readSound(const Job& job) {
     post(std::move(r));
 }
 
+void MediaStore::checkPictures(const Job& job) {
+    Result r;
+    r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
+    r.picturesChecked = true;
+    const media::Info info = media::probe(job.path);
+    std::wstring err = info.error;
+    media::Reader rd;
+    const bool ok = info.ok && (!info.hasVideo || rd.open(job.path, kThumbW, kThumbH, &err));
+    if (cancelled(job.generation)) return;
+    if (!ok) { r.failed = r.picturesFailed = true; r.error = err; }
+    post(std::move(r));
+}
+
 void MediaStore::readPictures(const Job& job) {
     auto result = [&] {
         Result r; r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
@@ -202,9 +232,9 @@ void MediaStore::readPictures(const Job& job) {
     const media::Info info = media::probe(job.path);
     if (!info.ok || !info.hasVideo) {
         Result r = result();
-        r.failed = !info.ok;
+        r.failed = r.picturesFailed = !info.ok;
         r.error = info.error;
-        r.thumbsDone = true;
+        r.thumbsDone = r.picturesChecked = true;
         post(std::move(r));
         return;
     }
@@ -213,9 +243,9 @@ void MediaStore::readPictures(const Job& job) {
     std::wstring err;
     if (!rd.open(job.path, kThumbW, kThumbH, &err)) {
         Result r = result();
-        r.failed = true;
+        r.failed = r.picturesFailed = true;
         r.error = err;
-        r.thumbsDone = true;
+        r.thumbsDone = r.picturesChecked = true;
         post(std::move(r));
         return;
     }
@@ -238,8 +268,9 @@ void MediaStore::readPictures(const Job& job) {
     const int64_t step = std::max<int64_t>(5000000, dur / 300);
     int targets = 0, distinct = 0;
     Result batch = result();
-    const auto started = std::chrono::steady_clock::now();
-    auto last = started;
+    auto last = std::chrono::steady_clock::now();
+    double decodeMs = 0.0;   // the time the key frames decoded here took, and how many
+    int decodes = 0;
     int64_t lastPts = INT64_MIN;
     media::KeyProbe probe;
     const bool probing = probe.open(job.path, info.videoOffsetHns);
@@ -252,7 +283,13 @@ void MediaStore::readPictures(const Job& job) {
             if (key != INT64_MIN && key == lastKey) continue;
             lastKey = key;
         }
+        const int before = rd.decodedCount();
+        const auto d0 = std::chrono::steady_clock::now();
         media::FramePtr f = rd.keyFrameAt(t);
+        if (rd.decodedCount() > before) {
+            decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count();
+            decodes += rd.decodedCount() - before;
+        }
         if (!f) continue;
         if (f->pts > lastPts) {
             batch.thumbs.push_back(f);
@@ -267,8 +304,6 @@ void MediaStore::readPictures(const Job& job) {
             last = now;
         }
     }
-    const double keyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-    const int keyDecodes = std::max(1, rd.decodedCount());
     batch.thumbsDone = true;
     post(std::move(batch));
 
@@ -286,20 +321,26 @@ void MediaStore::readPictures(const Job& job) {
     }
 
     // Key frames far apart leave the filmstrip repeating itself: fewer than 70% of the
-    // thumbnails asked for came out distinct. Where that is so, and decoding the whole
-    // file costs little -- under 20 s, estimated from the key frames' own decode time,
-    // which overstates it -- the thumbnails are made again from the exact frames, in one
-    // pass forward through the file.
-    const double perFrameMs = keyMs / keyDecodes;
+    // thumbnails asked for came out distinct. Where that is so, the thumbnails are made
+    // again from the exact frames, in one pass forward through the file -- where that
+    // is what it is (the step within the reader's forward reach: 7.5 minutes of video
+    // at most) and costs little: under 20 s, as estimated from the key frames' own
+    // decode time (which overstates it), and given up, the key frames kept, if it
+    // takes longer all the same.
+    constexpr double kBudgetMs = 20000.0;
     const size_t frames = times.size();
     const bool sparse = distinct * 10 < targets * 7;
-    if (!sparse || frames == 0 || perFrameMs * (double)frames > 20000.0) return;
+    const bool cheap = decodes == 0 || decodeMs / decodes * (double)frames <= kBudgetMs;
+    if (!sparse || frames == 0 || step > media::kForwardHns || !cheap) return;
     media::Reader exact;
     if (!exact.open(job.path, kThumbW, kThumbH, nullptr)) return;
     Result all = result();
     all.replaceThumbs = true;
+    const auto started = std::chrono::steady_clock::now();
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() > kBudgetMs)
+            return;
         media::FramePtr f = exact.frameAt(t);   // decoding forward: one pass through the file
         if (f && (all.thumbs.empty() || f->pts > all.thumbs.back()->pts)) all.thumbs.push_back(f);
     }

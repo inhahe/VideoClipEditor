@@ -107,6 +107,10 @@ void VideoPlayer::forgetAll() {
         forgetAll_ = true;
         forget_.clear();
         problems_.clear();
+        // The picture too: it is the old project's, and decoding it again would
+        // reopen the files just closed. The window shows the new one's when it has one.
+        pic_.reset();
+        lastShown_.reset();
         ++request_;
         queue_.clear();
     }
@@ -189,17 +193,22 @@ VideoPlayer::Out VideoPlayer::produce(const Picture& pic, int64_t t, bool quick)
     if (span->still) { o.start = span->start; o.end = span->end; return o; }
     int64_t fs = span->start + (tb::fromHns(f->pts) - span->srcAt);
     int64_t fe = f->dur > 0 ? fs + std::max<int64_t>(1, tb::fromHns(f->dur)) : t + 1;
-    o.exact = fs <= t && t < fe;
-    if (!quick) {
+    if (quick) {
+        // The key frame is the frame for t only where it starts at t: how long it lasts
+        // is known once the frame after it has been read -- a duration a file stores may
+        // be the nominal one, short of the next frame -- and that read is the exact pass,
+        // one frame on from here.
+        o.exact = fs == t;
+    } else {
         // Until the next frame starts, which the reader has read to know which frame
         // this is; the source's last frame holds to the span's end.
         const int64_t until = rd->shownUntil();
         if (until == INT64_MAX) fe = span->end;
         else if (until != INT64_MIN) fe = span->start + (tb::fromHns(until) - span->srcAt);
+        o.exact = true;
     }
     o.start = std::max(span->start, std::min(fs, t));
     o.end = std::min(span->end, std::max(fe, t + 1));
-    if (!quick) o.exact = true;
     return o;
 }
 

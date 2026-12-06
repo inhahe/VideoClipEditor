@@ -285,9 +285,10 @@ static bool writeMF(const std::wstring& path, const AudioBuffer& buf,
     return true;
 }
 
-std::wstring tempBeside(const std::wstring& path) {
-    const size_t at = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
-    return path.substr(0, at) + L".exporting" + path.substr(at);
+std::wstring tempBeside(const std::wstring& path, const wchar_t* what) {
+    const size_t name = (size_t)(PathFindFileNameW(path.c_str()) - path.c_str());
+    const size_t ext = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
+    return uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L"." + what, path.substr(ext));
 }
 
 bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err) {
@@ -305,7 +306,6 @@ bool encodeFile(const std::wstring& path, const AudioBuffer& buf,
     // matches what the header / encoder is told (otherwise pitch/speed shifts).
     AudioBufferPtr rb = resampleTo(buf, opts.sampleRate);
     const std::wstring tmp = tempBeside(path);
-    DeleteFileW(tmp.c_str());   // left by a write that never finished
     const bool ok = opts.format == ExportFormat::WAV ? writeWav(tmp, *rb, opts, err)
                                                      : writeMF(tmp, *rb, opts, err);
     if (!ok) { DeleteFileW(tmp.c_str()); return false; }

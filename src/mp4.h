@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -125,40 +126,125 @@ inline Starts fromMoov(const uint8_t* data, size_t n) {
     return out;
 }
 
-// The track starts of the file at `path`; nothing found for a file that isn't an
-// MP4 / QuickTime file (whose times are then taken as Media Foundation gives them).
-inline Starts read(const std::wstring& path) {
+// When each sample of the first video track of the 'moov' box `moov` (its whole bytes,
+// or its payload) shows: its presentation time on the track's media timeline, in 100 ns
+// -- the time Media Foundation reports for it, before the edit list -- in the order the
+// samples are stored. From the sample tables: 'stts' gives each sample's decode time,
+// 'ctts' (if there) the offset to when it shows. Empty where the tables hold no samples
+// (a fragmented file keeps them in its fragments) or don't add up: the caller then
+// reads the samples themselves.
+inline std::vector<int64_t> videoTimesFromMoov(const uint8_t* data, size_t n) {
+    using namespace detail;
+    constexpr uint64_t kMaxSamples = 20000000;   // 92 hours at 60 fps: more is a damaged table
+    const Buf b{ data, n };
+    const std::vector<Box> top = children(b, 0, n);
+    const Box* moov = find(top, fourcc("moov"));
+    const size_t mBody = moov ? moov->body : 0, mEnd = moov ? moov->end : n;
+    for (const Box& trak : children(b, mBody, mEnd)) {
+        if (trak.type != fourcc("trak")) continue;
+        const std::vector<Box> tc = children(b, trak.body, trak.end);
+        const Box* mdia = find(tc, fourcc("mdia"));
+        if (!mdia) continue;
+        const std::vector<Box> dc = children(b, mdia->body, mdia->end);
+        const Box* hdlr = find(dc, fourcc("hdlr"));
+        const Box* mdhd = find(dc, fourcc("mdhd"));
+        const Box* minf = find(dc, fourcc("minf"));
+        if (!hdlr || b.u32(hdlr->body + 8) != fourcc("vide")) continue;
+        // The first video track: what Media Foundation's first video stream is.
+        if (!mdhd || !minf) return {};
+        const uint32_t scale = timescaleOf(b, *mdhd);
+        const std::vector<Box> ic = children(b, minf->body, minf->end);
+        const Box* stbl = find(ic, fourcc("stbl"));
+        if (!stbl || scale == 0) return {};
+        const std::vector<Box> sc = children(b, stbl->body, stbl->end);
+        const Box* stts = find(sc, fourcc("stts"));
+        const Box* ctts = find(sc, fourcc("ctts"));
+        const Box* stsz = find(sc, fourcc("stsz"));
+        if (!stts || !stsz || !b.has(stsz->body, 12) || stsz->end - stsz->body < 12) return {};
+        const uint64_t samples = b.u32(stsz->body + 8);
+        if (samples == 0 || samples > kMaxSamples) return {};
+        // Decode times, run-length coded: (count, delta) pairs, which must cover every sample.
+        std::vector<int64_t> t;
+        t.reserve((size_t)samples);
+        const uint32_t sttsEntries = b.u32(stts->body + 4);
+        uint64_t dts = 0;
+        for (uint32_t i = 0; i < sttsEntries; ++i) {
+            const size_t at = stts->body + 8 + (size_t)i * 8;
+            if (at + 8 > stts->end || !b.has(at, 8)) return {};
+            const uint32_t count = b.u32(at), delta = b.u32(at + 4);
+            if (count > samples - t.size()) return {};
+            for (uint32_t k = 0; k < count; ++k) { t.push_back((int64_t)dts); dts += delta; }
+        }
+        if (t.size() != samples) return {};
+        // Composition offsets, the same way; signed, as files write them (version 1
+        // says so, and version 0 files store negative offsets too).
+        if (ctts) {
+            const uint32_t cttsEntries = b.u32(ctts->body + 4);
+            size_t s = 0;
+            for (uint32_t i = 0; i < cttsEntries; ++i) {
+                const size_t at = ctts->body + 8 + (size_t)i * 8;
+                if (at + 8 > ctts->end || !b.has(at, 8)) return {};
+                const uint32_t count = b.u32(at);
+                const int32_t offset = (int32_t)b.u32(at + 4);
+                if (count > samples - s) return {};
+                for (uint32_t k = 0; k < count; ++k) t[s++] += offset;
+            }
+            if (s != samples) return {};
+        }
+        for (int64_t& v : t) v = (int64_t)std::llround((double)v * 1e7 / scale);
+        return t;
+    }
+    return {};
+}
+
+namespace detail {
+// The 'moov' box of the MP4 / QuickTime file at `path`, its payload; empty for a file
+// that isn't one, or a moov too large to be real.
+inline std::vector<uint8_t> loadMoov(const std::wstring& path) {
+    std::vector<uint8_t> body;
     FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return {};
-    Starts out;
+    if (!f) return body;
     uint8_t hdr[16];
     int64_t at = 0;
     for (int guard = 0; guard < 4096; ++guard) {
         if (_fseeki64(f, at, SEEK_SET) != 0 || fread(hdr, 1, 8, f) != 8) break;
-        const detail::Buf h{ hdr, 16 };
+        const Buf h{ hdr, 16 };
         uint64_t size = h.u32(0);
         const uint32_t type = h.u32(4);
         size_t hl = 8;
         if (size == 1) { if (fread(hdr + 8, 1, 8, f) != 8) break; size = h.u64(8); hl = 16; }
         else if (size == 0) { _fseeki64(f, 0, SEEK_END); size = (uint64_t)(_ftelli64(f) - at); }
         if (size < hl) break;
-        if (type == detail::fourcc("moov")) {
+        if (type == fourcc("moov")) {
             if (size > (64ull << 20)) break;    // no real moov is this large
-            std::vector<uint8_t> body((size_t)(size - hl));
+            body.resize((size_t)(size - hl));
             _fseeki64(f, at + (int64_t)hl, SEEK_SET);
-            if (fread(body.data(), 1, body.size(), f) == body.size())
-                out = fromMoov(body.data(), body.size());
+            if (fread(body.data(), 1, body.size(), f) != body.size()) body.clear();
             break;
         }
         // The first box of an MP4 is 'ftyp'; anything else this early is another format.
-        if (guard == 0 && type != detail::fourcc("ftyp") && type != detail::fourcc("moov") &&
-            type != detail::fourcc("wide") && type != detail::fourcc("free") &&
-            type != detail::fourcc("mdat") && type != detail::fourcc("skip"))
+        if (guard == 0 && type != fourcc("ftyp") && type != fourcc("moov") && type != fourcc("wide") &&
+            type != fourcc("free") && type != fourcc("mdat") && type != fourcc("skip"))
             break;
         at += (int64_t)size;
     }
     fclose(f);
-    return out;
+    return body;
+}
+} // namespace detail
+
+// videoTimesFromMoov for the file at `path`; empty for a file that isn't an MP4 /
+// QuickTime file.
+inline std::vector<int64_t> videoTimes(const std::wstring& path) {
+    const std::vector<uint8_t> moov = detail::loadMoov(path);
+    return moov.empty() ? std::vector<int64_t>() : videoTimesFromMoov(moov.data(), moov.size());
+}
+
+// The track starts of the file at `path`; nothing found for a file that isn't an
+// MP4 / QuickTime file (whose times are then taken as Media Foundation gives them).
+inline Starts read(const std::wstring& path) {
+    const std::vector<uint8_t> moov = detail::loadMoov(path);
+    return moov.empty() ? Starts{} : fromMoov(moov.data(), moov.size());
 }
 
 } // namespace mp4

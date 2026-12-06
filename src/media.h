@@ -52,10 +52,12 @@ using FramePtr = std::shared_ptr<const Frame>;
 
 // When each video frame of `path` starts: the presentation times of its first video
 // stream's samples (hns, sorted, corrected by the edit list as everything here is),
-// read from the file without decoding a frame -- a few seconds for an hour of video.
-// The real frame edges, where a nominal frame rate only approximates them (a phone's
-// variable-rate video). Empty without video, or if it can't be read; `keepGoing` is
-// asked every thousand frames and false stops it (and the result is incomplete).
+// without decoding a frame. An MP4's come from its sample tables (mp4::videoTimes),
+// read in a moment however long the file; other files' samples are read one by one,
+// the whole video stream from disk. The real frame edges, where a nominal frame rate
+// only approximates them (a phone's variable-rate video). Empty without video, or if
+// it can't be read; `keepGoing` is asked every thousand frames read and false stops
+// it (and the result is incomplete).
 std::vector<int64_t> frameTimes(const std::wstring& path, int64_t videoOffsetHns,
                                 bool (*keepGoing)(void*), void* ctx);
 
@@ -69,6 +71,11 @@ FramePtr scaled(const Frame& src, int w, int h);
 // Draw `src` into the `dw` x `dh` canvas `dst`, scaled to fit and centred; what it
 // doesn't cover is left as it was (the caller clears to black first).
 void blitFit(const Frame& src, uint32_t* dst, int dw, int dh);
+
+// How far ahead of where a Reader is frameAt may be asked and still decode forward
+// rather than seek: a little under a typical key-frame interval, past which a seek to
+// the key frame before the time decodes less.
+constexpr int64_t kForwardHns = 15000000;   // 1.5 s
 
 // The pictures of one file, decoded at a fixed size. Not thread-safe: one thread
 // uses a reader at a time (each worker keeps its own).

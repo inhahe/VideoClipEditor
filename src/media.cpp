@@ -346,14 +346,30 @@ Info probe(const std::wstring& path) {
     return in;
 }
 
+// A reader of `path`'s first video stream as stored -- no output type set, so its
+// samples come compressed, nothing decoded -- or null if it has none.
+static ComPtr<IMFSourceReader> openCompressedVideo(const std::wstring& path) {
+    ComPtr<IMFSourceReader> rd;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &rd))) return nullptr;
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) return nullptr;
+    return rd;
+}
+
 std::vector<int64_t> frameTimes(const std::wstring& path, int64_t videoOffsetHns,
                                 bool (*keepGoing)(void*), void* ctx) {
-    std::vector<int64_t> t;
-    ComPtr<IMFSourceReader> rd;
-    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &rd))) return t;
-    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    if (FAILED(rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) return t;
-    // No output type is set, so samples come as stored: compressed, nothing decoded.
+    // An MP4's sample tables hold every frame's time: read from its index, not from
+    // the frames, which would be the whole video stream read from disk -- minutes for
+    // an hour of 4K on a hard disk.
+    std::vector<int64_t> t = mp4::videoTimes(path);
+    if (!t.empty()) {
+        for (int64_t& v : t) v -= videoOffsetHns;
+        std::sort(t.begin(), t.end());
+        t.erase(std::unique(t.begin(), t.end()), t.end());
+        return t;
+    }
+    const ComPtr<IMFSourceReader> rd = openCompressedVideo(path);
+    if (!rd) return t;
     for (size_t n = 0;; ++n) {
         if (n % 1000 == 999 && keepGoing && !keepGoing(ctx)) break;
         DWORD flags = 0; LONGLONG ts = 0;
@@ -581,10 +597,6 @@ struct Reader::Impl {
         ++seeks;
     }
 
-    // How far ahead a request may be and still be reached by decoding forward rather
-    // than seeking: a little under a typical key-frame interval, past which a seek
-    // to the key frame before it decodes less.
-    static constexpr int64_t kForwardHns = 15000000;   // 1.5 s
     // A frame starting this little after the time asked for counts as starting at
     // it: times converted between clocks land a fraction of a millisecond either
     // side of the frame they mean.
@@ -727,15 +739,9 @@ KeyProbe::KeyProbe() : d_(std::make_unique<Impl>()) {}
 KeyProbe::~KeyProbe() = default;
 
 bool KeyProbe::open(const std::wstring& path, int64_t videoOffsetHns) {
-    d_->rd.Reset();
     d_->offset = videoOffsetHns;
-    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &d_->rd))) return false;
-    d_->rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    if (FAILED(d_->rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
-        d_->rd.Reset();
-        return false;
-    }
-    return true;   // no output type set: samples come as stored, nothing decoded
+    d_->rd = openCompressedVideo(path);
+    return d_->rd != nullptr;
 }
 
 int64_t KeyProbe::landsOn(int64_t hns) {

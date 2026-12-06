@@ -28,26 +28,25 @@ inline std::wstring parentOf(const std::wstring& path) {
     return path.substr(0, s);
 }
 
-// Whether `a` and `b` name the same file: the same full path (case aside), or --
-// where both exist -- the same file under another name (a short name, a link).
-inline bool sameFile(const std::wstring& a, const std::wstring& b) {
+// Whether `a` and `b` are one path: the same full path (GetFullPathName: "." and ".."
+// resolved, separators made one kind), case aside. Touches no file.
+inline bool samePath(const std::wstring& a, const std::wstring& b) {
     auto full = [](const std::wstring& p) {
         wchar_t buf[2048];
         const DWORD n = GetFullPathNameW(p.c_str(), 2048, buf, nullptr);
         return n > 0 && n < 2048 ? std::wstring(buf, n) : p;
     };
-    if (CompareStringOrdinal(full(a).c_str(), -1, full(b).c_str(), -1, TRUE) == CSTR_EQUAL) return true;
-    auto id = [](const std::wstring& p, BY_HANDLE_FILE_INFORMATION& fi) {
-        HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        const bool ok = GetFileInformationByHandle(h, &fi) != FALSE;
-        CloseHandle(h);
-        return ok;
-    };
-    BY_HANDLE_FILE_INFORMATION fa{}, fb{};
-    return id(a, fa) && id(b, fb) && fa.dwVolumeSerialNumber == fb.dwVolumeSerialNumber &&
-           fa.nFileIndexHigh == fb.nFileIndexHigh && fa.nFileIndexLow == fb.nFileIndexLow;
+    return CompareStringOrdinal(full(a).c_str(), -1, full(b).c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+// Whether `path` is on a drive of this machine -- not a share, which may have gone
+// away: anything that opens a file there can wait out the network. Asks only the
+// drive's type, never the file.
+inline bool onLocalDrive(const std::wstring& path) {
+    if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return false;   // UNC, relative
+    const wchar_t root[] = { path[0], L':', L'\\', 0 };
+    const UINT t = GetDriveTypeW(root);
+    return t == DRIVE_FIXED || t == DRIVE_REMOVABLE || t == DRIVE_RAMDISK;
 }
 
 // `dir` if it is a folder that exists, else the nearest folder above it that does --

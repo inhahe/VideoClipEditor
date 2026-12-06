@@ -136,7 +136,6 @@ bool VideoWriter::open(const std::wstring& path, const Options& o, std::wstring*
     if (d_->o.fpsNum <= 0 || d_->o.fpsDen <= 0) { d_->o.fpsNum = 30; d_->o.fpsDen = 1; }
     d_->path = path;
     d_->tmp = mfio::tempBeside(path);
-    DeleteFileW(d_->tmp.c_str());   // left by an export that never finished
     // The graphics card's encoder first; then, if it won't have this, Windows' own --
     // with the High profile, then without (an encoder that refuses a profile has
     // refused only that).

@@ -240,6 +240,56 @@ static bool remuxWithTimes(const std::wstring& src, const std::wstring& dst,
     return SUCCEEDED(w->Finalize()) && k == startsHns.size();
 }
 
+// An uncompressed AVI of `slots` frames at 30 fps, `w` x `h` (w * 3 a multiple of 4),
+// frame k showing drawIndex's k -- except where `dropped(k)`: an empty chunk, a frame
+// the recorder dropped. Each frame then keeps the nominal duration though the next
+// starts later: what a file that stores no durations gives (AVI, MKV, WMV).
+static bool writeDroppedAvi(const std::wstring& path, int w, int h, int slots, bool (*dropped)(int)) {
+    std::vector<uint8_t> f;
+    auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) f.push_back((uint8_t)(v >> (8 * i))); };
+    auto u16 = [&](uint16_t v) { f.push_back((uint8_t)v); f.push_back((uint8_t)(v >> 8)); };
+    auto cc = [&](const char* s) { f.insert(f.end(), s, s + 4); };
+    auto patch = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) f[at + i] = (uint8_t)(v >> (8 * i)); };
+    const uint32_t frameBytes = (uint32_t)w * h * 3;
+    cc("RIFF"); const size_t riffSize = f.size(); u32(0); cc("AVI ");
+    cc("LIST"); const size_t hdrlSize = f.size(); u32(0); cc("hdrl");
+    cc("avih"); u32(56);
+    u32(33333); u32(frameBytes * 30); u32(0); u32(0x10 /*AVIF_HASINDEX*/); u32((uint32_t)slots); u32(0); u32(1);
+    u32(frameBytes); u32((uint32_t)w); u32((uint32_t)h); u32(0); u32(0); u32(0); u32(0);
+    cc("LIST"); const size_t strlSize = f.size(); u32(0); cc("strl");
+    cc("strh"); u32(56);
+    cc("vids"); cc("DIB "); u32(0); u16(0); u16(0); u32(0); u32(1); u32(30); u32(0); u32((uint32_t)slots);
+    u32(frameBytes); u32(0xFFFFFFFFu); u32(0); u16(0); u16(0); u16((uint16_t)w); u16((uint16_t)h);
+    cc("strf"); u32(40);
+    u32(40); u32((uint32_t)w); u32((uint32_t)h); u16(1); u16(24); u32(0); u32(frameBytes); u32(0); u32(0); u32(0); u32(0);
+    patch(strlSize, (uint32_t)(f.size() - strlSize - 4));
+    patch(hdrlSize, (uint32_t)(f.size() - hdrlSize - 4));
+    cc("LIST"); const size_t moviSize = f.size(); u32(0); const size_t movi = f.size(); cc("movi");
+    struct Entry { uint32_t offset, length; };
+    std::vector<Entry> index;
+    std::vector<uint32_t> px((size_t)w * h);
+    for (int k = 0; k < slots; ++k) {
+        const uint32_t len = dropped(k) ? 0 : frameBytes;
+        index.push_back({ (uint32_t)(f.size() - movi), len });
+        cc("00db"); u32(len);
+        if (!len) continue;
+        drawIndex(px, w, h, k);
+        for (int y = h - 1; y >= 0; --y)   // bottom-up rows of BGR
+            for (int x = 0; x < w; ++x) {
+                const uint32_t p = px[(size_t)y * w + x];
+                f.push_back((uint8_t)p); f.push_back((uint8_t)(p >> 8)); f.push_back((uint8_t)(p >> 16));
+            }
+    }
+    patch(moviSize, (uint32_t)(f.size() - moviSize - 4));
+    cc("idx1"); u32((uint32_t)index.size() * 16);
+    for (const Entry& e : index) { cc("00db"); u32(e.length ? 0x10 /*AVIIF_KEYFRAME*/ : 0); u32(e.offset); u32(e.length); }
+    patch(riffSize, (uint32_t)(f.size() - 8));
+    FILE* fp = _wfopen(path.c_str(), L"wb");
+    if (!fp) return false;
+    const bool ok = fwrite(f.data(), 1, f.size(), fp) == f.size();
+    return fclose(fp) == 0 && ok;
+}
+
 // Where the 1 kHz beep starts in `a`, in seconds; -1 if it isn't found.
 static double beepOnset(const AudioBuffer& a) {
     const size_t n = a.samples.size() / 2;
@@ -504,6 +554,33 @@ int runSelfTest() {
         std::vector<uint8_t> bad = moov; bad[3] = 0xFF; bad[2] = 0xFF;
         const mp4::Starts sb = mp4::fromMoov(bad.data(), bad.size());
         check(!sb.video.found || sb.video.offsetHns >= 0, L"mp4: a damaged box is not read past its end");
+
+        // Frame times from the sample tables: five samples at 1000/s, decode times 0,
+        // 100 (x2), then 50 (x2) apart, composition offsets 200, 0, 0, 100, 100.
+        auto tables = [&](uint32_t samples, const std::vector<uint32_t>& stts, const std::vector<uint32_t>& ctts) {
+            std::vector<uint8_t> sz; be32(sz, 0); be32(sz, 0); be32(sz, samples);
+            std::vector<uint8_t> ts; be32(ts, 0); be32(ts, (uint32_t)stts.size() / 2);
+            for (uint32_t v : stts) be32(ts, v);
+            std::vector<uint8_t> cs; be32(cs, 0); be32(cs, (uint32_t)ctts.size() / 2);
+            for (uint32_t v : ctts) be32(cs, v);
+            std::vector<uint8_t> stbl = cat({ box("stts", ts), box("stsz", sz) });
+            if (!ctts.empty()) stbl = cat({ stbl, box("ctts", cs) });
+            return box("moov", cat({ box("trak", box("mdia", cat({ mdhd(1000), hdlr("vide"),
+                                                                  box("minf", box("stbl", stbl)) }))) }));
+        };
+        const std::vector<uint8_t> good = tables(5, { 2, 100, 3, 50 }, { 1, 200, 2, 0, 2, 100 });
+        const std::vector<int64_t> vt = mp4::videoTimesFromMoov(good.data(), good.size());
+        // dts 0 100 200 250 300; + 200 0 0 100 100 -> 200 100 200 350 400 ms
+        const std::vector<int64_t> wantT = { 2000000, 1000000, 2000000, 3500000, 4000000 };
+        // Tables that don't cover every sample, or claim more than there is: nothing,
+        // so the frames are read instead.
+        const std::vector<uint8_t> shortStts = tables(5, { 2, 100 }, {});
+        const std::vector<uint8_t> longCtts = tables(5, { 5, 100 }, { 9, 0 });
+        std::vector<uint8_t> cut = good; cut.resize(cut.size() - 6);
+        check(vt == wantT && mp4::videoTimesFromMoov(shortStts.data(), shortStts.size()).empty() &&
+              mp4::videoTimesFromMoov(longCtts.data(), longCtts.size()).empty() &&
+              mp4::videoTimesFromMoov(cut.data(), cut.size()).empty(),
+              L"mp4: frame times from the sample tables; tables that don't add up give none");
     }
 
     // ---- media: a video written with the app's own encoder, and read back frame by frame
@@ -610,7 +687,8 @@ int runSelfTest() {
         bool even = ft.size() == 90;
         for (size_t k = 0; even && k < ft.size(); ++k)
             even = std::llabs(ft[k] - (int64_t)std::llround(k * 1e7 / 30)) <= 2;
-        check(even, L"frame times: one per frame, read from the file without decoding",
+        check(even && !mp4::videoTimes(vid).empty(),
+              L"frame times: one per frame, from the file's sample tables (B-frames reordered)",
               std::to_wstring(ft.size()) + L" times");
         // Which key frame a seek lands on, without decoding: a key frame every second, so
         // 0, 0.4 and 0.9 s land on the first, 1.1 and 1.9 s on the next, a second on.
@@ -656,44 +734,72 @@ int runSelfTest() {
             check(wrong == 0, L"video: a variable frame rate decodes every frame, at its own time",
                   std::to_wstring(wrong) + L" wrong");
 
-            // Each frame shows until the next starts -- the reader reads one past what it
-            // returns, to know -- and the last to the end. Not until its start plus its
-            // stored duration: a file that stores none (MKV, WMV) gets the nominal one,
-            // short of the next frame in a variable frame rate, and the player took a
-            // frame ending before the time asked for to be the file's last and held it
-            // to the end. (Windows writes MP4 only, which stores each frame's duration
-            // as the gap to the next, so such a file can't be made here.)
-            int bad = 0;
-            for (size_t k = 0; k < starts.size(); ++k) {
-                media::FramePtr f = rd.frameAt(starts[k] + 1000);
-                const int64_t until = rd.shownUntil();
-                const bool ok = k + 1 < starts.size() ? std::llabs(until - starts[k + 1]) <= 2 : until == INT64_MAX;
-                if (!f || !ok) ++bad;
-            }
-            check(bad == 0, L"video: a frame shows until the next starts, and the last to the end",
-                  std::to_wstring(bad) + L" wrong");
-            // Played, a variable frame rate shows every frame in turn.
-            VideoPlayer vp;
-            vp.start(nullptr, 0);
-            vp.setBox(VW, VH);
-            auto sp = std::make_shared<VideoPlayer::Picture>();
-            plan::VideoSpan whole; whole.start = 0; whole.end = tb::fromHns(starts.back() + 400000);
-            whole.sourceId = 1; whole.srcAt = 0;
-            sp->spans = { whole }; sp->paths[1] = vfr; sp->length = whole.end;
-            vp.show(sp, 0, true);
-            std::set<int> seen;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (;;) {
-                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                if (el > 1.2) break;
-                bool exact = false;
-                if (media::FramePtr f = vp.frameFor((int64_t)(el * kRate), &exact); f && exact) seen.insert(readIndex(*f, VW));
-                Sleep(4);
-            }
-            vp.stop();
-            check(seen.size() >= 20, L"player: playing a variable frame rate, the picture moves on frame by frame",
-                  std::to_wstring(seen.size()) + L" of 30 frames shown");
         } else check(false, L"frame times: the test video re-timed to a variable frame rate");
+        {
+            // Frames dropped in a recording: every third frame of an AVI is an empty
+            // chunk, so the frame before it keeps its nominal 33 ms though the next
+            // starts 67 ms on (as in any file that stores no durations). Each frame shows
+            // until the next starts -- the reader reads one past what it returns, to
+            // know -- and the last to the end; one whose duration ends before the time
+            // asked for is not the file's last. Played, the picture moves on frame by frame.
+            const std::wstring avi = dir + L"\\_selftest_dropped.avi";
+            auto drop = [](int k) { return k % 3 == 2; };
+            std::vector<int> shown;   // the frames there are
+            for (int k = 0; k < 45; ++k) if (!drop(k)) shown.push_back(k);
+            {
+            media::Reader ar;
+            std::wstring aerr;
+            if (writeDroppedAvi(avi, VW, VH, 45, drop) && ar.open(avi, VW, VH, &aerr)) {
+                int bad = 0;
+                int64_t durSeen = -1;
+                std::wstring firstBad;
+                for (size_t i = 0; i < shown.size(); ++i) {
+                    const int64_t at = (int64_t)std::llround(shown[i] * 1e7 / 30);
+                    media::FramePtr f = ar.frameAt(at + 1000);
+                    if (f && durSeen < 0) durSeen = f->dur;
+                    const int64_t until = ar.shownUntil();
+                    const int64_t want = i + 1 < shown.size() ? (int64_t)std::llround(shown[i + 1] * 1e7 / 30) : INT64_MAX;
+                    const bool ok = f && readIndex(*f, VW) == shown[i] &&
+                                    (want == INT64_MAX ? until == INT64_MAX : std::llabs(until - want) <= 10);
+                    if (!ok && !bad++)
+                        firstBad = L"frame " + std::to_wstring(shown[i]) + L": " +
+                                   (f ? std::to_wstring(readIndex(*f, VW)) : std::wstring(L"none")) +
+                                   L", until " + num(until / 1e4, 1) + L" ms";
+                }
+                check(bad == 0 && durSeen > 0 && durSeen < 400000,
+                      L"video: a frame whose stored duration falls short shows until the next starts",
+                      firstBad + L"; stored duration " + num(durSeen / 1e4, 1) + L" ms");
+                // Not an MP4: its frame times are read from the frames themselves.
+                const std::vector<int64_t> at = media::frameTimes(avi, 0, nullptr, nullptr);
+                bool same = at.size() == shown.size();
+                for (size_t i = 0; same && i < at.size(); ++i)
+                    same = std::llabs(at[i] - (int64_t)std::llround(shown[i] * 1e7 / 30)) <= 10;
+                check(same, L"frame times: a file without sample tables has its frames read for them",
+                      std::to_wstring(at.size()) + L" of " + std::to_wstring(shown.size()));
+                VideoPlayer vp;
+                vp.start(nullptr, 0);
+                vp.setBox(VW, VH);
+                auto ap = std::make_shared<VideoPlayer::Picture>();
+                plan::VideoSpan whole; whole.start = 0; whole.end = kRate * 45 / 30;
+                whole.sourceId = 1; whole.srcAt = 0;
+                ap->spans = { whole }; ap->paths[1] = avi; ap->length = whole.end;
+                vp.show(ap, 0, true);
+                std::set<int> seen;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (;;) {
+                    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    if (el > 1.7) break;
+                    bool exact = false;
+                    if (media::FramePtr f = vp.frameFor((int64_t)(el * kRate), &exact); f && exact) seen.insert(readIndex(*f, VW));
+                    Sleep(4);
+                }
+                vp.stop();
+                check(seen.size() * 4 >= shown.size() * 3, L"player: playing it, the picture moves on frame by frame",
+                      std::to_wstring(seen.size()) + L" of " + std::to_wstring(shown.size()) + L" frames shown");
+            } else check(false, L"video: an AVI with dropped frames, written and read", aerr);
+            }   // the reader closes the file
+            DeleteFileW(avi.c_str());
+        }
         DeleteFileW(vfr.c_str());
         SourceMedia m;
         for (int64_t h : starts) m.frameStarts.push_back(tb::fromHns(h));
@@ -702,11 +808,23 @@ int runSelfTest() {
         const bool e2 = m.frameEdges(tb::fromHns(starts[29]) + 10, a2, b2);
         const bool e0 = m.frameEdges(-50, a0, b0);
         SourceMedia none;
+        // Past the last frame's end -- a video whose sound runs on after its pictures --
+        // there is no frame: sound alone, every sample a place to cut.
+        int64_t a3 = -1, b3 = -1;
+        const bool e3 = m.frameEdges(b2 + 100, a3, b3);
+        // Pictures that start late: the stretch before the first is one frame of its
+        // own, so a step on from 0 lands on the first picture.
+        SourceMedia late;
+        late.frameStarts = { 1000, 2600, 4200 };
+        int64_t a4 = -1, b4 = -1;
+        const bool e4 = late.frameEdges(300, a4, b4);
         check(e1 && a == tb::fromHns(starts[12]) && b == tb::fromHns(starts[13]) &&
               e2 && a2 == tb::fromHns(starts[29]) && b2 - a2 == tb::fromHns(starts[29]) - tb::fromHns(starts[28]) &&
-              e0 && a0 == 0 && b0 == tb::fromHns(starts[1]) && !none.frameEdges(100, a, b),
+              e0 && a0 == 0 && b0 == tb::fromHns(starts[1]) && !e3 && e4 && a4 == 0 && b4 == 1000 &&
+              !none.frameEdges(100, a, b),
               L"frame edges: the frame a time falls in, from the real times; the last lasts as long as "
-              L"the one before; before the first, the first; none without an index");
+              L"the one before, and after it there is none; before pictures that start late, the stretch "
+              L"up to the first; none without an index");
     }
 
     // ---- still pictures (WIC)
@@ -856,8 +974,8 @@ int runSelfTest() {
               L"export: a cancelled export leaves no file behind");
 
         // Replacing a file: written beside it and moved into place once complete, so a
-        // cancelled (or failed) export leaves the earlier file as it was -- it used to
-        // be deleted -- and a finished one replaces it, with nothing left beside it.
+        // cancelled (or failed) export leaves the earlier file as it was, and a finished
+        // one replaces it, with nothing left beside it.
         auto contents = [](const std::wstring& p) {
             std::string s;
             if (FILE* fp = _wfopen(p.c_str(), L"rb")) {
@@ -1043,7 +1161,6 @@ int runSelfTest() {
         if (FILE* fp = _wfopen(proj.c_str(), L"wb")) { fwrite("ACEPxxxx", 1, 8, fp); fclose(fp); }
         check(!f.loadProject(proj, &why), L"project file: another app's file is refused", why);
         DeleteFileW(proj.c_str());
-        DeleteFileW((proj + L".saving").c_str());
     }
 
     // ---- reading sources in the background (MediaStore)
@@ -1162,6 +1279,23 @@ int runSelfTest() {
             else Sleep(5);
         }
         check(seen && soundFirst, L"loader: a file's sound doesn't wait for other files' pictures");
+
+        // Every file's pictures are checked before any file's thumbnails are made: an
+        // export waits only for that to know of a file it would come out black for.
+        // Behind eight videos, a missing one is known to be before the first video
+        // has its thumbnails.
+        store.clear();
+        for (int k = 0; k < 8; ++k) { Source v; v.id = 60 + k; v.path = gop; store.request(v); }
+        Source lost; lost.id = 68; lost.path = dir + L"\\_selftest_not_there.mp4";
+        store.request(lost);
+        bool known = false, firstThumbs = true;
+        for (int i = 0; i < 2000 && !known; ++i) {
+            store.drain();
+            const SourceMedia* lm = store.get(68), * first = store.get(60);
+            if (lm && lm->picturesChecked) { known = lm->picturesFailed; firstThumbs = first && first->thumbsDone; break; }
+            Sleep(2);
+        }
+        check(known && !firstThumbs, L"loader: every file's pictures are checked before any thumbnails are made");
         store.clear();
         // What the worker was in the middle of is abandoned at its next frame, not at once.
         int idleMs = 0;
@@ -2988,9 +3122,9 @@ int runSelfTest() {
         check(unset && back && replaced,
               L"folders: the remembered folder reads back as stored, the latest one, and nothing as nothing");
 
-        // One file under several names -- another case, a hard link -- is one file (an
-        // export refuses to write over a file the project uses, whatever it is called);
-        // another file isn't; a path to nothing is itself.
+        // One path however written (case, "."), without touching the file; a share is no
+        // local drive (an export's check by identity doesn't wait on one); a hard link
+        // is the same file by identity, another file isn't.
         const std::wstring f1 = dir + L"\\_selftest_same.bin", f2 = dir + L"\\_selftest_other.bin",
                            ln = dir + L"\\_selftest_same_link.bin";
         for (const std::wstring* p : { &f1, &f2 })
@@ -2999,9 +3133,14 @@ int runSelfTest() {
         const bool linked = CreateHardLinkW(ln.c_str(), f1.c_str(), nullptr) != FALSE;
         std::wstring upper = f1;
         for (wchar_t& ch : upper) ch = (wchar_t)towupper(ch);
-        check(folders::sameFile(f1, upper) && (!linked || folders::sameFile(f1, ln)) && !folders::sameFile(f1, f2) &&
-              folders::sameFile(dir + L"\\_nothing_here.mp4", dir + L"\\.\\_NOTHING_here.mp4"),
-              L"folders: one file under another name or case is one file; another file isn't",
+        const launch::FileIdentity i1 = launch::fileIdentity(f1), il = launch::fileIdentity(ln),
+                                   i2 = launch::fileIdentity(f2);
+        check(folders::samePath(f1, upper) && !folders::samePath(f1, f2) &&
+              folders::samePath(dir + L"\\_nothing_here.mp4", dir + L"\\.\\_NOTHING_here.mp4") &&
+              !folders::onLocalDrive(L"\\\\server\\share\\a.mp4") && !folders::onLocalDrive(L"a.mp4") &&
+              (!linked || (i1.known && il.known && launch::sameFile(f1, i1, ln, il))) &&
+              !(i1.known && i2.known && launch::sameFile(f1, i1, f2, i2)),
+              L"folders: one path however written; a share isn't a local drive; a hard link is the same file",
               linked ? L"" : L"(no hard link on this drive)");
         DeleteFileW(ln.c_str()); DeleteFileW(f1.c_str()); DeleteFileW(f2.c_str());
     }

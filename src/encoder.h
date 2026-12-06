@@ -38,9 +38,11 @@ std::wstring uniqueFilePath(const std::wstring& dir, const std::wstring& baseNam
 // complete: a write that fails part way, or is cancelled, leaves whatever was at the
 // path untouched -- an earlier export being replaced, say.
 //
-// The temporary path for `path`: its name with ".exporting" before the extension,
-// which a writer may tell the format by.
-std::wstring tempBeside(const std::wstring& path);
+// The temporary path for `path`: its name with "." + `what` before the extension
+// (which a writer may tell the format by), and a number after that if a file of the
+// name is there already -- it may be the work of an earlier write whose move failed,
+// or a file of the user's, and isn't touched.
+std::wstring tempBeside(const std::wstring& path, const wchar_t* what = L"exporting");
 // Put the finished `tmp` in place of `path`. False, with why, if it can't be (the
 // file is open in another program, say); `tmp` is then left as it is, holding the
 // work, and the message names it.
