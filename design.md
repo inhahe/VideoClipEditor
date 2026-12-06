@@ -22,7 +22,7 @@ no longer audio held in memory but a list of stretches of files on disk.
 | `media.{h,cpp}` | `probe` (what a file holds), `Reader` (frames at a time, scaled, upright, exact; software decoding first and Direct3D 11 for what software can't decode), stills through WIC, `fitSize`/`scaled`/`blitFit` |
 | `mp4.h` | Pure: where an MP4/QuickTime file's first audio and video tracks start, from their edit lists, which Media Foundation ignores |
 | `decoder.{h,cpp}` | A file's sound decoded whole to stereo float at `kRate`, sample 0 at the file's time 0 |
-| `mediastore.{h,cpp}` | The background loader: each source's sound, waveform and keyframe thumbnails, read on a worker thread and handed to the UI thread (`SourceMedia`) |
+| `mediastore.{h,cpp}` | The background loader: each source's sound and waveform, and its thumbnails and frame times, read on two worker threads (a lane each) and handed to the UI thread (`SourceMedia`) |
 | `videoplayer.{h,cpp}` | The viewer's decoding, on a worker thread: decodes ahead while playing, quick-then-exact while paused or scrubbing |
 | `videoexport.{h,cpp}` | `VideoWriter` (H.264 + AAC in MP4 through the Sink Writer), `render` (a timeline or clip, frame by frame, with its mixed sound), `Exporter` (render on a thread) |
 | `encoder.{h,cpp}` | Sound files: WAV (manual RIFF; 16/24-bit PCM, 32-bit float) and MP3/AAC/WMA through the Sink Writer |
@@ -542,13 +542,23 @@ and answers every time with that one frame.
 
 ## Reading files in the background (`mediastore.{h,cpp}`)
 
-`MediaStore` reads each source the project uses on one worker thread, in the order
-asked: the sound first (it is quick, and it is what the waveform and playback need),
-decoded whole at `kRate` with its waveform (`PeakCache`), then thumbnails. Results go
-into a locked queue and the window is posted `WM_APP_MEDIA`; `drain()` on the UI thread
-moves them into the `SourceMedia` records, which only the UI thread reads. A card shows
-*Reading…* until a source is done, and fills in as thumbnails arrive (posted in
-batches every 250 ms).
+`MediaStore` reads each source the project uses in two lanes, each a worker thread
+taking sources in the order asked: the **sound** lane decodes the sound whole at `kRate`
+with its waveform (`PeakCache`); the **pictures** lane makes thumbnails and reads the
+frame times. Playback and export need the sound of every file they use, and with one
+lane a file's sound waited behind every earlier file's thumbnails (on long 4K footage,
+seconds each); an export now waits only for the sound (`audioDone`). Results go into a
+locked queue and the window is posted `WM_APP_MEDIA`; `drain()` on the UI thread moves
+them into the `SourceMedia` records, which only the UI thread reads. A source is
+*Ready* once both lanes are done with it; a card shows *Reading…* until then, and fills
+in as thumbnails arrive (posted in batches every 250 ms).
+
+**A sound that can't be decoded** (a codec Windows lacks, a damaged stream) is kept as
+`soundError`, the reason: the source is otherwise Ready, and its strip says *Sound
+can't be read: …* where the waveform would be, rather than an empty strip and silent
+playback with nothing said. Both lanes look into the file, so either may find it
+unreadable; each marks only its own part done, so the pictures failing (a video codec
+that isn't installed) leaves the sound still to come, and an export waits for it.
 
 **Thumbnails are key frames first.** One every half second, or 300 across the file if
 that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
@@ -568,10 +578,14 @@ order) and corrected by the edit list. `SourceMedia::frameEdges(f)` gives the fr
 showing at a source frame and where the next one starts.
 
 **Generations.** `clear()` (another project opened) and `stop()` bump a generation;
-the worker checks it between thumbnails and abandons its job, and anything finished for
-an older generation is dropped at `drain()`. A file that can't be read is `Failed` with
-the reason, which the card shows with *right-click ▸ Locate…*; `request(s, true)` reads a
-relinked source again.
+the workers check it between thumbnails, and between blocks of a sound being decoded
+(`mfio::decodeFile`'s `keepGoing` — an hour's sound takes seconds), and abandon their
+job; anything finished for an older generation is dropped at `drain()`. A file that
+can't be read is `Failed` with the reason, which the card shows with *right-click ▸
+Locate…*; `request(s, true)` reads a relinked source again. Each request of a source
+has a **serial**, and `drain()` drops results for an earlier one: a reload while the old
+path is still being looked into would otherwise take the old path's "isn't there" for
+the new one's.
 
 What the store holds is the media of every source the project's clips use —
 `App::requestMedia()` asks for any it hasn't (after an open, an undo that brings a clip
@@ -716,8 +730,12 @@ the clip's own picture (a portrait clip exports portrait). The dialog
 shape** (a portrait project gets portrait sizes), frame rates, and a quality step that
 fills in a bit rate (`suggestedKbps`: 0.07 / 0.12 / 0.2 bits per pixel per frame, in
 500 kbps steps) or one typed in. Before starting it waits for every file the export
-uses to be read (`waitForMedia`, a progress window the user can give up on), since the
-sound comes from what has been read. The export runs on `Exporter`'s thread behind
+uses to have its sound read (`waitForMedia`, a progress window the user can give up
+on), since the sound comes from what has been read; the pictures it decodes itself.
+Then, if any of those files can't be read — `Failed`, or a `soundError` — it names them
+and asks before going on (`confirmUnreadable`, No the default): the export would come
+out black, or silent, where they are, and otherwise nothing would say so until someone
+watched the file. The export runs on `Exporter`'s thread behind
 `dlg::progress`, which polls it and keeps the window behind it disabled; Cancel stops
 it and the half-written file is deleted. *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).

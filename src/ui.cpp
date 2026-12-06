@@ -1140,8 +1140,13 @@ struct App {
             const int xa = r.left + (int)((a - c0) / perPx), xb = r.left + (int)((b - c0) / perPx);
             if (xb <= xa || xb < visL || xa > visR) continue;
             const SourceMedia* m = mediaOf(s.sourceId);
-            if (!m || !m->audio || !m->peaks) continue;
             RECT sub = { xa, wr.top, xb, wr.bottom };
+            if (m && !m->soundError.empty()) {   // it has sound, but it can't be played: say why
+                textOut(h, sub, L"Sound can't be read: " + m->soundError, col::warn, fSmall,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                continue;
+            }
+            if (!m || !m->audio || !m->peaks) continue;
             wf::draw(h, sub, *m->audio, *m->peaks, s.srcStart + (a - s0), s.srcStart + (b - s0),
                      s.muted ? col::waveMuted : waveCol);
         }
@@ -2684,15 +2689,16 @@ struct App {
         return m;
     }
 
-    // Wait, with a window that says so, until every file `ids` names has been read:
-    // an export takes the sound from what has been read, so it can't start before.
-    // False if the user gave up waiting.
+    // Wait, with a window that says so, until the sound of every file `ids` names has
+    // been read: an export takes the sound from what has been read, so it can't start
+    // before. (The pictures it decodes itself; thumbnails still coming don't hold it
+    // up.) False if the user gave up waiting.
     bool waitForMedia(const std::vector<int>& ids) {
         auto pending = [&] {
             int n = 0;
             for (int id : ids) {
                 const SourceMedia* m = mediaOf(id);
-                if (!m || m->state == SourceMedia::State::Loading) ++n;
+                if (!m || !m->audioDone) ++n;
             }
             return n;
         };
@@ -2704,6 +2710,25 @@ struct App {
                       [&] { return gaveUp || pending() == 0; },
                       [&] { gaveUp = true; });
         return !gaveUp;
+    }
+    // Before an export of what files `ids` hold: name those that can't be read --
+    // missing, or a codec that isn't installed -- or whose sound can't be, and ask
+    // whether to export anyway, with black and silence where they would be. Not
+    // asking would write a file that looks fine and isn't. True to go ahead.
+    bool confirmUnreadable(const std::vector<int>& ids, const std::wstring& title) {
+        std::wstring list;
+        for (int id : ids) {
+            const SourceMedia* m = mediaOf(id);
+            if (!m) continue;
+            const Source* so = sourceOf(id);
+            const std::wstring name = so ? PathFindFileNameW(so->path.c_str()) : L"(a file)";
+            if (m->state == SourceMedia::State::Failed) list += L"• " + name + L": " + m->error + L"\n";
+            else if (!m->soundError.empty()) list += L"• " + name + L" (its sound): " + m->soundError + L"\n";
+        }
+        if (list.empty()) return true;
+        return MessageBoxW(hwnd, (L"Some of what this export uses can't be read:\n\n" + list +
+                                  L"\nExport anyway? It comes out black, or silent, where they would be.").c_str(),
+                           title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
     }
 
     // Write `job` in the background, with a window showing how far it has got, then
@@ -2764,7 +2789,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::timelineVideo(doc.project(), doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::timelineAudio(doc.project(), doc.lookup());
-        if (!waitForMedia(sourcesOf(job.video, audio))) return;
+        if (!waitForMedia(sourcesOf(job.video, audio)) ||
+            !confirmUnreadable(sourcesOf(job.video, audio), L"Export video")) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = len;
@@ -2810,7 +2836,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::clipVideo(part, doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::clipAudio(part, doc.lookup(), part.gain);
-        if (!waitForMedia(sourcesOf(job.video, audio))) return;
+        if (!waitForMedia(sourcesOf(job.video, audio)) ||
+            !confirmUnreadable(sourcesOf(job.video, audio), ctx.title)) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = part.frames();
@@ -2854,7 +2881,7 @@ struct App {
                         L"Export sound", MB_ICONINFORMATION);
             return;
         }
-        if (!waitForMedia(sourcesOf({}, spans))) return;
+        if (!waitForMedia(sourcesOf({}, spans)) || !confirmUnreadable(sourcesOf({}, spans), L"Export sound")) return;
         mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
         o.bitsPerSample = 24; o.bitrateKbps = 192;
         std::wstring outPath;

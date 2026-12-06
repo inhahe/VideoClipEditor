@@ -35,11 +35,12 @@ MediaStore::MediaStore() = default;
 MediaStore::~MediaStore() { stop(); }
 
 void MediaStore::start(HWND notify, UINT msg) {
-    if (thread_.joinable()) return;
+    if (threads_[kSound].joinable()) return;
     notify_ = notify;
     msg_ = msg;
     quit_ = false;
-    thread_ = std::thread([this] { run(); });
+    threads_[kSound] = std::thread([this] { run(kSound); });
+    threads_[kPictures] = std::thread([this] { run(kPictures); });
 }
 
 void MediaStore::stop() {
@@ -47,10 +48,10 @@ void MediaStore::stop() {
         std::lock_guard<std::mutex> lk(mtx_);
         quit_ = true;
         ++generation_;
-        jobs_.clear();
+        for (auto& j : jobs_) j.clear();
     }
     cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    for (auto& t : threads_) if (t.joinable()) t.join();
 }
 
 const SourceMedia* MediaStore::get(int sourceId) const {
@@ -61,12 +62,15 @@ const SourceMedia* MediaStore::get(int sourceId) const {
 void MediaStore::request(const Source& s, bool reload) {
     if (!reload && media_.count(s.id)) return;
     media_[s.id] = SourceMedia{};   // Loading, nothing yet
+    const uint64_t serial = serials_[s.id] = nextSerial_++;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         // A reload replaces any read of the same source still waiting.
-        jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(),
-                                   [&](const Job& j) { return j.sourceId == s.id; }), jobs_.end());
-        jobs_.push_back({ s.id, s.path, generation_ });
+        for (auto& jobs : jobs_) {
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                                      [&](const Job& j) { return j.sourceId == s.id; }), jobs.end());
+            jobs.push_back({ s.id, s.path, generation_, serial });
+        }
     }
     cv_.notify_all();
 }
@@ -75,15 +79,17 @@ void MediaStore::clear() {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         ++generation_;
-        jobs_.clear();
+        for (auto& j : jobs_) j.clear();
         done_.clear();
     }
     media_.clear();
+    serials_.clear();
 }
 
 bool MediaStore::busy() const {
     std::lock_guard<std::mutex> lk(mtx_);
-    return working_ || !jobs_.empty();
+    for (int l = 0; l < kLanes; ++l) if (working_[l] || !jobs_[l].empty()) return true;
+    return false;
 }
 
 bool MediaStore::drain() {
@@ -98,25 +104,29 @@ bool MediaStore::drain() {
     for (Result& r : got) {
         if (r.generation != gen) continue;   // from before a clear()
         auto it = media_.find(r.sourceId);
-        if (it == media_.end()) continue;
+        auto sn = serials_.find(r.sourceId);
+        if (it == media_.end() || sn == serials_.end() || sn->second != r.serial) continue;   // reloaded since
         SourceMedia& m = it->second;
         changed = true;
+        // Either lane may find the file unreadable (both look into it), each marking
+        // its own part done: the pictures failing (a codec that isn't installed) leaves
+        // the sound to come, and an export to wait for it.
         if (r.failed) {
             m.state = SourceMedia::State::Failed;
             m.error = r.error;
-            m.audioDone = m.thumbsDone = true;
-            continue;
         }
-        if (r.hasAudio) {
+        if (r.soundDone) {
             m.audio = r.audio;
             m.peaks = r.peaks;
+            m.soundError = r.soundError;
             m.audioDone = true;
         }
         if (r.replaceThumbs) m.thumbs = std::move(r.thumbs);
         else m.thumbs.insert(m.thumbs.end(), r.thumbs.begin(), r.thumbs.end());
         if (r.thumbsDone) m.thumbsDone = true;
         if (r.hasFrameStarts) m.frameStarts = std::move(r.frameStarts);
-        if (m.audioDone && m.thumbsDone) m.state = SourceMedia::State::Ready;
+        if (m.state == SourceMedia::State::Loading && m.audioDone && m.thumbsDone)
+            m.state = SourceMedia::State::Ready;
     }
     return changed;
 }
@@ -135,53 +145,69 @@ void MediaStore::post(Result&& r) {
     if (notify_) PostMessageW(notify_, msg_, 0, 0);
 }
 
-void MediaStore::run() {
+void MediaStore::run(Lane lane) {
     // WIC (stills) needs COM on this thread; Media Foundation works in either apartment.
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lk(mtx_);
-            working_ = false;
-            cv_.wait(lk, [&] { return quit_ || !jobs_.empty(); });
+            working_[lane] = false;
+            cv_.wait(lk, [&] { return quit_ || !jobs_[lane].empty(); });
             if (quit_) break;
-            job = jobs_.front();
-            jobs_.pop_front();
-            working_ = true;
+            job = jobs_[lane].front();
+            jobs_[lane].pop_front();
+            working_[lane] = true;
         }
-        work(job);
+        if (lane == kSound) readSound(job);
+        else readPictures(job);
     }
     if (SUCCEEDED(co)) CoUninitialize();
 }
 
-void MediaStore::work(const Job& job) {
-    auto result = [&] { Result r; r.sourceId = job.sourceId; r.generation = job.generation; return r; };
+void MediaStore::readSound(const Job& job) {
+    Result r;
+    r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
+    r.soundDone = true;
     const media::Info info = media::probe(job.path);
     if (!info.ok) {
-        Result r = result();
         r.failed = true;
         r.error = info.error;
         post(std::move(r));
         return;
     }
-    // The sound first: it is quick, and it is what the waveform and playback need.
-    {
-        Result r = result();
-        r.hasAudio = true;
-        if (info.hasAudio) {
-            std::wstring err;
-            r.audio = mfio::decodeFile(job.path, kRate, &err, info.audioOffsetHns);
-            if (r.audio) {
-                auto pc = std::make_shared<PeakCache>();
-                pc->build(*r.audio);
-                r.peaks = pc;
-            }
-        }
-        r.thumbsDone = !info.hasVideo;
+    if (info.hasAudio) {
+        // Stopped part-way for another project: a long file's sound takes seconds.
+        struct Ctx { MediaStore* s; uint64_t g; } ctx{ this, job.generation };
+        std::wstring err;
+        r.audio = mfio::decodeFile(job.path, kRate, &err, info.audioOffsetHns,
+            [](void* c) { auto* x = (Ctx*)c; return !x->s->cancelled(x->g); }, &ctx);
         if (cancelled(job.generation)) return;
-        post(std::move(r));
+        if (r.audio) {
+            auto pc = std::make_shared<PeakCache>();
+            pc->build(*r.audio);
+            r.peaks = pc;
+        } else {
+            r.soundError = err.empty() ? std::wstring(L"Windows can't decode it.") : err;
+        }
     }
-    if (!info.hasVideo) return;
+    post(std::move(r));
+}
+
+void MediaStore::readPictures(const Job& job) {
+    auto result = [&] {
+        Result r; r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
+        return r;
+    };
+    const media::Info info = media::probe(job.path);
+    if (!info.ok || !info.hasVideo) {
+        Result r = result();
+        r.failed = !info.ok;
+        r.error = info.error;
+        r.thumbsDone = true;
+        post(std::move(r));
+        return;
+    }
 
     media::Reader rd;
     std::wstring err;
@@ -189,6 +215,7 @@ void MediaStore::work(const Job& job) {
         Result r = result();
         r.failed = true;
         r.error = err;
+        r.thumbsDone = true;
         post(std::move(r));
         return;
     }

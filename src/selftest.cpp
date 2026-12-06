@@ -932,6 +932,71 @@ int runSelfTest() {
                   L"loader: key frames far apart, so the thumbnails are made again from the exact frames",
                   gm ? std::to_wstring(gm->thumbs.size()) + L" thumbnails" : L"");
         } else check(false, L"loader: a long-GOP test video can be written", err);
+
+        // A WAV file of a second of stereo silence in format `tag` (1: PCM).
+        auto writeWav = [&](const std::wstring& path, uint16_t tag) {
+            FILE* fp = _wfopen(path.c_str(), L"wb");
+            if (!fp) return false;
+            const uint32_t dataBytes = 48000 * 4;
+            auto u32 = [&](uint32_t v) { fwrite(&v, 4, 1, fp); };
+            auto u16 = [&](uint16_t v) { fwrite(&v, 2, 1, fp); };
+            fwrite("RIFF", 1, 4, fp); u32(36 + dataBytes); fwrite("WAVE", 1, 4, fp);
+            fwrite("fmt ", 1, 4, fp); u32(16); u16(tag); u16(2); u32(48000); u32(48000 * 4); u16(4); u16(16);
+            fwrite("data", 1, 4, fp); u32(dataBytes);
+            const std::vector<char> zero(dataBytes, 0);
+            fwrite(zero.data(), 1, zero.size(), fp);
+            fclose(fp);
+            return true;
+        };
+        auto waitDone = [&](int id) -> const SourceMedia* {
+            const SourceMedia* sm = nullptr;
+            for (int i = 0; i < 400; ++i) {
+                store.drain();
+                sm = store.get(id);
+                if (sm && sm->state != SourceMedia::State::Loading) break;
+                Sleep(10);
+            }
+            return sm;
+        };
+        // Sound in a codec Windows can't decode: said to be unreadable, with why, and
+        // the file still loads (it isn't missing).
+        const std::wstring odd = dir + L"\\_selftest_oddcodec.wav";
+        writeWav(odd, 0x1234);
+        Source oc; oc.id = 4; oc.path = odd;
+        store.request(oc);
+        const SourceMedia* om = waitDone(4);
+        check(om && om->state == SourceMedia::State::Ready && om->audioDone && !om->audio && !om->soundError.empty(),
+              L"loader: a sound Windows can't decode is said to be unreadable, with why",
+              om ? (om->state == SourceMedia::State::Failed ? L"failed: " + om->error : om->soundError) : L"");
+
+        // Reloaded (Locate) while the path it replaces is still being looked into: what
+        // is found at the old path is dropped, not taken for the new one's.
+        Source r1; r1.id = 30; r1.path = dir + L"\\_selftest_not_there.mp4";
+        store.request(r1);
+        Sleep(200);   // found missing meanwhile; it waits to be drained
+        Source r2 = r1; r2.path = vid;
+        store.request(r2, true);
+        const SourceMedia* rm = waitDone(30);
+        check(rm && rm->state == SourceMedia::State::Ready && rm->error.empty() && rm->audio,
+              L"loader: a source reloaded while its old path was being read takes only the new one's",
+              rm ? rm->error : L"");
+
+        // A file's sound doesn't wait for other files' pictures: queued behind eight
+        // videos whose pictures take a while (the long-GOP one, read exactly), a sound
+        // file's sound is in before the last of them has its thumbnails.
+        const std::wstring snd = dir + L"\\_selftest_lane.wav";
+        writeWav(snd, 1);
+        for (int k = 0; k < 8; ++k) { Source v; v.id = 40 + k; v.path = gop; store.request(v); }
+        Source sl; sl.id = 50; sl.path = snd;
+        store.request(sl);
+        bool seen = false, soundFirst = false;
+        for (int i = 0; i < 2000 && !seen; ++i) {
+            store.drain();
+            const SourceMedia* lm = store.get(50), * last = store.get(47);
+            if (lm && lm->audioDone) { seen = true; soundFirst = last && !last->thumbsDone; }
+            else Sleep(5);
+        }
+        check(seen && soundFirst, L"loader: a file's sound doesn't wait for other files' pictures");
         store.clear();
         // What the worker was in the middle of is abandoned at its next frame, not at once.
         int idleMs = 0;
@@ -940,6 +1005,8 @@ int runSelfTest() {
               std::to_wstring(idleMs) + L" ms to stop");
         store.stop();
         DeleteFileW(gop.c_str());
+        DeleteFileW(odd.c_str());
+        DeleteFileW(snd.c_str());
     }
 
     // ---- the viewer's pictures (VideoPlayer)

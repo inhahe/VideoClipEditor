@@ -15,8 +15,9 @@ void shutdown();
 // first sample's time, less `offsetHns` (the file's edit list, media::Info), says
 // where the sound starts -- earlier samples (an encoder's priming) are dropped, and
 // a later start is padded with silence, so the sound lines up with the pictures.
-// Returns nullptr on failure and fills `err` with a short message.
+// Returns nullptr on failure and fills `err` with a short message. `keepGoing`, if
+// given, is asked now and then (with `ctx`) and stops the decode, failed, when false.
 AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring* err = nullptr,
-                          int64_t offsetHns = 0);
+                          int64_t offsetHns = 0, bool (*keepGoing)(void*) = nullptr, void* ctx = nullptr);
 
 } // namespace mfio

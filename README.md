@@ -99,7 +99,9 @@ same way, with pictures.
   at that shape.
 - **Files that have moved.** A clip whose file isn't where it was says so on its card;
   right-click → *Locate the missing file…* and pick it, and every clip using it is
-  fixed.
+  fixed. A file whose sound Windows can't decode says so where its waveform would be.
+  An export that uses a file that can't be read names it and asks before going on
+  (it would come out black, or silent, there).
 - **Undo/redo tree and History.** `Ctrl+Z` undoes anything; `Ctrl+Shift+Z` redoes,
   offering a menu when the history has branched. Selections are undoable too: `Ctrl+Z`
   first steps back through the selections made since the last edit. Undo and redo say

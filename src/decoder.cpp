@@ -43,7 +43,7 @@ void shutdown() {
 }
 
 AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring* err,
-                          int64_t offsetHns) {
+                          int64_t offsetHns, bool (*keepGoing)(void*), void* ctx) {
     auto fail = [&](const wchar_t* m) -> AudioBufferPtr {
         if (err) *err = m;
         return nullptr;
@@ -70,7 +70,7 @@ AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring
     outType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
 
     hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, outType.Get());
-    if (FAILED(hr)) return fail(L"No audio stream or format not supported.");
+    if (FAILED(hr)) return fail(L"Windows can't decode its format (is the codec installed?).");
 
     // Read back the actual negotiated type (channels/rate should match our request).
     ComPtr<IMFMediaType> actual;
@@ -89,7 +89,8 @@ AudioBufferPtr decodeFile(const std::wstring& path, int targetRate, std::wstring
     // skip (priming before time 0), or silence put in front (a sound starting late).
     bool placed = false;
     int64_t skip = 0;
-    for (;;) {
+    for (size_t reads = 0;; ++reads) {
+        if (reads % 64 == 63 && keepGoing && !keepGoing(ctx)) return fail(L"Stopped.");
         DWORD flags = 0;
         LONGLONG ts = 0;
         ComPtr<IMFSample> sample;
