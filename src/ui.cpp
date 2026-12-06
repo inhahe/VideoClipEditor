@@ -374,8 +374,10 @@ struct App {
     // segment `t` is in. False where the clip plays only sound there (a file's sound
     // running on past its last frame included), or a still. `num`/`den` get the
     // nominal rate.
+    // With `useIndex` false, the nominal grid even where the frame times are known --
+    // where to step past a file's last frame, its sound running on.
     bool clipFrameEdges(const Clip& c, int64_t t, int64_t& a, int64_t& b, int* num = nullptr,
-                        int* den = nullptr) const {
+                        int* den = nullptr, bool useIndex = true) const {
         int i = 0; int64_t off = 0;
         if (!segs::locate(c.segments, t, i, off)) return false;
         const Segment& s = c.segments[(size_t)i];
@@ -385,7 +387,7 @@ struct App {
         const int64_t src = s.srcStart + off;
         int64_t fs = 0, fe = 0;
         const SourceMedia* m = mediaOf(s.sourceId);
-        if (m && m->frameStarts.size() >= 2) {
+        if (useIndex && m && m->frameStarts.size() >= 2) {
             // The file's own frames: where they say there is none (its sound runs on
             // past the last), there is none -- every sample a place to cut.
             if (!m->frameEdges(src, fs, fe)) return false;
@@ -2729,8 +2731,18 @@ struct App {
     bool refuseProjectFile(const std::wstring& path, const std::wstring& title) {
         const std::vector<Source>& sources = doc.sources();
         std::vector<std::wstring> asked = { path, mfio::exportScratch(path) };
-        for (const Source& s : sources) asked.push_back(s.path);
-        const std::vector<launch::FileIdentity> ids = folders::fileIdentitiesWithin(asked, 3000);
+        // The sources' identities matter only if the export would overwrite a file that
+        // is there: asked only then (no wait on a dead share for a new file's name).
+        std::vector<launch::FileIdentity> ids = folders::fileIdentitiesWithin(asked, 3000);
+        if (ids[0].known || ids[1].known) {
+            for (const Source& s : sources) asked.push_back(s.path);
+            const std::vector<launch::FileIdentity> theirs =
+                folders::fileIdentitiesWithin(std::vector<std::wstring>(asked.begin() + 2, asked.end()), 3000);
+            ids.insert(ids.end(), theirs.begin(), theirs.end());
+        } else {
+            for (const Source& s : sources) asked.push_back(s.path);
+            ids.resize(asked.size());   // unknown: compared by path alone
+        }
         for (size_t i = 0; i < sources.size(); ++i) {
             const Source& s = sources[i];
             const launch::FileIdentity& si = ids[2 + i];
@@ -3386,8 +3398,12 @@ struct App {
         } else if (const Clip* c = doc.project().findClip(v.clipId)) {
             // On: to where the next frame starts. Back: to the start of the frame before
             // -- or of this one, if the cursor is part way into it.
+            // Where the clip plays sound alone past its file's last frame, by that
+            // file's nominal grid; where it has no pictures at all, by the project's.
+            const int64_t at = dir > 0 ? t : std::max<int64_t>(0, t - 1);
             int64_t a, b;
-            if (clipFrameEdges(*c, dir > 0 ? t : std::max<int64_t>(0, t - 1), a, b)) t = dir > 0 ? b : a;
+            if (clipFrameEdges(*c, at, a, b) || clipFrameEdges(*c, at, a, b, nullptr, nullptr, false))
+                t = dir > 0 ? b : a;
             else {
                 const VideoFormat f = doc.effectiveFormat();
                 t += dir * (f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30);

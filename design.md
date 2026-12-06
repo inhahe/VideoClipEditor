@@ -656,7 +656,9 @@ never splits a frame, and a stretch of sound alone keeps every sample — past a
 last frame too, where its sound runs on (`frameEdges` says there is no frame there: the
 last lasts as long as the one before it). Before pictures that start late, the stretch up
 to the first is a frame of its own, so a step on from the start lands on the first
-picture. Frame steps (`,` `.`) and the fine-tune strips' frame ticks go by the same edges. Timeline positions — drops, moves, the
+picture. Frame steps (`,` `.`) and the fine-tune strips' frame ticks go by the same edges; in a
+sound-only tail a step goes by the file's nominal grid (`clipFrameEdges` with `useIndex`
+false), so it keeps the file's rhythm rather than the project's. Timeline positions — drops, moves, the
 playhead, a typed gap — snap to the project's grid (`snapTimeline`); a snap onto a
 neighbour's edge is exact, and wins.
 
@@ -823,7 +825,8 @@ clip's export is the clip's name in its file's folder — for a clip named after
 file, the file itself. The default names are made fresh (`freshName`: "name (2)" and
 on, past any file already there), and a destination that is one of the project's
 sources — by path (`folders::samePath`: full paths, case aside), or by file identity,
-which catches a short name, a link, or another name for the same share — is refused,
+which catches a short name, a link, or another name for the same share, asked only when the destination
+or its scratch file exists (nothing else can be overwritten) — is refused,
 saying why, and the dialog asked again. So is one whose scratch file is a source, as the
 export overwrites that first (`mfio::exportScratch` names it, for the writers and this
 alike). The identities are asked with a time limit (`folders::fileIdentitiesWithin`,
