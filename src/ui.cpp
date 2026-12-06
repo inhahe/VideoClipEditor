@@ -142,7 +142,7 @@ enum {
     IDM_LOCATE,             // find a missing file
     IDM_ADDMEDIA,
     IDM_ADDTL_BASE = 200,   // + track index
-    IDM_TL_REMOVE = 300, IDM_TL_REMOVE_TRACK, IDM_TL_GAP, IDM_TL_CLOSEGAP, IDM_TL_RIPPLE,
+    IDM_TL_REMOVE = 300, IDM_TL_GAP, IDM_TL_CLOSEGAP, IDM_TL_RIPPLE,
     IDM_TL_SETVOL, IDM_TL_EDIT,
     IDM_TRK_RENAME = 320, IDM_TRK_REMOVE, IDM_TRK_SETVOL, IDM_TRK_MIXVOL,
     IDM_TRK_MUTE, IDM_TRK_HIDE, IDM_TRK_UP, IDM_TRK_DOWN,
@@ -155,7 +155,7 @@ enum {
     IDC_ADDFILES = 1000, IDC_NEWPROJ, IDC_OPENPROJ, IDC_SAVEPROJ, IDC_SAVEPROJAS,
     IDC_EXPORTVIDEO, IDC_EXPORTAUDIO, IDC_EXIT,
     IDC_UNDO, IDC_REDO, IDC_HISTORY, IDC_ADDTRACK, IDC_CONTROLS, IDC_RIPPLEMODE,
-    IDC_SAVEHISTORY, IDC_ASSOC, IDC_MIXVOL, IDC_FORMAT, IDC_GPU
+    IDC_SAVEHISTORY, IDC_ASSOC, IDC_MIXVOL, IDC_FORMAT
 };
 
 // A laid-out card: its clip, its frame, and its parts (layout::cardRects) -- `volPct`
@@ -3309,15 +3309,8 @@ struct App {
         int branch = doc.defaultRedoBranch();
         if (doc.redoBranchCount() > 1) {
             HMENU m = CreatePopupMenu();
-            for (int i = 0; i < doc.redoBranchCount(); ++i) {
-                // A branch read back from a project file without its state is still
-                // named here -- leaving it out would make the alternatives look
-                // fewer than they were -- but it cannot be chosen.
-                const bool ok = doc.redoBranchRestorable(i);
-                AppendMenuW(m, MF_STRING | (ok ? 0 : MF_GRAYED), IDM_REDO_BASE + i,
-                            (doc.redoChildDesc(i) +
-                             (ok ? L"" : L"   (state not stored)")).c_str());
-            }
+            for (int i = 0; i < doc.redoBranchCount(); ++i)
+                AppendMenuW(m, MF_STRING, IDM_REDO_BASE + i, doc.redoChildDesc(i).c_str());
             POINT p; GetCursorPos(&p);
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN, p.x, p.y, 0, hwnd, nullptr);
             DestroyMenu(m);
@@ -3408,7 +3401,7 @@ struct App {
     void showHistory() {
         dlg::HistoryContext ctx;
         for (const auto& e : doc.history())
-            ctx.items.push_back({ e.desc, e.applied, e.current, e.saved, e.branches, e.restorable });
+            ctx.items.push_back({ e.desc, e.applied, e.current, e.saved, e.branches });
         ctx.jump = [this](int index) {
             if (doc.gotoHistory(index)) {
                 afterHistory();
@@ -4963,9 +4956,8 @@ static bool startCopy(const std::vector<std::wstring>& files) {
 
 int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args) {
     // Before any window, the hand-off's waiting window included. Tooltips are a "bar"
-    // class; the matching dialogs' track list a list view.
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES |
-                                            ICC_PROGRESS_CLASS };
+    // class; the export's progress window has a progress bar.
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icc);
     const std::vector<std::wstring> files = launchFiles(args);
     StartupLock startup;
@@ -4975,7 +4967,7 @@ int runApp(HINSTANCE hInst, int nCmdShow, const std::vector<std::wstring>& args)
         MessageBoxW(nullptr, L"Media Foundation failed to start.", L"Error", MB_ICONERROR);
         return 1;
     }
-    media::startup(true);
+    media::startup();
 
     App app;
     if (!files.empty()) app.launchQueue.push_back(files);

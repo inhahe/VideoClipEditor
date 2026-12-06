@@ -293,7 +293,7 @@ int runSelfTest() {
     };
 
     if (!mfio::startup()) { out(L"[FAIL] MFStartup"); if (log) fclose(log); return 2; }
-    media::startup(true);
+    media::startup();
     out(L"Media Foundation started; hardware decoding available: " +
         std::wstring(media::hardwareDecoding() ? L"yes" : L"no"));
 

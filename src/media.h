@@ -13,11 +13,11 @@ namespace media {
 
 // Set up what every Reader shares: a Direct3D 11 device for hardware decoding,
 // when the machine has one that can do video. Call once, after Media Foundation has
-// started (mfio::startup), and shutdown() before it stops. Without the device --
-// none, or `allowHardware` false -- readers decode in software.
-void startup(bool allowHardware = true);
+// started (mfio::startup), and shutdown() before it stops. Readers decode in
+// software first, and on the device only what software can't (Reader::open).
+void startup();
 void shutdown();
-// Whether readers decode on the GPU.
+// Whether there is a device for the readers software can't decode.
 bool hardwareDecoding();
 
 // What a file holds, as far as the editor cares.
@@ -110,10 +110,10 @@ public:
     // not at all) -- when it does, the quick key frame is no quicker.
     bool reachable(int64_t hns) const;
 
-    // Counters for the selftest and diagnostics: frames decoded, seeks made.
+    // Frames decoded (the loader estimates a whole decode's cost from it) and seeks
+    // made (the selftest checks playing through makes none).
     int decodedCount() const;
     int seekCount() const;
-    bool onGpu() const;            // this reader decodes in hardware
 
 private:
     struct Impl;

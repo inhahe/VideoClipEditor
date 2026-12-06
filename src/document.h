@@ -129,7 +129,6 @@ public:
 
     int  redoBranchCount() const { return undo_.redoBranchCount(); }
     std::wstring redoChildDesc(int i) const { return undo_.redoChildDesc(i); }
-    bool redoBranchRestorable(int i) const { return undo_.redoBranchRestorable(i); }
     int  defaultRedoBranch() const { return undo_.defaultRedoBranch(); }
     void redo(int branch);
 
@@ -140,7 +139,6 @@ public:
         bool current = false;   // the state the project is in
         bool saved = false;     // the state the file on disk holds
         int  branches = 0;      // redo children; >1 means alternatives not listed here
-        bool restorable = true; // false: named, but its state wasn't stored
     };
     std::vector<HistoryEntry> history() const;
     int historyIndex() const;

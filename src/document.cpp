@@ -409,7 +409,6 @@ std::vector<Document::HistoryEntry> Document::history() const {
         e.current = i == cur;
         e.saved = chain[(size_t)i] == savedNode_;
         e.branches = (int)chain[(size_t)i]->children.size();
-        e.restorable = chain[(size_t)i]->hasSnapshot;
         out.push_back(std::move(e));
     }
     return out;
@@ -440,7 +439,6 @@ bool Document::gotoHistory(int index) {
     int cur = 0;
     const std::vector<const UndoNode*> chain = undo_.chain(&cur);
     if (index < 0 || index >= (int)chain.size() || index == cur) return false;
-    if (!chain[(size_t)index]->hasSnapshot) return false;
     restore(undo_.gotoNode(chain[(size_t)index]));
     return true;
 }

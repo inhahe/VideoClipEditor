@@ -30,9 +30,9 @@ ComPtr<IMFDXGIDeviceManager> manager() {
 }
 } // namespace
 
-void startup(bool allowHardware) {
+void startup() {
     std::lock_guard<std::mutex> lk(g_mtx);
-    if (!allowHardware || g_manager) return;
+    if (g_manager) return;
     static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                                 D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
     ComPtr<ID3D11Device> dev;
@@ -374,7 +374,6 @@ struct Reader::Impl {
     std::wstring path;
     Info info;
     ComPtr<IMFSourceReader> rd;
-    bool gpu = false;
     int outW = 0, outH = 0;          // upright, what frameAt returns
     int decW = 0, decH = 0;          // what the reader delivers
     int turn = 0;                    // what is left to turn after the reader (degrees clockwise)
@@ -403,7 +402,6 @@ struct Reader::Impl {
         a->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
         ComPtr<IMFDXGIDeviceManager> mgr = useGpu ? manager() : nullptr;
         if (mgr) a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr.Get());
-        gpu = mgr != nullptr;
         if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), a.Get(), &rd))) {
             if (err) *err = L"The file can't be opened.";
             return false;
@@ -756,6 +754,5 @@ int64_t KeyProbe::landsOn(int64_t hns) {
     return INT64_MIN;
 }
 int Reader::seekCount() const { return d_->seeks; }
-bool Reader::onGpu() const { return d_->gpu; }
 
 } // namespace media

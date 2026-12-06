@@ -14,12 +14,6 @@ struct UndoNode {
     UndoNode* parent = nullptr;
     std::vector<std::unique_ptr<UndoNode>> children;
     int lastChild = -1;            // most-recently-followed redo branch
-    // False only for steps read back from a project file whose history was too
-    // large to store in full (see the audio budget in document.cpp). The step is
-    // still *listed* -- its name is the whole point of the History window, and a
-    // name costs a few bytes -- but its project state was never written, so it
-    // cannot be undone to. Everything that can reach a node has to check this.
-    bool hasSnapshot = true;
 
     // Tear the tree down iteratively. Letting unique_ptr do it would recurse once
     // per node, and a history is one long thin chain -- so that is one stack frame
@@ -60,14 +54,8 @@ public:
         current_ = current_->children.back().get();
     }
 
-    // A step with no stored snapshot is a dead end in both directions: there is
-    // no state to put the project into, so it is listed but not walked to.
-    bool canUndo() const { return current_ && current_->parent && current_->parent->hasSnapshot; }
+    bool canUndo() const { return current_ && current_->parent; }
     bool canRedo() const { return defaultRedoBranch() >= 0; }
-    bool redoBranchRestorable(int i) const {
-        return current_ && i >= 0 && i < (int)current_->children.size() &&
-               current_->children[(size_t)i]->hasSnapshot;
-    }
 
     // Move to parent; returns the project state to restore. Caller checks canUndo().
     const Project& undo(std::wstring* undoneDesc = nullptr) {
@@ -78,12 +66,11 @@ public:
 
     int redoBranchCount() const { return current_ ? (int)current_->children.size() : 0; }
     std::wstring redoChildDesc(int i) const { return current_->children[i]->desc; }
+    // The branch redo follows: the one last followed, else the first.
     int defaultRedoBranch() const {
         if (!current_ || current_->children.empty()) return -1;
-        if (redoBranchRestorable(current_->lastChild)) return current_->lastChild;
-        for (int i = 0; i < (int)current_->children.size(); ++i)
-            if (redoBranchRestorable(i)) return i;
-        return -1;
+        const int lc = current_->lastChild;
+        return lc >= 0 && lc < (int)current_->children.size() ? lc : 0;
     }
 
     // Follow a specific redo branch; returns the project state to restore.
@@ -147,7 +134,7 @@ public:
         return current_->snapshot;
     }
 
-    // ---- serialisation support (see the .acep v4 trailer in document.cpp) ----
+    // ---- serialisation support (the project file's history: document.cpp) ----
 
     // The whole tree, not just the walkable chain, flattened parent-before-child.
     // That ordering is the point: a reader can rebuild the tree from nothing but a
@@ -165,9 +152,8 @@ public:
     struct FlatNode {
         int parent = -1;            // index into the flat vector; -1 = root
         int lastChild = -1;
-        bool hasSnapshot = true;
         std::wstring desc;
-        Project snapshot;           // ignored when hasSnapshot is false
+        Project snapshot;
     };
     // Rebuild a tree from the flat form. Rejects anything malformed rather than
     // building a half-tree: a corrupt history is not worth risking the project for,
@@ -175,7 +161,6 @@ public:
     bool rebuild(const std::vector<FlatNode>& flat, int currentIndex) {
         if (flat.empty() || flat[0].parent != -1) return false;
         if (currentIndex < 0 || currentIndex >= (int)flat.size()) return false;
-        if (!flat[(size_t)currentIndex].hasSnapshot) return false;
         for (size_t i = 1; i < flat.size(); ++i)            // parent-before-child
             if (flat[i].parent < 0 || flat[i].parent >= (int)i) return false;
         for (size_t i = 0; i < flat.size(); ++i) {
@@ -187,15 +172,13 @@ public:
         auto newRoot = std::make_unique<UndoNode>();
         newRoot->desc = flat[0].desc;
         newRoot->lastChild = flat[0].lastChild;
-        newRoot->hasSnapshot = flat[0].hasSnapshot;
-        if (flat[0].hasSnapshot) newRoot->snapshot = flat[0].snapshot;
+        newRoot->snapshot = flat[0].snapshot;
         built[0] = newRoot.get();
         for (size_t i = 1; i < flat.size(); ++i) {
             auto node = std::make_unique<UndoNode>();
             node->desc = flat[i].desc;
             node->lastChild = flat[i].lastChild;
-            node->hasSnapshot = flat[i].hasSnapshot;
-            if (flat[i].hasSnapshot) node->snapshot = flat[i].snapshot;
+            node->snapshot = flat[i].snapshot;
             node->parent = built[(size_t)flat[i].parent];
             built[i] = node.get();
             node->parent->children.push_back(std::move(node));

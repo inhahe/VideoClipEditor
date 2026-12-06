@@ -1923,7 +1923,7 @@ further and then redoing must return *the way it came*, not down whichever
 branch happened to be last followed.
 
 **`Document::history()`** turns the chain into `HistoryEntry` rows (`desc`,
-`applied`, `current`, `saved`, `branches`, `restorable`); `historyIndex()` says where we are;
+`applied`, `current`, `saved`, `branches`); `historyIndex()` says where we are;
 `gotoHistory(index)` moves there. `gotoHistory` takes an **index**, not a node
 pointer, and re-derives the chain: the History window hands back a row number it
 was given earlier, and a node pointer held across that boundary would dangle the
