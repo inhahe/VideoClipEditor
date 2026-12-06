@@ -116,7 +116,8 @@ same way, with pictures.
   dropping them on `VideoClipEditor.exe`; if the app is already running, they go to that
   window. Recent projects appear on the taskbar button's jump list.
 - **Playback follows your output device**, as in Audio Clip Editor: unplug the
-  headphones and it carries on through the speakers.
+  headphones and it carries on through the speakers. With no output device at all,
+  videos still play — in silence — and the sound comes in as soon as one is connected.
 
 ## Building
 

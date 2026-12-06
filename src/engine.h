@@ -194,11 +194,13 @@ public:
     // COM's multithreaded apartment: the calling (UI) thread is a single-threaded one,
     // and objects created there could not be used from the audio thread without
     // marshalling. Waits until the thread has tried the device. With no output device
-    // it still runs, and starts playing as soon as one appears (hasDevice). False,
+    // it still runs -- silently, on a clock of its own, so playback moves on and the
+    // pictures with it -- and is heard as soon as one appears (hasDevice). False,
     // with the reason in `err`, only when it can't run at all (COM, device
     // enumeration); then, and before init or after shutdown, every other call is a
-    // quiet no-op (nothing plays, nothing is playing, position 0).
-    bool init(std::wstring* err = nullptr);
+    // quiet no-op (nothing plays, nothing is playing, position 0). `openDevice` false
+    // never opens one, as if there were none: the selftest's way to the silent clock.
+    bool init(std::wstring* err = nullptr, bool openDevice = true);
     void shutdown();
 
     // The output device's rate. It can change while playing, if the device goes away
@@ -287,6 +289,9 @@ private:
     void keepHeardPosition();
     bool onDefaultDevice();
     void renderLoop();
+    // Without a device: move the playing source on by the time that has passed, as a
+    // device would have, so the playhead and the pictures keep going in silence.
+    void advanceSilently();
 
     struct Impl;
     std::unique_ptr<Impl> d_;

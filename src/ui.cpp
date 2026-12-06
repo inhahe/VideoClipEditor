@@ -4298,7 +4298,7 @@ struct App {
         if (projectModified() != lastTitleDirty) { lastTitleDirty = projectModified(); setTitle(); }
         if (toastExpired()) { toastText.clear(); refresh(); }
         const bool playing = engine.isPlaying();
-        setTimerRate(playing && engine.hasDevice());
+        setTimerRate(playing);   // without a device it plays on a silent clock: still moving
         if (playing) {
             const uint64_t fp = timelinePlaying ? timelineFingerprint() : 0;
             syncTimelineSource(fp);
@@ -4325,7 +4325,7 @@ struct App {
         if (s.open)
             toast(L"Audio output: " + (s.name.empty() ? std::wstring(L"the default device") : s.name));
         else if (s.none)
-            toast(L"No audio output device", L"Playback waits until one is connected, then carries on");
+            toast(L"No audio output device", L"Playing in silence until one is connected");
         else
             toast(L"Audio output unavailable", s.problem);
     }

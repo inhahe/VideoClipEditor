@@ -393,10 +393,17 @@ came back normal-sized.) The saved size and position always apply.
     (`E_NOTFOUND`) Windows' notification wakes it when one appears, so it only checks
     every 5 s besides; one that is there but won't open (another program holding it
     exclusively, say) is tried every second. `init` succeeds either way; it fails only
-    when the engine can't run at all (COM, the enumerator). Meanwhile nothing renders,
-    so playback waits where it is — `isPlaying()` stays true, the playhead still — and
-    carries on from there once a device opens; the window drops to its slow timer
-    instead of repainting 66 times a second at a playhead that doesn't move.
+    when the engine can't run at all (COM, the enumerator). Meanwhile playback runs on
+    a **silent clock** (`advanceSilently`): woken every 10 ms while a source plays (and
+    at once by `play`/`resume`, which signal the loop's event), the loop moves the
+    source on by the time that has passed — rendering it into a scratch buffer, so a
+    source's own end is reached and reported as it would be — and `position()`, having
+    no device clock, answers the source's position. The pictures follow it as they
+    follow a device, and the sound is heard from wherever playback has got to once a
+    device opens. A stall of more than a second (the machine asleep) moves it on by a
+    second, not by the whole gap. (The audio editor waited where it was instead; with
+    pictures to show, silence is the better answer.) `init(err, false)` runs the engine
+    without ever opening a device, which is how the selftest reaches this path.
   - **Telling the user.** `deviceStatus()` says where the sound goes, in one snapshot:
     open and on what (the endpoint's friendly name), or no device at all, or what went
     wrong with the one there is (each open's outcome is kept: `noteOpen`); `hasDevice()`

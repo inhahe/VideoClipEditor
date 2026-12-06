@@ -50,14 +50,6 @@ belongs in `design.md`.
   (a decode cost estimated from the first pass): decode forward through each key-frame
   interval taking the frames nearest the thumbnail times, replacing the key frames.
 
-### No playback without an audio output device
-
-- **Where:** `PlaybackEngine` with no device: `isPlaying()` stays true and the position
-  doesn't move, so the viewer holds its frame too.
-- **Proper fix:** a clock of its own when there is no device (QPC from where it was),
-  so pictures play silently and the sound picks up from wherever they are when a device
-  appears.
-
 ## Bugs
 
 ### Variable-frame-rate files snap to their nominal rate

@@ -570,6 +570,38 @@ int runSelfTest() {
               L"mixer: past the end of its source's sound, a stretch is silent");
     }
 
+    // ---- no output device: playback carries on in silence, on a clock of its own
+    {
+        PlaybackEngine eng;
+        std::wstring err;
+        const bool ok = eng.init(&err, false);
+        std::atomic<int> ended{ 0 };
+        eng.setEndCallback([&] { ++ended; });
+        eng.setSourceRate(kRate);
+        eng.play(toneSource(makeSine(kRate, 0.6, 440.0)), 0);
+        Sleep(300);
+        const int64_t mid = eng.position();
+        const bool wasPlaying = eng.isPlaying();
+        Sleep(600);
+        check(ok && !eng.hasDevice() && eng.deviceStatus().none && wasPlaying &&
+              mid > kRate * 15 / 100 && mid < kRate * 45 / 100 && ended.load() == 1 && !eng.isPlaying(),
+              L"engine without a device: playback moves on in silence, in real time, and ends",
+              L"at 300 ms: " + num((double)mid / kRate) + L" s; ended " + std::to_wstring(ended.load()));
+        eng.play(toneSource(makeSine(kRate, 5.0, 440.0)), 0);
+        Sleep(200);
+        eng.pause();
+        const int64_t a = eng.position();
+        Sleep(250);
+        const int64_t b = eng.position();
+        eng.resume();
+        Sleep(200);
+        const int64_t c = eng.position();
+        check(a == b && c > b + kRate / 20 && c < b + kRate * 4 / 10,
+              L"engine without a device: a pause holds the clock, and resuming carries on without a jump",
+              num((double)(c - b) / kRate) + L" s in 200 ms after resuming");
+        eng.shutdown();
+    }
+
     // ---- export: a timeline with a cut, a gap and a still, written and read back
     if (haveVideo && havePng) {
         std::wstring err;

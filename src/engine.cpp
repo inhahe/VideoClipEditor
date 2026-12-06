@@ -145,6 +145,13 @@ struct PlaybackEngine::Impl {
 
     std::vector<float> mixbuf;      // stereo scratch
 
+    // The silent clock, for when there is no device to play to (advanceSilently): the
+    // QPC tick the source was last moved on at, valid while `silentArmed`.
+    bool deviceless = false;        // init(.., false): never open a device
+    bool silentArmed = false;
+    int64_t silentLast = 0;
+    std::vector<float> silentBuf;
+
     // The open device's format, as deviceFormatOf read it; the audio thread's alone.
     DeviceFormat fmt;
 
@@ -240,8 +247,9 @@ struct PlaybackEngine::Impl {
 PlaybackEngine::PlaybackEngine() = default;
 PlaybackEngine::~PlaybackEngine() { shutdown(); }
 
-bool PlaybackEngine::init(std::wstring* err) {
+bool PlaybackEngine::init(std::wstring* err, bool openDevice) {
     d_ = std::make_unique<Impl>();
+    d_->deviceless = !openDevice;
     d_->hEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!d_->hEvent) {
         if (err) *err = L"Could not create the audio event.";
@@ -601,7 +609,9 @@ void PlaybackEngine::threadMain() {
     const std::wstring why = SUCCEEDED(co) ? openEnumerator() : L"COM could not start on the audio thread.";
     // No output device, or one that won't open, isn't fatal: renderLoop waits for one
     // (and the notifier says when a new one appears). deviceStatus() tells which.
-    if (why.empty()) {
+    if (why.empty() && d_->deviceless) {
+        noteOpen(L"No default audio output device.", true);
+    } else if (why.empty()) {
         bool none = false;
         const std::wstring failed = openStream(none);
         if (!failed.empty()) closeStream();
@@ -630,19 +640,69 @@ static bool streamLost(HRESULT hr) {
         ;
 }
 
+void PlaybackEngine::advanceSilently() {
+    bool endReached = false;
+    {
+        std::lock_guard<std::mutex> lk(d_->mtx);
+        if (!d_->source || d_->paused || d_->drained) { d_->silentArmed = false; return; }
+        LARGE_INTEGER now{}, f{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&f);
+        if (!d_->silentArmed || f.QuadPart <= 0) { d_->silentArmed = true; d_->silentLast = now.QuadPart; return; }
+        const int rate = srcRate_ > 0 ? srcRate_ : sampleRate_.load();
+        int64_t want = (now.QuadPart - d_->silentLast) * rate / f.QuadPart;
+        if (want <= 0) return;
+        if (want > rate) {
+            // A stall of more than a second (the machine asleep) isn't made up in a rush.
+            want = rate;
+            d_->silentLast = now.QuadPart;
+        } else {
+            d_->silentLast += want * f.QuadPart / rate;
+        }
+        d_->silentBuf.resize(2 * 4800);
+        int64_t done = 0;
+        while (done < want) {
+            const int n = (int)std::min<int64_t>(4800, want - done);
+            const int got = d_->source->render(d_->silentBuf.data(), n);
+            done += got;
+            if (got < n) { d_->drained = true; endReached = true; break; }
+        }
+        // Nothing was handed to a device: what is heard is what was rendered.
+        d_->heard.reset(d_->source->position());
+    }
+    if (endReached) fire(&PlaybackEngine::endCb_);
+}
+
 void PlaybackEngine::renderLoop() {
+    ULONGLONG lastTry = GetTickCount64();
     while (d_->running) {
         // A timeout isn't skipped: a device that has gone away stops signalling, and
-        // asking the client is how that is found out. Without a stream, the wait is for a
-        // device: with none at all, Windows' notification wakes the loop when one
-        // appears, so it only checks every 5 s; one that is there but won't open
-        // (another program holding it exclusively) is tried every second.
-        const DWORD wait = d_->client ? 200 : (d_->waitingForAny && d_->notifier ? 5000 : 1000);
+        // asking the client is how that is found out. Without a stream, a device is
+        // tried again now and then: with none at all, Windows' notification wakes the
+        // loop when one appears, so only every 5 s besides; one that is there but won't
+        // open (another program holding it exclusively) every second. Meanwhile a
+        // playing source moves on in silence, woken every 10 ms (advanceSilently).
+        const DWORD retry = d_->waitingForAny && d_->notifier ? 5000 : 1000;
+        bool silentPlay = false;
+        if (!d_->client) {
+            std::lock_guard<std::mutex> lk(d_->mtx);
+            silentPlay = d_->source && !d_->paused && !d_->drained;
+        }
+        const DWORD wait = d_->client ? 200 : (silentPlay ? 10 : retry);
         WaitForSingleObject(d_->hEvent, wait);
         if (!d_->running) break;
         const bool asked = d_->reopenAsked.exchange(false);
         const bool changed = d_->defaultChanged.exchange(false);
-        if (asked || !d_->client || (changed && !onDefaultDevice())) { reopenStream(); continue; }
+        if (!d_->client) {
+            advanceSilently();
+            const ULONGLONG now = GetTickCount64();
+            if (!d_->deviceless && (asked || changed || now - lastTry >= retry)) {
+                lastTry = now;
+                reopenStream();
+            }
+            continue;
+        }
+        if (asked || (changed && !onDefaultDevice())) { reopenStream(); continue; }
 
         UINT32 padding = 0;
         HRESULT hr = d_->client->GetCurrentPadding(&padding);
@@ -701,8 +761,12 @@ void PlaybackEngine::play(std::shared_ptr<IPlaybackSource> src, int64_t startFra
     if (d_->source) d_->source->seek(startFrame);
     d_->paused = false;
     d_->drained = false;
+    d_->silentArmed = false;
     d_->resetRs();
     d_->heard.reset(d_->source ? d_->source->position() : 0);
+    // Wakes the audio thread, which without a device may be waiting seconds for one:
+    // the silent clock starts now. With a device it is just one more look at the buffer.
+    SetEvent(d_->hEvent);
 }
 void PlaybackEngine::pause() {
     if (!d_) return;
@@ -713,6 +777,8 @@ void PlaybackEngine::resume() {
     if (!d_) return;
     std::lock_guard<std::mutex> lk(d_->mtx);
     if (d_->source && !d_->drained) d_->paused = false;
+    d_->silentArmed = false;
+    SetEvent(d_->hEvent);   // as play()
 }
 void PlaybackEngine::stop() {
     if (!d_) return;
@@ -729,6 +795,7 @@ void PlaybackEngine::seek(int64_t frame) {
     if (d_->source) {
         d_->source->seek(frame);
         d_->drained = false;
+        d_->silentArmed = false;
         d_->resetRs();
         d_->heard.reset(d_->source->position());
     }
