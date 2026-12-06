@@ -634,8 +634,10 @@ bool Document::saveProject(const std::wstring& path, bool withHistory) {
 
     // Written beside the old file and swapped in, so a save that fails part way
     // leaves the last good project where it was.
-    const std::wstring tmp = mfio::tempBeside(path, L"saving");
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Not a .vcep: one left by a save that never finished (the power gone between the
+    // write and the move) mustn't be offered as a project, and the next save replaces it.
+    const std::wstring tmp = path + L".saving";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
     const bool ok = WriteFile(h, w.b.data(), (DWORD)w.b.size(), &wrote, nullptr) && wrote == w.b.size() &&

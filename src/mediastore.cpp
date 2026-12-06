@@ -214,13 +214,32 @@ void MediaStore::checkPictures(const Job& job) {
     Result r;
     r.sourceId = job.sourceId; r.generation = job.generation; r.serial = job.serial;
     r.picturesChecked = true;
+    // Cheap -- a probe, and whether a decoder is installed -- so that checking every
+    // file first holds up no one's thumbnails for long. A file that fails to decode
+    // all the same is found by its thumbnails, and by an export (Exporter::unreadable).
     const media::Info info = media::probe(job.path);
-    std::wstring err = info.error;
-    media::Reader rd;
-    const bool ok = info.ok && (!info.hasVideo || rd.open(job.path, kThumbW, kThumbH, &err));
     if (cancelled(job.generation)) return;
-    if (!ok) { r.failed = r.picturesFailed = true; r.error = err; }
+    if (!info.ok) {
+        r.failed = r.picturesFailed = true;
+        r.error = info.error;
+    } else if (info.hasVideo && !media::decodable(info)) {
+        r.failed = r.picturesFailed = true;
+        r.error = L"Windows has no decoder for its video format (is the codec installed?).";
+    }
     post(std::move(r));
+}
+
+void MediaStore::servePendingChecks() {
+    for (;;) {
+        Job job;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (quit_ || checks_.empty()) return;
+            job = checks_.front();
+            checks_.pop_front();
+        }
+        checkPictures(job);
+    }
 }
 
 void MediaStore::readPictures(const Job& job) {
@@ -276,6 +295,7 @@ void MediaStore::readPictures(const Job& job) {
     int64_t lastKey = INT64_MIN;
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
+        servePendingChecks();
         ++targets;
         if (probing) {
             const int64_t key = probe.landsOn(t);
@@ -307,8 +327,9 @@ void MediaStore::readPictures(const Job& job) {
     post(std::move(batch));
 
     // Where every frame really starts, from the file's index (no decoding).
-    StillWanted wanted{ this, job.generation };
-    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns, StillWanted::ask, &wanted);
+    servePendingChecks();
+    ServingChecks wanted{ this, job.generation };
+    std::vector<int64_t> times = media::frameTimes(job.path, info.videoOffsetHns, ServingChecks::ask, &wanted);
     if (cancelled(job.generation)) return;
     {
         Result r = result();
@@ -337,6 +358,7 @@ void MediaStore::readPictures(const Job& job) {
     const auto started = std::chrono::steady_clock::now();
     for (int64_t t = 0; t < dur; t += step) {
         if (cancelled(job.generation)) return;
+        servePendingChecks();
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() > kBudgetMs)
             return;
         media::FramePtr f = exact.frameAt(t);   // decoding forward: one pass through the file

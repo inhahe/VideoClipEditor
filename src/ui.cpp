@@ -366,8 +366,10 @@ struct App {
     // The frame of a clip's pictures showing at clip frame `t`: where it starts (`a`)
     // and where the next one does (`b`), in clip frames -- from the file's own frame
     // times once they have been read (MediaStore), which is exact even for a phone's
-    // variable-rate video, and from its nominal frame rate until then. False where the
-    // clip plays only sound there, or a still. `num`/`den` get the nominal rate.
+    // variable-rate video, and from its nominal frame rate until then -- within the
+    // segment `t` is in. False where the clip plays only sound there (a file's sound
+    // running on past its last frame included), or a still. `num`/`den` get the
+    // nominal rate.
     bool clipFrameEdges(const Clip& c, int64_t t, int64_t& a, int64_t& b, int* num = nullptr,
                         int* den = nullptr) const {
         int i = 0; int64_t off = 0;
@@ -379,17 +381,22 @@ struct App {
         const int64_t src = s.srcStart + off;
         int64_t fs = 0, fe = 0;
         const SourceMedia* m = mediaOf(s.sourceId);
-        if (m && m->frameEdges(src, fs, fe)) {
-        } else if (so->hasFps()) {
+        if (m && m->frameStarts.size() >= 2) {
+            // The file's own frames: where they say there is none (its sound runs on
+            // past the last), there is none -- every sample a place to cut.
+            if (!m->frameEdges(src, fs, fe)) return false;
+        } else if (so->hasFps()) {   // no index yet: the nominal grid
             const int64_t k = tb::gridIndex(src, so->fpsNum, so->fpsDen);
             fs = tb::gridStart(k, so->fpsNum, so->fpsDen);
             fe = tb::gridStart(k + 1, so->fpsNum, so->fpsDen);
         } else {
             return false;
         }
-        const int64_t segStart = t - off;
-        a = segStart + (fs - s.srcStart);
-        b = segStart + (fe - s.srcStart);
+        // Within the segment: one that ends part way through a frame of its file ends
+        // that frame there, where the next segment's frames begin.
+        const int64_t segStart = t - off, segEnd = segStart + s.length;
+        a = std::max(segStart, segStart + (fs - s.srcStart));
+        b = std::min(segEnd, segStart + (fe - s.srcStart));
         return true;
     }
     // Clip frame `t` moved to the nearest boundary between two of the clip's video
@@ -400,11 +407,7 @@ struct App {
         t = std::max<int64_t>(0, std::min(t, n));
         int64_t a, b;
         if (t == n || !clipFrameEdges(c, t, a, b)) return t;
-        int i = 0; int64_t off = 0;
-        segs::locate(c.segments, t, i, off);
-        const int64_t segStart = t - off, segEnd = segStart + c.segments[(size_t)i].length;
-        const int64_t snapped = (t - a <= b - t) ? a : b;
-        return std::max(segStart, std::min(snapped, segEnd));
+        return (t - a <= b - t) ? a : b;
     }
     int64_t snapClipId(int clipId, int64_t t) const {
         const Clip* c = doc.project().findClip(clipId);
@@ -578,7 +581,7 @@ struct App {
         case EB_FINE: editFineToggle = !editFineToggle; break;
         case EB_CROP: if (hasSel() && selClipId == editClipId) cropSelection(); break;
         case EB_MUTE:
-            if (selectionHasSound(editClipId)) muteSelection(editClipId, !selectionAllMuted(editClipId));
+            if (const SelSound ss = selectionSound(editClipId); ss.any) muteSelection(editClipId, !ss.allMuted);
             break;
         case EB_DELSEL: deleteSelection(editClipId); break;
         case EB_SAVE: if (hasSel() && selClipId == editClipId) saveSelectionAsClip(); break;
@@ -1316,10 +1319,9 @@ struct App {
                fineOn ? col::accentDk : col::btn, col::text, edHot == EB_FINE, fNorm);
         button(h, edBtn[EB_CROP],  L"Crop to selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_CROP, fNorm);
-        const bool sound = sel && selectionHasSound(editClipId);
-        const bool allMuted = sound && selectionAllMuted(editClipId);
-        button(h, edBtn[EB_MUTE], allMuted ? L"Unmute sound in selection" : L"Mute sound in selection", col::btn,
-               sound ? col::text : col::dim, edHot == EB_MUTE, fNorm);
+        const SelSound ss = selectionSound(editClipId);
+        button(h, edBtn[EB_MUTE], ss.allMuted ? L"Unmute sound in selection" : L"Mute sound in selection", col::btn,
+               ss.any ? col::text : col::dim, edHot == EB_MUTE, fNorm);
         button(h, edBtn[EB_DELSEL], L"Delete selection", col::btn,
                sel ? col::text : col::dim, edHot == EB_DELSEL, fNorm);
         button(h, edBtn[EB_SAVE],  L"New clip from selection", col::btn,
@@ -2260,25 +2262,20 @@ struct App {
             afterEdit();
         }
     }
-    // Whether the selection holds any sound to mute: a still, or a video without a
-    // sound track, has none.
-    bool selectionHasSound(int clipId) const {
-        if (!selectionCovers(clipId)) return false;
+    // The selection's sound: whether it has any to mute (a still, or a video without a
+    // sound track, has none), and whether all of it is muted already -- judged only where
+    // there is sound: a still beside it has none to mute, and stays unmuted.
+    struct SelSound { bool any = false, allMuted = false; };
+    SelSound selectionSound(int clipId) const {
+        SelSound r;
+        if (!selectionCovers(clipId)) return r;
         const Clip* c = doc.project().findClip(clipId);
-        if (!c) return false;
+        if (!c) return r;
+        bool unmuted = false;
         for (const Segment& s : segs::slice(c->segments, selStart, selEnd))
-            if (const Source* so = sourceOf(s.sourceId); so && so->hasAudio) return true;
-        return false;
-    }
-    // Whether the selection's sound is already muted all the way through -- where it
-    // has sound: a still beside it has none to mute, and stays unmuted.
-    bool selectionAllMuted(int clipId) const {
-        if (!selectionCovers(clipId)) return false;
-        const Clip* c = doc.project().findClip(clipId);
-        if (!c) return false;
-        for (const Segment& s : segs::slice(c->segments, selStart, selEnd))
-            if (const Source* so = sourceOf(s.sourceId); so && so->hasAudio && !s.muted) return false;
-        return true;
+            if (const Source* so = sourceOf(s.sourceId); so && so->hasAudio) { r.any = true; unmuted = unmuted || !s.muted; }
+        r.allMuted = r.any && !unmuted;
+        return r;
     }
     // Silence the selection's sound, or bring it back, keeping its length and its
     // pictures: what to do with a cough, a bump, a word that mustn't be heard.
@@ -2744,19 +2741,29 @@ struct App {
         return dot != std::wstring::npos && dot > 0 ? n.substr(0, dot) : n;
     }
 
-    // Wait, with a window that says so, until the sound of every file `ids` names has
-    // been read: an export takes the sound from what has been read, so it can't start
-    // before. (The pictures it decodes itself; thumbnails still coming don't hold it
-    // up.) False if the user gave up waiting.
-    // With `pictures`, also until each file's pictures have been checked to decode
-    // (quick: the pictures lane checks every file before any thumbnails), so that
-    // confirmUnreadable knows of one an export would come out black for.
-    bool waitForMedia(const std::vector<int>& ids, bool pictures) {
+    // What of which files an export uses: the sources whose pictures it shows (the
+    // spans' -- not a hidden track's, nor pictures a track in front covers), and those
+    // whose sound it plays (not a muted one's; none if it writes no sound).
+    struct ExportUses { std::vector<int> pictures, sound; };
+    ExportUses usesOf(const std::vector<plan::VideoSpan>& video, const std::vector<plan::AudioSpan>& audio,
+                      bool withSound) const {
+        return { sourcesOf(video, {}), withSound ? sourcesOf({}, audio) : std::vector<int>() };
+    }
+    // Wait, with a window that says so, until what the export needs to know of its
+    // files is known: their sound read (it takes the sound from what has been read),
+    // and their pictures checked to decode (quick, and never behind other files'
+    // thumbnails: MediaStore), so confirmUnreadable knows of a file it would come out
+    // black for. The pictures it decodes itself. False if the user gave up waiting.
+    bool waitForMedia(const ExportUses& uses) {
         auto pending = [&] {
             int n = 0;
-            for (int id : ids) {
+            for (int id : uses.pictures) {
                 const SourceMedia* m = mediaOf(id);
-                if (!m || !m->audioDone || (pictures && !m->picturesChecked)) ++n;
+                if (!m || !m->picturesChecked) ++n;
+            }
+            for (int id : uses.sound) {
+                const SourceMedia* m = mediaOf(id);
+                if (!m || !m->audioDone) ++n;
             }
             return n;
         };
@@ -2769,20 +2776,24 @@ struct App {
                       [&] { gaveUp = true; });
         return !gaveUp;
     }
-    // Before an export of what files `ids` hold -- their pictures too if `pictures`, or
-    // only their sound -- name those whose part can't be read (missing, a codec that
-    // isn't installed), and ask whether to export anyway, with black or silence where
-    // they would be. Not asking would write a file that looks fine and isn't. A video
-    // whose pictures can't be decoded is no reason to refuse its sound. True to go ahead.
-    bool confirmUnreadable(const std::vector<int>& ids, bool pictures, const std::wstring& title) {
+    // Before an export: name the files whose part it uses (`uses`) can't be read
+    // (missing, a codec that isn't installed), and ask whether to export anyway, with
+    // black or silence where they would be. Not asking would write a file that looks
+    // fine and isn't. Only the parts used count: a video whose pictures can't be
+    // decoded is no reason to refuse its sound. True to go ahead.
+    bool confirmUnreadable(const ExportUses& uses, const std::wstring& title) {
         std::wstring list;
+        std::vector<int> ids = uses.pictures;
+        for (int id : uses.sound) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
         for (int id : ids) {
             const SourceMedia* m = mediaOf(id);
             const Source* so = sourceOf(id);
             if (!m || !so) continue;
             const std::wstring name = PathFindFileNameW(so->path.c_str());
-            const bool picturesBad = pictures && so->hasVideo && m->picturesFailed;
-            const bool soundBad = so->hasAudio && m->audioDone && !m->audio;   // it has sound, and none was read
+            auto used = [&](const std::vector<int>& v) { return std::find(v.begin(), v.end(), id) != v.end(); };
+            const bool picturesBad = used(uses.pictures) && so->hasVideo && m->picturesFailed;
+            // It has sound, and none was read.
+            const bool soundBad = used(uses.sound) && so->hasAudio && m->audioDone && !m->audio;
             const std::wstring soundWhy = m->soundError.empty() ? m->error : m->soundError;
             if (picturesBad && soundBad && soundWhy == m->error)    // one cause: the file can't be read at all
                 list += L"• " + name + L": " + m->error + L"\n";
@@ -2813,11 +2824,26 @@ struct App {
             wchar_t shown[80] = {};
             if (!PathCompactPathExW(shown, path.c_str(), 72, 0)) { wcsncpy(shown, path.c_str(), 79); shown[79] = 0; }
             toast(std::wstring(L"Exported → ") + shown);
-            warnClipping(exporter.peak(), clipId, title);
+            warnUndecoded(exporter.report().unreadable, title);
+            warnClipping(exporter.report().peak, clipId, title);
         } else if (!exporter.cancelled()) {
             MessageBoxW(hwnd, (L"The video couldn't be exported:\n" + exporter.error()).c_str(), title.c_str(),
                         MB_ICONWARNING);
         }
+    }
+    // Sources whose pictures the export couldn't decode (`ids`, from its report) and
+    // nobody was told of before it -- a file that has a decoder, which failed all the
+    // same -- named after it: the file is black there.
+    void warnUndecoded(const std::vector<int>& ids, const std::wstring& title) {
+        std::wstring list;
+        for (int id : ids) {
+            const SourceMedia* m = mediaOf(id);
+            if (m && m->picturesFailed) continue;   // named before the export, and gone ahead with
+            if (const Source* so = sourceOf(id)) list += L"• " + std::wstring(PathFindFileNameW(so->path.c_str())) + L"\n";
+        }
+        if (!list.empty())
+            MessageBoxW(hwnd, (L"These files' pictures couldn't be decoded, so the exported file is black where "
+                               L"they would be:\n\n" + list).c_str(), title.c_str(), MB_ICONWARNING);
     }
     // An export whose sound went past full scale was clipped there in the file, and
     // nothing else says so: say by how much, and which volume brings it back under --
@@ -2897,8 +2923,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::timelineVideo(doc.project(), doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::timelineAudio(doc.project(), doc.lookup());
-        if (!waitForMedia(sourcesOf(job.video, audio), true) ||
-            !confirmUnreadable(sourcesOf(job.video, audio), true, L"Export video")) return;
+        const ExportUses uses = usesOf(job.video, audio, job.opts.audio);
+        if (!waitForMedia(uses) || !confirmUnreadable(uses, L"Export video")) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = len;
@@ -2945,8 +2971,8 @@ struct App {
         job.path = ctx.path;
         job.video = plan::clipVideo(part, doc.lookup());
         const std::vector<plan::AudioSpan> audio = plan::clipAudio(part, doc.lookup(), part.gain);
-        if (!waitForMedia(sourcesOf(job.video, audio), true) ||
-            !confirmUnreadable(sourcesOf(job.video, audio), true, ctx.title)) return;
+        const ExportUses uses = usesOf(job.video, audio, job.opts.audio);
+        if (!waitForMedia(uses) || !confirmUnreadable(uses, ctx.title)) return;
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = part.frames();
@@ -2992,7 +3018,8 @@ struct App {
                         L"Export sound", MB_ICONINFORMATION);
             return;
         }
-        if (!waitForMedia(sourcesOf({}, spans), false) || !confirmUnreadable(sourcesOf({}, spans), false, L"Export sound"))
+        const ExportUses uses = usesOf({}, spans, true);
+        if (!waitForMedia(uses) || !confirmUnreadable(uses, L"Export sound"))
             return;
         mfio::ExportOptions o; o.sampleRate = kRate; o.channels = 2; o.format = mfio::ExportFormat::WAV;
         o.bitsPerSample = 24; o.bitrateKbps = 192;
@@ -3297,16 +3324,9 @@ struct App {
         } else if (const Clip* c = doc.project().findClip(v.clipId)) {
             // On: to where the next frame starts. Back: to the start of the frame before
             // -- or of this one, if the cursor is part way into it.
-            // Not out of the segment the frame is in: one that ends part way through a
-            // frame of its file ends the step there, where the next segment's frames begin.
-            const int64_t at = dir > 0 ? t : std::max<int64_t>(0, t - 1);
             int64_t a, b;
-            if (clipFrameEdges(*c, at, a, b)) {
-                int i = 0; int64_t off = 0;
-                segs::locate(c->segments, at, i, off);
-                const int64_t segStart = at - off, segEnd = segStart + c->segments[(size_t)i].length;
-                t = dir > 0 ? std::min(b, segEnd) : std::max(a, segStart);
-            } else {
+            if (clipFrameEdges(*c, dir > 0 ? t : std::max<int64_t>(0, t - 1), a, b)) t = dir > 0 ? b : a;
+            else {
                 const VideoFormat f = doc.effectiveFormat();
                 t += dir * (f.set() ? tb::gridStep(t, f.fpsNum, f.fpsDen) : kRate / 30);
             }
@@ -4265,9 +4285,8 @@ struct App {
         // The sound of the selection silenced, keeping its length and its pictures --
         // or brought back, where it was silenced before.
         // Not where the selection has no sound to mute (a still, a silent video).
-        const bool soundInSel = selectionHasSound(clipId);
-        const bool allMuted = soundInSel && selectionAllMuted(clipId);
-        AppendMenuW(m, MF_STRING | (soundInSel && !allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
+        const SelSound ss = selectionSound(clipId);
+        AppendMenuW(m, MF_STRING | (ss.any && !ss.allMuted ? 0 : MF_GRAYED), IDM_MUTESEL,
                     L"Mute sound in selection (keep pictures)");
         bool anyMuted = false;
         if (sel) for (const Segment& s : segs::slice(self->segments, selStart, selEnd)) anyMuted = anyMuted || s.muted;

@@ -398,9 +398,9 @@ came back normal-sized.) The saved size and position always apply.
     at once by `play`/`resume`, which signal the loop's event), the loop moves the
     source on by the time that has passed — rendering it into a scratch buffer, so a
     source's own end is reached and reported as it would be — and `position()`, having
-    no device clock, answers the source's position. While a device plays, the silent
-    clock is disarmed every pass of the loop: should the device go, it starts afresh
-    rather than making up the whole time since it last ran. The pictures follow it as they
+    no device clock, answers the source's position. Closing a device's stream disarms
+    the silent clock, so when a device goes it starts afresh rather than making up the
+    whole time since it last ran. The pictures follow it as they
     follow a device, and the sound is heard from wherever playback has got to once a
     device opens. A stall of more than a second (the machine asleep) moves it on by a
     second, not by the whole gap. (The audio editor waited where it was instead; with
@@ -555,7 +555,7 @@ is no sound. Deleting the middle of a still's selection so leaves one shorter st
 which keeps its *Picture length…* (`isStillClip` wants one segment), and muting it
 changes nothing (no history step). *Mute sound in selection* — the clip's menu and the
 editor's button — is greyed where the selection has no sound, and whether it is already
-muted is judged only where it has (`selectionHasSound`, `selectionAllMuted`).
+muted is judged only where it has (`selectionSound`).
 
 
 ## Reading files in the background (`mediastore.{h,cpp}`)
@@ -579,11 +579,19 @@ unreadable; each marks only its own part done, so the pictures failing (a video 
 that isn't installed) leaves the sound still to come, and an export waits for it.
 
 **Pictures are checked before thumbnails.** The pictures lane takes every queued
-*check* (`checkPictures`: probe, and open a reader — decode the first frame) before any
-file's thumbnails, and marks `picturesChecked`, and `picturesFailed` with the reason where
-they can't be decoded. A video export waits for that as well as for the sound, so it
-knows of every file it would come out black for without waiting behind other files'
-thumbnails.
+*check* (`checkPictures`) before any file's thumbnails, and between the steps of making
+them (`servePendingChecks`: each key frame, the frame times — inside their read, through
+its `keepGoing` — and each exact frame), so a check never waits behind another file's
+thumbnails. A check is cheap: a probe, and whether a decoder for the video's format is
+installed (`media::decodable`, Media Foundation's list of decoders; uncompressed formats
+need none, a still has been read by WIC to probe it) — milliseconds, so checking every
+file first holds up no one's filmstrip. It marks `picturesChecked`, and `picturesFailed`
+with the reason where there is no decoder. A video export waits for the checks of the
+files whose pictures it shows, so it knows of every file it would come out black for.
+A file that has a decoder and fails all the same is found by its thumbnails (`Failed`),
+and by the export itself: `render` reports the sources it couldn't open
+(`Report::unreadable`), and those nobody was told of before are named after it
+(`warnUndecoded`).
 
 **Thumbnails are key frames first.** One every half second, or 300 across the file if
 that is sparser — each a `keyFrameAt` seek, kept only if it is a new frame (`pts` higher
@@ -610,8 +618,8 @@ moment however long the file; for anything else, the compressed samples' present
 times, read without decoding but read all the same — the whole video stream from disk,
 minutes for an hour of 4K on a hard disk. Sorted (B-frames are stored out of order) and
 corrected by the edit list. Tables that don't add up (a count past what is there, or not
-covering every sample) give nothing, and the samples are read instead; a fragmented
-file's tables hold no samples, so it is read too. `SourceMedia::frameEdges(f)` gives the frame
+covering every sample) give nothing, and the samples are read instead; so is a
+fragmented file (an `mvex` box), whose tables hold its first fragment's samples, or none. `SourceMedia::frameEdges(f)` gives the frame
 showing at a source frame and where the next one starts.
 
 **Generations.** `clear()` (another project opened) and `stop()` bump a generation;
@@ -655,7 +663,9 @@ later spacing is kept.
 **Edges fall between frames.** A selection's edges snap to the frame edges of the file
 the clip plays at that point (`App::clipFrameEdges`, `snapClip`): the file's own frame
 times once the loader has read them, exact even for a variable frame rate, and its
-nominal rate's grid until then — and never out of the segment the edge is in. So a cut
+nominal rate's grid until then (never where the index says there is no frame) — and
+never out of the segment the edge is in: `clipFrameEdges` ends a frame at its segment's
+edge, so snapping, frame steps and the fine-tune ticks all stop there. So a cut
 never splits a frame, and a stretch of sound alone keeps every sample — past a file's
 last frame too, where its sound runs on (`frameEdges` says there is no frame there: the
 last lasts as long as the one before it). Before pictures that start late, the stretch up
@@ -788,14 +798,16 @@ the clip's own picture (a portrait clip exports portrait). The dialog
 shape** (a portrait project gets portrait sizes), frame rates, and a quality step that
 fills in a bit rate (`suggestedKbps`: 0.07 / 0.12 / 0.2 bits per pixel per frame, in
 500 kbps steps) or one typed in. Before starting it waits for every file the export
-uses to have its sound read, and — a video export — its pictures checked
-(`waitForMedia`, a progress window the user can give up on), since the sound comes from
-what has been read; the pictures it decodes itself. Then, if any of those files' parts
-the export uses can't be read — pictures that failed the check, sound that has none read
-though the file has sound — it names them and asks before going on (`confirmUnreadable`,
-No the default): the export would come out black, or silent, where they are, and
-otherwise nothing would say so until someone watched the file. A sound export asks only
-about sound: a video whose pictures can't be decoded may have sound that reads fine. The export runs on `Exporter`'s thread behind
+uses to be known (`waitForMedia`, a progress window the user can give up on): the
+sound of the files whose sound it plays read (the sound comes from what has been read),
+and the pictures of those whose pictures it shows checked. Which those are is the
+spans' (`ExportUses`, `usesOf`): pictures on a hidden track, or covered by a track in
+front, aren't shown; muted sound isn't played, and no sound is if the export writes
+none. Then, if any part used can't be read — pictures that failed the check, sound that
+has none read though the file has sound — it names them and asks before going on
+(`confirmUnreadable`, No the default): the export would come out black, or silent,
+where they are, and otherwise nothing would say so until someone watched the file. A
+video whose pictures can't be decoded is no reason to refuse its sound. The export runs on `Exporter`'s thread behind
 `dlg::progress`, which polls it and keeps the window behind it disabled; Cancel stops
 it.
 
@@ -849,10 +861,12 @@ its bytes), and a state is a list of indices, so a history step that changed one
 costs one clip record and a few indices. The history is therefore written by default;
 *Store the edit history in project files* can turn it off.
 
-**Saving** writes beside the project (`mfio::tempBeside(path, "saving")`: `name.saving.vcep`,
-numbered past a file of that name) and swaps it in (`mfio::moveIntoPlace`), as exports
-do, so a save that fails part way leaves the last good file; it then deletes what it
-wrote, the project being still in memory to save again. **Loading** reads the whole file, checks every count against
+**Saving** writes `name.vcep.saving` beside the project and swaps it in
+(`mfio::moveIntoPlace`, as exports do), so a save that fails part way leaves the last
+good file; it then deletes what it wrote, the project being still in memory to save
+again. The name is not a `.vcep`, so one left by a save that never finished (the power
+gone between the write and the move) isn't offered as a project, and the next save
+replaces it. **Loading** reads the whole file, checks every count against
 what is left of it and every index against its table, and changes nothing unless all of
 it is good. A damaged history (one that doesn't rebuild into a tree) costs the history,
 not the project. Ids are raised past every id any state uses. Paths are kept as they

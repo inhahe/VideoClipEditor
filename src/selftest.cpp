@@ -557,7 +557,8 @@ int runSelfTest() {
 
         // Frame times from the sample tables: five samples at 1000/s, decode times 0,
         // 100 (x2), then 50 (x2) apart, composition offsets 200, 0, 0, 100, 100.
-        auto tables = [&](uint32_t samples, const std::vector<uint32_t>& stts, const std::vector<uint32_t>& ctts) {
+        auto tables = [&](uint32_t samples, const std::vector<uint32_t>& stts, const std::vector<uint32_t>& ctts,
+                          bool fragmented = false) {
             std::vector<uint8_t> sz; be32(sz, 0); be32(sz, 0); be32(sz, samples);
             std::vector<uint8_t> ts; be32(ts, 0); be32(ts, (uint32_t)stts.size() / 2);
             for (uint32_t v : stts) be32(ts, v);
@@ -565,8 +566,9 @@ int runSelfTest() {
             for (uint32_t v : ctts) be32(cs, v);
             std::vector<uint8_t> stbl = cat({ box("stts", ts), box("stsz", sz) });
             if (!ctts.empty()) stbl = cat({ stbl, box("ctts", cs) });
-            return box("moov", cat({ box("trak", box("mdia", cat({ mdhd(1000), hdlr("vide"),
-                                                                  box("minf", box("stbl", stbl)) }))) }));
+            const std::vector<uint8_t> trak = box("trak", box("mdia", cat({ mdhd(1000), hdlr("vide"),
+                                                                           box("minf", box("stbl", stbl)) })));
+            return box("moov", fragmented ? cat({ box("mvex", {}), trak }) : trak);
         };
         const std::vector<uint8_t> good = tables(5, { 2, 100, 3, 50 }, { 1, 200, 2, 0, 2, 100 });
         const std::vector<int64_t> vt = mp4::videoTimesFromMoov(good.data(), good.size());
@@ -577,10 +579,14 @@ int runSelfTest() {
         const std::vector<uint8_t> shortStts = tables(5, { 2, 100 }, {});
         const std::vector<uint8_t> longCtts = tables(5, { 5, 100 }, { 9, 0 });
         std::vector<uint8_t> cut = good; cut.resize(cut.size() - 6);
+        // A fragmented file's tables may hold only its first fragment: none taken.
+        const std::vector<uint8_t> frag = tables(5, { 2, 100, 3, 50 }, { 1, 200, 2, 0, 2, 100 }, true);
         check(vt == wantT && mp4::videoTimesFromMoov(shortStts.data(), shortStts.size()).empty() &&
               mp4::videoTimesFromMoov(longCtts.data(), longCtts.size()).empty() &&
-              mp4::videoTimesFromMoov(cut.data(), cut.size()).empty(),
-              L"mp4: frame times from the sample tables; tables that don't add up give none");
+              mp4::videoTimesFromMoov(cut.data(), cut.size()).empty() &&
+              mp4::videoTimesFromMoov(frag.data(), frag.size()).empty(),
+              L"mp4: frame times from the sample tables; tables that don't add up, or a fragmented "
+              L"file's, give none");
     }
 
     // ---- media: a video written with the app's own encoder, and read back frame by frame
@@ -990,26 +996,41 @@ int runSelfTest() {
         };
         const std::string earlier = "an earlier export";
         put(job.path, earlier);
+        // The name the export writes under, taken before it runs: asked after, it would
+        // be the next free one past anything left behind.
+        const std::wstring tmpVideo = mfio::tempBeside(job.path);
         stop = true;
         const bool again = vexport::render(job, &stop, nullptr, &err);
         check(!again && contents(job.path) == earlier &&
-              GetFileAttributesW(mfio::tempBeside(job.path).c_str()) == INVALID_FILE_ATTRIBUTES,
+              GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: cancelled over an earlier file, that file is left as it was");
         stop = false;
         err.clear();
         const bool replaced = vexport::render(job, &stop, nullptr, &err);
-        check(replaced && media::probe(job.path).hasVideo &&
-              GetFileAttributesW(mfio::tempBeside(job.path).c_str()) == INVALID_FILE_ATTRIBUTES,
+        check(replaced && media::probe(job.path).hasVideo && GetFileAttributesW(tmpVideo.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: finished, it replaces the earlier file and leaves nothing beside it", err);
+        // A file already where the export would write meanwhile -- the work of an
+        // export whose move failed, or the user's -- is passed over, and left alone.
+        const std::string theirs = "someone's file";
+        put(tmpVideo, theirs);
+        const std::wstring tmpNext = mfio::tempBeside(job.path);
+        err.clear();
+        const bool past = vexport::render(job, &stop, nullptr, &err);
+        check(past && tmpNext != tmpVideo && contents(tmpVideo) == theirs &&
+              GetFileAttributesW(tmpNext.c_str()) == INVALID_FILE_ATTRIBUTES,
+              L"export: a file where it would write meanwhile is passed over, and left as it was",
+              std::wstring(PathFindFileNameW(tmpNext.c_str())));
+        DeleteFileW(tmpVideo.c_str());
         DeleteFileW(job.path.c_str());
         const std::wstring wavOut = dir + L"\\_selftest_export.wav";
         put(wavOut, earlier);
         mfio::ExportOptions wo; wo.sampleRate = kRate; wo.channels = 2; wo.format = mfio::ExportFormat::WAV;
         wo.bitsPerSample = 16;
         err.clear();
+        const std::wstring tmpWav = mfio::tempBeside(wavOut);
         const bool wavOk = snd && mfio::encodeFile(wavOut, *snd, wo, &err);
         check(wavOk && contents(wavOut).compare(0, 4, "RIFF") == 0 &&
-              GetFileAttributesW(mfio::tempBeside(wavOut).c_str()) == INVALID_FILE_ATTRIBUTES,
+              GetFileAttributesW(tmpWav.c_str()) == INVALID_FILE_ATTRIBUTES,
               L"export: a sound export replaces the earlier file the same way", err);
         DeleteFileW(wavOut.c_str());
         check(mfio::tempBeside(L"C:\\a\\b.c.mp4") == L"C:\\a\\b.c.exporting.mp4" &&
@@ -1296,6 +1317,35 @@ int runSelfTest() {
             Sleep(2);
         }
         check(known && !firstThumbs, L"loader: every file's pictures are checked before any thumbnails are made");
+
+        // A file asked for while another's thumbnails are being made is checked between
+        // their steps, not after them: here while the long-GOP video's exact pass runs
+        // (its key-frame pass done, its exact thumbnails not yet in).
+        store.clear();
+        Source g1; g1.id = 70; g1.path = gop;
+        store.request(g1);
+        const SourceMedia* gm1 = nullptr;
+        const auto spinFrom = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - spinFrom < std::chrono::seconds(20)) {   // no Sleep: it can
+            store.drain();                                                               // oversleep the pass
+            gm1 = store.get(70);
+            if (gm1 && gm1->thumbsDone) break;
+            std::this_thread::yield();
+        }
+        const size_t keyThumbs = gm1 ? gm1->thumbs.size() : 0;
+        Source lost2; lost2.id = 71; lost2.path = dir + L"\\_selftest_not_there.mp4";
+        store.request(lost2);
+        bool midPass = false, answered = false;
+        while (!answered && std::chrono::steady_clock::now() - spinFrom < std::chrono::seconds(40)) {
+            store.drain();
+            const SourceMedia* lm = store.get(71);
+            gm1 = store.get(70);
+            if (lm && lm->picturesChecked) { answered = true; midPass = gm1 && gm1->thumbs.size() == keyThumbs; }
+            else std::this_thread::yield();
+        }
+        check(answered && midPass && keyThumbs < 6,
+              L"loader: a file is checked between the steps of another's thumbnails, not after them",
+              std::to_wstring(keyThumbs) + L" key-frame thumbnails");
         store.clear();
         // What the worker was in the middle of is abandoned at its next frame, not at once.
         int idleMs = 0;
@@ -3138,6 +3188,7 @@ int runSelfTest() {
         check(folders::samePath(f1, upper) && !folders::samePath(f1, f2) &&
               folders::samePath(dir + L"\\_nothing_here.mp4", dir + L"\\.\\_NOTHING_here.mp4") &&
               !folders::onLocalDrive(L"\\\\server\\share\\a.mp4") && !folders::onLocalDrive(L"a.mp4") &&
+              folders::onLocalDrive(f1) &&
               (!linked || (i1.known && il.known && launch::sameFile(f1, i1, ln, il))) &&
               !(i1.known && i2.known && launch::sameFile(f1, i1, f2, i2)),
               L"folders: one path however written; a share isn't a local drive; a hard link is the same file",

@@ -409,6 +409,9 @@ void PlaybackEngine::closeStream() {
         d_->clockFreq = 0;
         d_->status.open = false;
         d_->status.name.clear();
+        // The silent clock takes over from here afresh: its last tick, from before the
+        // device, would make up the whole time the device played at once.
+        d_->silentArmed = false;
     }
     if (d_->client) d_->client->Stop();
     d_->clock.Reset();
@@ -707,12 +710,6 @@ void PlaybackEngine::renderLoop() {
             continue;
         }
         if (asked || (changed && !onDefaultDevice())) { reopenStream(); continue; }
-        {
-            // A device is playing: should it go, the silent clock starts afresh then --
-            // its last tick was before this, and would make up the whole time at once.
-            std::lock_guard<std::mutex> lk(d_->mtx);
-            d_->silentArmed = false;
-        }
 
         UINT32 padding = 0;
         HRESULT hr = d_->client->GetCurrentPadding(&padding);

@@ -209,7 +209,7 @@ void VideoWriter::abandon() {
 
 // ---------------------------------------------------------------- render
 bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
-            std::wstring* err, float* peak) {
+            std::wstring* err, Report* report) {
     const Options& o = job.opts;
     if (job.length <= 0) { if (err) *err = L"There is nothing to export."; return false; }
     VideoWriter vw;
@@ -234,7 +234,12 @@ bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>
             rd = std::make_unique<media::Reader>();
             // Decoded at the export's size, a smaller picture enlarged by the reader's
             // video processor: blitFit would otherwise scale every frame in software.
-            if (!rd->open(p->second, W, H, nullptr, true)) rd.reset();
+            if (!rd->open(p->second, W, H, nullptr, true)) {
+                rd.reset();
+                if (report && std::find(report->unreadable.begin(), report->unreadable.end(), id) ==
+                                  report->unreadable.end())
+                    report->unreadable.push_back(id);
+            }
         }
         if (open.size() >= 6) open.erase(open.begin());
         open.push_back({ id, std::move(rd) });
@@ -276,7 +281,7 @@ bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>
         }
         if (progress) progress->store((double)(n + 1) / (double)frames);
     }
-    if (peak) *peak = mix.peak();
+    if (report) report->peak = mix.peak();
     return vw.finish(err);
 }
 
@@ -285,13 +290,13 @@ Exporter::~Exporter() { cancel(); join(); }
 
 void Exporter::start(Job job) {
     join();
-    running_ = true; cancel_ = false; progress_ = 0.0; ok_ = false; err_.clear(); peak_ = 0.0f;
+    running_ = true; cancel_ = false; progress_ = 0.0; ok_ = false; err_.clear(); report_ = Report{};
     thread_ = std::thread([this, job = std::move(job)] {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         std::wstring e;
-        float pk = 0.0f;
-        const bool ok = render(job, &cancel_, &progress_, &e, &pk);
-        ok_ = ok; err_ = e; peak_ = pk;
+        Report rep;
+        const bool ok = render(job, &cancel_, &progress_, &e, &rep);
+        ok_ = ok; err_ = e; report_ = std::move(rep);
         if (SUCCEEDED(co)) CoUninitialize();
         running_ = false;
     });

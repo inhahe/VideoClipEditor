@@ -285,10 +285,10 @@ static bool writeMF(const std::wstring& path, const AudioBuffer& buf,
     return true;
 }
 
-std::wstring tempBeside(const std::wstring& path, const wchar_t* what) {
+std::wstring tempBeside(const std::wstring& path) {
     const size_t name = (size_t)(PathFindFileNameW(path.c_str()) - path.c_str());
     const size_t ext = (size_t)(PathFindExtensionW(path.c_str()) - path.c_str());
-    return uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L"." + what, path.substr(ext));
+    return uniqueFilePath(path.substr(0, name), path.substr(name, ext - name) + L".exporting", path.substr(ext));
 }
 
 bool moveIntoPlace(const std::wstring& tmp, const std::wstring& path, std::wstring* err) {

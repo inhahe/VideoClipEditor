@@ -130,9 +130,9 @@ inline Starts fromMoov(const uint8_t* data, size_t n) {
 // or its payload) shows: its presentation time on the track's media timeline, in 100 ns
 // -- the time Media Foundation reports for it, before the edit list -- in the order the
 // samples are stored. From the sample tables: 'stts' gives each sample's decode time,
-// 'ctts' (if there) the offset to when it shows. Empty where the tables hold no samples
-// (a fragmented file keeps them in its fragments) or don't add up: the caller then
-// reads the samples themselves.
+// 'ctts' (if there) the offset to when it shows. Empty for a fragmented file (its
+// samples are in its fragments, the tables here holding the first or none) or where
+// the tables don't add up: the caller then reads the samples themselves.
 inline std::vector<int64_t> videoTimesFromMoov(const uint8_t* data, size_t n) {
     using namespace detail;
     constexpr uint64_t kMaxSamples = 20000000;   // 92 hours at 60 fps: more is a damaged table
@@ -140,7 +140,11 @@ inline std::vector<int64_t> videoTimesFromMoov(const uint8_t* data, size_t n) {
     const std::vector<Box> top = children(b, 0, n);
     const Box* moov = find(top, fourcc("moov"));
     const size_t mBody = moov ? moov->body : 0, mEnd = moov ? moov->end : n;
-    for (const Box& trak : children(b, mBody, mEnd)) {
+    const std::vector<Box> mc = children(b, mBody, mEnd);
+    // A fragmented file ('mvex': movie fragments follow) may describe only its first
+    // fragment's samples here, or none: its frames are read instead.
+    if (find(mc, fourcc("mvex"))) return {};
+    for (const Box& trak : mc) {
         if (trak.type != fourcc("trak")) continue;
         const std::vector<Box> tc = children(b, trak.body, trak.end);
         const Box* mdia = find(tc, fourcc("mdia"));

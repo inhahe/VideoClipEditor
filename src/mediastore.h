@@ -28,7 +28,8 @@ struct SourceMedia {
     bool audioDone = false;          // the sound has been read (or there is none, or it failed)
     std::wstring soundError;         // the file has sound that couldn't be read: why
     // Whether the pictures can be decoded is known (the pictures lane checks every
-    // file first, before any thumbnails), and whether they can't (then `error` says why).
+    // file before, and between, thumbnails), and whether they can't (then `error` says
+    // why: no decoder, or -- found making thumbnails -- one that failed).
     bool picturesChecked = false, picturesFailed = false;
 
     // Pictures for filmstrips, in time order, each with the time it shows at (pts,
@@ -58,9 +59,10 @@ struct SourceMedia {
 // one reads the sound, the other the pictures (thumbnails, frame times). Playback
 // and export need the sound of every file they use, and a lane of its own keeps it
 // from waiting behind other files' thumbnails, which on long 4K footage take a while.
-// The pictures lane first checks every file it has been given -- can its pictures be
-// decoded at all -- before making any file's thumbnails, so an export knows of a file
-// it would come out black for without waiting for anything else.
+// The pictures lane checks every file it has been given -- is there a decoder for its
+// pictures -- before making any file's thumbnails, and between the steps of making
+// them, so an export knows of a file it would come out black for without waiting for
+// anything else.
 class MediaStore {
 public:
     MediaStore();
@@ -114,6 +116,10 @@ private:
     void run(Lane lane);
     void readSound(const Job& job);
     void checkPictures(const Job& job);
+    // Run the checks queued meanwhile (pictures lane only): called between the steps of
+    // a file's thumbnails, so that a check -- what an export waits for -- never waits
+    // for another file's thumbnails.
+    void servePendingChecks();
     void readPictures(const Job& job);
     void post(Result&& r);
     bool cancelled(uint64_t generation) const;
@@ -123,6 +129,15 @@ private:
         const MediaStore* store; uint64_t generation;
         static bool ask(void* self) {
             auto* w = (StillWanted*)self;
+            return !w->store->cancelled(w->generation);
+        }
+    };
+    // StillWanted for the pictures lane's long reads, serving pending checks as it asks.
+    struct ServingChecks {
+        MediaStore* store; uint64_t generation;
+        static bool ask(void* self) {
+            auto* w = (ServingChecks*)self;
+            w->store->servePendingChecks();
             return !w->store->cancelled(w->generation);
         }
     };
