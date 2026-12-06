@@ -18,9 +18,21 @@ void draw(HDC hdc, const RECT& rc, const AudioBuffer& buf, const PeakCache& pc,
     int H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0 || f1 <= f0) return;
 
+    // The range asked for sets the scale; of it, only what the sound covers is drawn.
+    // A video's sound can end before its pictures do (or start after): there the
+    // strip stays empty -- silence, as playback has it -- rather than the sound being
+    // stretched across the whole width, out of line with the pictures and the cursor.
     const int64_t nf = buf.frames();
-    if (nf > 0) { f0 = std::max<int64_t>(0, f0); f1 = std::min<int64_t>(nf, f1); }
-    if (f1 <= f0) return;
+    if (nf > 0 && (f0 < 0 || f1 > nf)) {
+        const int64_t a = std::max<int64_t>(0, f0), b = std::min<int64_t>(nf, f1);
+        if (b <= a) return;
+        const double perPx = (double)(f1 - f0) / W;
+        RECT sub = rc;
+        sub.left = rc.left + (int)std::floor((double)(a - f0) / perPx);
+        sub.right = rc.left + (int)std::ceil((double)(b - f0) / perPx);
+        draw(hdc, sub, buf, pc, a, b, color);
+        return;
+    }
 
     const int cy = rc.top + H / 2;
     const int halfH = H / 2 - 1;

@@ -2315,6 +2315,38 @@ int runSelfTest() {
         for (int x = 0; x < W; ++x) blank += colHeight(x);
         check(blank == 0, L"waveform: empty range draws nothing", std::to_wstring(blank));
 
+        // A range running past the end of the sound (a video whose sound ends first)
+        // keeps its scale: the sound fills the first half, loud then quiet, and the
+        // second half stays empty -- not the sound stretched over the whole width.
+        memset(bits, 0, (size_t)W * H * 4);
+        wf::draw(dc, rc, *wbuf, wpc, 0, 2 * wn, wcol);
+        GdiFlush();
+        check(colHeight(50) > H / 2 && colHeight(150) >= 1 && colHeight(150) <= 3 && colHeight(300) == 0,
+              L"waveform: a range past the end of the sound keeps its scale; the rest stays empty",
+              std::to_wstring(colHeight(50)) + L" / " + std::to_wstring(colHeight(150)) + L" / " +
+                  std::to_wstring(colHeight(300)) + L" px at x 50 / 150 / 300");
+
+        // Repainting a few columns (a playback tick) draws them exactly as a whole draw
+        // does, and nothing else: the two meet without a seam.
+        memset(bits, 0, (size_t)W * H * 4);
+        wf::draw(dc, rc, *wbuf, wpc, 0, wn, wcol);
+        GdiFlush();
+        std::vector<DWORD> whole((DWORD*)bits, (DWORD*)bits + (size_t)W * H);
+        memset(bits, 0, (size_t)W * H * 4);
+        SaveDC(dc);
+        IntersectClipRect(dc, 190, 0, 211, H);
+        wf::draw(dc, rc, *wbuf, wpc, 0, wn, wcol);
+        RestoreDC(dc, -1);
+        GdiFlush();
+        bool same = true, outside = false;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const DWORD px = ((DWORD*)bits)[(size_t)y * W + x];
+                if (x >= 190 && x < 211) same = same && px == whole[(size_t)y * W + x];
+                else outside = outside || (px & 0x00FFFFFF) != 0;
+            }
+        check(same && !outside, L"waveform: a few columns repainted match the whole draw, and only they are drawn");
+
         SelectObject(dc, oldb); DeleteObject(dib); DeleteDC(dc);
     }
 

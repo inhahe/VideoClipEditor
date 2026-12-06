@@ -1507,7 +1507,12 @@ it also cannot produce the tangles the polygon did where the two edges crossed.
 Two details matter: `Polyline` does not draw its final point, so a silent column
 is forced to `yBot = yTop + 1` rather than vanishing; and the columns come from
 the raw samples when `framesPerPx < pc.bucketFrames` (else the cache would look
-blocky) and from `PeakCache::rangeMinMax` otherwise.
+blocky) and from `PeakCache::rangeMinMax` otherwise. The range asked for sets the
+scale even where the sound doesn't cover it: a video's sound can end before its
+pictures (or start after), and there the strip stays empty — silence, as playback has
+it — rather than the sound being stretched across the width, out of line with the
+filmstrip and the cursor (`wf::draw` draws the covered part in the rectangle's matching
+part).
 
 `paint()` was already double-buffered (a back buffer copied out with `BitBlt`,
 `WM_ERASEBKGND` returning 1), so no tearing work was needed.
