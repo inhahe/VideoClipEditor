@@ -196,7 +196,7 @@ void VideoWriter::abandon() {
 
 // ---------------------------------------------------------------- render
 bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
-            std::wstring* err) {
+            std::wstring* err, float* peak) {
     const Options& o = job.opts;
     if (job.length <= 0) { if (err) *err = L"There is nothing to export."; return false; }
     VideoWriter vw;
@@ -261,6 +261,7 @@ bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>
         }
         if (progress) progress->store((double)(n + 1) / (double)frames);
     }
+    if (peak) *peak = mix.peak();
     return vw.finish(err);
 }
 
@@ -269,12 +270,13 @@ Exporter::~Exporter() { cancel(); join(); }
 
 void Exporter::start(Job job) {
     join();
-    running_ = true; cancel_ = false; progress_ = 0.0; ok_ = false; err_.clear();
+    running_ = true; cancel_ = false; progress_ = 0.0; ok_ = false; err_.clear(); peak_ = 0.0f;
     thread_ = std::thread([this, job = std::move(job)] {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         std::wstring e;
-        const bool ok = render(job, &cancel_, &progress_, &e);
-        ok_ = ok; err_ = e;
+        float pk = 0.0f;
+        const bool ok = render(job, &cancel_, &progress_, &e, &pk);
+        ok_ = ok; err_ = e; peak_ = pk;
         if (SUCCEEDED(co)) CoUninitialize();
         running_ = false;
     });

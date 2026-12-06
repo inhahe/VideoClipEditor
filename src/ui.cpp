@@ -2755,7 +2755,8 @@ struct App {
 
     // Write `job` in the background, with a window showing how far it has got, then
     // say how it went.
-    void runExport(vexport::Job job, const std::wstring& title) {
+    // `clipId` is the clip exported, or -1 for the timeline (for what clipping says).
+    void runExport(vexport::Job job, const std::wstring& title, int clipId) {
         stopAll();
         const std::wstring path = job.path;
         exporter.start(std::move(job));
@@ -2768,10 +2769,39 @@ struct App {
             wchar_t shown[80] = {};
             if (!PathCompactPathExW(shown, path.c_str(), 72, 0)) { wcsncpy(shown, path.c_str(), 79); shown[79] = 0; }
             toast(std::wstring(L"Exported → ") + shown);
+            warnClipping(exporter.peak(), clipId, title);
         } else if (!exporter.cancelled()) {
             MessageBoxW(hwnd, (L"The video couldn't be exported:\n" + exporter.error()).c_str(), title.c_str(),
                         MB_ICONWARNING);
         }
+    }
+    // An export whose sound went past full scale was clipped there in the file, and
+    // nothing else says so: say by how much, and which volume brings it back under --
+    // the mix volume for the timeline (it scales everything at once), the clip's for a
+    // clip, where that is what took it over. `peak` is the sound's loudest sample
+    // before the clamp (TimelineSource::peak); `clipId` -1 for the timeline.
+    void warnClipping(float peak, int clipId, const std::wstring& title) {
+        if (!(peak > 1.0f)) return;
+        const std::wstring over = vol::decibels(peak) + L" past full scale";
+        std::wstring msg;
+        if (clipId < 0) {
+            const float mg = doc.project().mixGain;
+            msg = L"The mix peaks " + over + L", so those peaks are clipped in the exported file.";
+            // Rounded down, so the volume named does fit.
+            const float fits = std::floor(mg / peak * 100.0f) / 100.0f;
+            if (fits > 0.0f)
+                msg += L"\n\nTurn the mix volume down to " + gainLabel(fits) + L" or less (it is at " +
+                       gainLabel(mg) + L") and export again for a clean copy.";
+        } else {
+            const Clip* c = doc.project().findClip(clipId);
+            const float g = c ? c->gain : 1.0f;
+            const bool volumeDidIt = g > 1.0f && peak / g <= 1.0f;   // at 100% it would have fitted
+            msg = L"‘" + (c ? c->name : std::wstring(L"The clip")) + L"’ " +
+                  (volumeDidIt ? L"is at " + gainLabel(g) + L" volume, which takes its peaks " : std::wstring(L"peaks ")) +
+                  over + L", so they are clipped in the exported file.";
+            if (volumeDidIt) msg += L"\n\nTurn the clip's volume down and export again for a clean copy.";
+        }
+        MessageBoxW(hwnd, msg.c_str(), title.c_str(), MB_ICONWARNING);
     }
 
     // The export dialog's defaults: the project's picture, a standard bit rate.
@@ -2826,7 +2856,7 @@ struct App {
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = len;
-        runExport(std::move(job), L"Export video");
+        runExport(std::move(job), L"Export video", -1);
     }
     // A clip, or its selection, as a video file of its own, at the clip's volume.
     void exportClipVideo(int clipId, bool selectionOnly) {
@@ -2874,11 +2904,12 @@ struct App {
         job.audio = segmentsFor(audio);
         job.paths = sourcePaths();
         job.length = part.frames();
-        runExport(std::move(job), ctx.title);
+        runExport(std::move(job), ctx.title, clipId);
     }
 
-    // The sound of `spans` (lasting `length`), mixed as playback mixes it.
-    AudioBufferPtr renderSound(const std::vector<plan::AudioSpan>& spans, int64_t length) const {
+    // The sound of `spans` (lasting `length`), mixed as playback mixes it; `peak` gets
+    // its loudest sample before the clamp to full scale (TimelineSource::peak).
+    AudioBufferPtr renderSound(const std::vector<plan::AudioSpan>& spans, int64_t length, float& peak) const {
         auto out = std::make_shared<AudioBuffer>();
         out->sampleRate = kRate; out->channels = 2;
         out->samples.assign((size_t)std::max<int64_t>(0, length) * 2, 0.0f);
@@ -2890,6 +2921,7 @@ struct App {
             if (got <= 0) break;
             at += got;
         }
+        peak = mix.peak();
         return out;
     }
     // File > Export Sound: the timeline's sound, or a clip's, as an audio file.
@@ -2924,12 +2956,14 @@ struct App {
             name = freshName(folders::parentOf(outPath), stemOf(outPath), PathFindExtensionW(outPath.c_str()));
         }
         HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-        const AudioBufferPtr mix = renderSound(spans, len);
+        float peak = 0.0f;
+        const AudioBufferPtr mix = renderSound(spans, len, peak);
         std::wstring err;
         const bool ok = mfio::encodeFile(outPath, *mix, o, &err);
         SetCursor(old);
         if (!ok) { MessageBoxW(hwnd, err.c_str(), L"Could not export", MB_ICONWARNING); return; }
         toast(L"Exported → " + std::wstring(PathFindFileNameW(outPath.c_str())));
+        warnClipping(peak, clipId, L"Export sound");
     }
 
     void showControls() {

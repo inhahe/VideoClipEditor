@@ -122,11 +122,16 @@ public:
     // `now` as LiveGain::set.
     size_t segmentCount() const { return segs_.size(); }
     void setSegmentGain(size_t i, float g, bool now = false) { if (i < segs_.size()) gains_[i].set(g, now); }
+    // The loudest sample render() has made, before its clamp to full scale: past 1,
+    // what it rendered was clipped there. For an export to say so (read it on the
+    // thread that rendered, or after).
+    float peak() const { return peak_; }
 private:
     std::vector<TimelineSegment> segs_;
     std::unique_ptr<LiveGain[]> gains_;   // parallel to segs_; atomics, so not a vector
     int64_t pos_ = 0;
     int64_t total_ = 0;
+    float peak_ = 0.0f;
 };
 
 // Maps "device frames the sound card has played" to "source frames the user is

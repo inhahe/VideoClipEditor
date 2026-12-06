@@ -717,6 +717,18 @@ int runSelfTest() {
               L"mixer: a stretch fades in at its start and out at its end");
         check(at(3000) > 0.9f && at(3499) > 0.9f && at(3500) == 0.0f && at(4999) == 0.0f,
               L"mixer: past the end of its source's sound, a stretch is silent");
+        // Two stretches of 0.8 overlapping: the sound is clamped to full scale, and how
+        // far past it the mix went is kept, for an export to say it clipped.
+        auto dc = std::make_shared<AudioBuffer>();
+        dc->sampleRate = kRate; dc->channels = 2;
+        dc->samples.assign(2000 * 2, 0.8f);
+        TimelineSegment d1; d1.buf = dc; d1.timelineStart = 0; d1.length = 2000;
+        TimelineSegment d2 = d1; d2.timelineStart = 1000;
+        TimelineSource loud({ d1, d2 }, 3000);
+        std::vector<float> lo(3000 * 2);
+        loud.render(lo.data(), 3000);
+        check(lo[1500 * 2] == 1.0f && std::fabs(loud.peak() - 1.6f) < 1e-4f,
+              L"mixer: clamped to full scale, and how far past it the sound went is kept", num(loud.peak(), 3));
     }
 
     // ---- no output device: playback carries on in silence, on a clock of its own

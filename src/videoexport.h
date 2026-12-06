@@ -65,10 +65,12 @@ struct Job {
 
 // Write `job` to its file: each frame of the picture's frame grid as the spans show
 // it, fitted into the frame and centred (black around a picture of another shape),
-// and the sound mixed as playback mixes it. `cancel` stops it (the file is
-// removed); `progress` runs 0..1. Synchronous -- Exporter runs it on a thread.
+// and the sound mixed as playback mixes it. `cancel` stops it (nothing is left of
+// what was written; VideoWriter); `progress` runs 0..1. `peak`, if given, gets the loudest sample of the
+// sound before it was clamped to full scale -- past 1, the file's sound is clipped
+// there. Synchronous -- Exporter runs it on a thread.
 bool render(const Job& job, const std::atomic<bool>* cancel, std::atomic<double>* progress,
-            std::wstring* err);
+            std::wstring* err, float* peak = nullptr);
 
 // render() on a thread of its own, for the window to watch.
 class Exporter {
@@ -79,9 +81,11 @@ public:
     double progress() const { return progress_.load(); }
     void cancel() { cancel_.store(true); }
     bool cancelled() const { return cancel_.load(); }
-    // Once it has stopped: whether the file was written, and if not, why.
+    // Once it has stopped: whether the file was written, and if not, why; and its
+    // sound's peak (render's `peak`).
     bool ok() const { return ok_; }
     const std::wstring& error() const { return err_; }
+    float peak() const { return peak_; }
     void join() { if (thread_.joinable()) thread_.join(); }
 private:
     std::thread thread_;
@@ -89,6 +93,7 @@ private:
     std::atomic<double> progress_{ 0.0 };
     bool ok_ = false;
     std::wstring err_;
+    float peak_ = 0.0f;
 };
 
 } // namespace vexport

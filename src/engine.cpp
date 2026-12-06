@@ -13,6 +13,7 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -60,9 +61,12 @@ int TimelineSource::render(float* out, int frames) {
             out[oi * 2 + 1] += (ch > 1 ? fr[1] : fr[0]) * g;
         }
     }
-    // soft clamp against overlap clipping
-    for (int i = 0; i < n * 2; ++i)
+    // Clamped to full scale (overlaps and volumes past 100% can go over), and how far
+    // it went over noted (peak()).
+    for (int i = 0; i < n * 2; ++i) {
+        peak_ = std::max(peak_, std::fabs(out[i]));
         out[i] = std::max(-1.0f, std::min(1.0f, out[i]));
+    }
     pos_ += n;
     return n;
 }

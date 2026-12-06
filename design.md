@@ -762,6 +762,14 @@ link (`folders::sameFile`) — is refused, saying why, and the dialog asked agai
 (`askVideoExport`, and the same loop for sound). *Export Sound* writes the timeline's or a
 clip's sound through `encoder.cpp`'s formats, mixed the same way (`renderSound`).
 
+**Clipping is said.** The mix is clamped to full scale (`TimelineSource::render`), so
+sound pushed past it — overlapping loud clips, volumes past 100% — is clipped in the
+file with nothing else to show for it. `TimelineSource::peak()` keeps the loudest sample
+before the clamp; after an export whose peak is past 1, `warnClipping` says by how many
+dB, and what brings it back under: for the timeline, the mix volume that would fit
+(rounded down, so it does), since it scales everything at once; for a clip, its own
+volume when that is what took it over.
+
 
 ## The project file (`.vcep`)
 
