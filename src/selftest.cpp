@@ -1492,7 +1492,9 @@ int runSelfTest() {
         // Frames whose time passed before they were shown: with the clock at 1000 times
         // the video's speed, every frame is late. A late frame still shows, so the
         // pictures move on -- frames dropped -- rather than freezing on one. Two ways a
-        // frame gets late, each watched for 1.5 s, where a frozen picture shows none:
+        // frame gets late, each watched for 1.5 s. A frozen picture shows none; a moving
+        // one dozens, and still over a dozen with the machine busy enough to slow the
+        // asking too -- so 5 is wanted, well clear of both:
         //  - Each picture slow to produce (slowDecodingForTest: 20 ms, ~31 with Sleep's
         //    tick) and asked for every millisecond: the clock has moved on before each
         //    is out, and the worker makes it the picture shown without queueing it.
@@ -1538,12 +1540,13 @@ int runSelfTest() {
             vp.slowDecodingForTest(0);
             return changes;
         };
+        const int kWanted = 5;
         int asks = 0;
         const int slow = pictures(20, 1, asks);
-        check(slow >= 15, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
+        check(slow >= kWanted, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
               std::to_wstring(slow) + L" pictures in 1.5 s at 1000x, 20 ms more a picture, " + std::to_wstring(asks) + L" asks");
         const int passed = pictures(0, 15, asks);
-        check(passed >= 15, L"player: frames that pass while queued still show; the picture doesn't freeze",
+        check(passed >= kWanted, L"player: frames that pass while queued still show; the picture doesn't freeze",
               std::to_wstring(passed) + L" pictures in 1.5 s at 1000x, " + std::to_wstring(asks) + L" asks");
         vp.stop();
         if (tick) CloseHandle(tick);

@@ -721,7 +721,9 @@ Without either rule the picture stays on one frame while the sound plays on. How
 forward through the frames skipped (`known-issues.md`).
 
 The selftest plays at 1000 times the video's speed, where every frame is late, two
-ways, 1.5 s each, wanting 15 pictures: each picture slowed by `slowDecodingForTest(20)`
+ways, 1.5 s each, wanting 5 pictures — a frozen picture shows none, a moving one dozens,
+and still over a dozen on a machine busy enough to slow the asking too: each picture
+slowed by `slowDecodingForTest(20)`
 and asked for every millisecond — about 48, none without the worker's rule — and the
 decoder at its own speed asked every 15 ms as the window does — about 95, none without
 `frameFor`'s. A picture is a frame pointer other than the last, as the window tells.
