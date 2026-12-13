@@ -1856,7 +1856,16 @@ the cursor and have no half-finished result to abandon.
 both meanings in the editor: mid-drag it abandons the gesture, and only otherwise
 does it close the editor. It clears the drag state, releases capture and restores
 the snapshot; the mouse-up that eventually arrives finds `mode == None` /
-`editDrag == 0` and so does nothing.
+`editDrag == 0` and so does nothing. In the editor a scrub — along the viewer's bar
+(`Mode::ViewerScrub`) or the ruler (`Mode::EdRulerSeek`) — counts as a drag for Esc
+too, and just ends where it is: a seek has nothing to put back, and closing the editor
+under a held button would leave the scrub running in the main window.
+
+**The editor's ruler seeks** (`Mode::EdRulerSeek`, `rulerSeekTo`): a press or drag
+along it moves the clip's cursor to the frame under the pointer, as the timeline's
+ruler moves the playhead, and leaves the selection alone — a plain click on the lane
+seeks too but clears it. The cursor has a ▼ handle in the ruler's tick band, like
+the timeline playhead's.
 
 
 ## Selection undo — `selhist::History` (`selhistory.h`)

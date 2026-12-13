@@ -176,7 +176,7 @@ struct PlacedLayout { int trackId, index, clipId; RECT rc; };
 struct TrackLayout { int trackId; RECT header, lane; RECT nameRc, delRc, volRc, volLab, hideRc, muteRc; };
 
 enum class Mode { None, WaveSelect, CardDrag, ClipMove, TimelineSeek, ClipVolume, TrackVolume, MixVolume,
-                  ZoomDrag, TlVScroll, TlHScroll, SplitDrag, ViewerScrub };
+                  ZoomDrag, TlVScroll, TlHScroll, SplitDrag, ViewerScrub, EdRulerSeek };
 
 // What the viewer shows: the timeline, or a clip; where in it; and whether it plays.
 struct ViewerTarget {
@@ -656,6 +656,14 @@ struct App {
             if (PtInRect(&edLeft, p))  { beginStripDrag(2, selStart, edLeft, p.x);  return; }
             if (PtInRect(&edRight, p)) { beginStripDrag(3, selEnd, edRight, p.x);    return; }
         }
+        // The ruler, as on the timeline: press or drag along it to move the clip's
+        // cursor. The selection stays, which a click on the lane clears.
+        const RECT ruler = { edRulerText.left, edRulerText.top, edTicks.right, edTicks.bottom };
+        if (PtInRect(&ruler, p)) {
+            mode = Mode::EdRulerSeek; SetCapture(hwnd);
+            rulerSeekTo(p.x);
+            return;
+        }
         if (PtInRect(&edMain, p)) {
             int64_t f = snapClipId(editClipId, edMainFrame(p.x));
             // Grab an existing selection edge (if the cursor is near one) so the
@@ -675,6 +683,7 @@ struct App {
         int oldHot = edHot; edHot = EB_NONE;
         for (int i = EB_PLAY; i < EB_COUNT; ++i) if (PtInRect(&edBtn[i], p)) edHot = i;
         if (mode == Mode::ViewerScrub) { viewerScrubTo(p.x); return; }
+        if (mode == Mode::EdRulerSeek) { rulerSeekTo(p.x); return; }
         if (editDrag == 0) { if (edHot != oldHot || viewerHover(p)) refresh(); return; }
         if (!dragged && (std::abs(p.x - downPt.x) > S(3) || std::abs(p.y - downPt.y) > S(3))) dragged = true;
         if (editDrag == 1) {
@@ -689,8 +698,12 @@ struct App {
         else if (editDrag == 3) updateStripEdge(edRight, p.x);
         refresh();
     }
+    // A press-and-drag along the editor's ruler: the clip's cursor to the frame under x.
+    void rulerSeekTo(int x) { seekClip(editClipId, snapClipId(editClipId, edMainFrame(x))); }
     void edUp(POINT p) {
-        if (mode == Mode::ViewerScrub) { mode = Mode::None; if (GetCapture() == hwnd) ReleaseCapture(); refresh(); return; }
+        if (mode == Mode::ViewerScrub || mode == Mode::EdRulerSeek) {
+            mode = Mode::None; if (GetCapture() == hwnd) ReleaseCapture(); refresh(); return;
+        }
         // Ended before the capture is let go, as in onLUp (see onCaptureLost).
         int d = editDrag; editDrag = 0;
         if (GetCapture() == hwnd) ReleaseCapture();
@@ -1387,6 +1400,17 @@ struct App {
                 FillRect(h, &tk, b);
             }
             DeleteObject(b);
+            // The cursor's handle, as the timeline's playhead has on its ruler: the
+            // ruler is where it is dragged.
+            if (previewClipId == editClipId) {
+                const int px = edMainX(previewCursor);
+                POINT tri[3] = { { px - S(5), (int)edTicks.top }, { px + S(5), (int)edTicks.top },
+                                 { px, (int)edTicks.bottom } };
+                HBRUSH hb = CreateSolidBrush(col::playhead); HPEN pen = CreatePen(PS_SOLID, 1, col::playhead);
+                HGDIOBJ ob = SelectObject(h, hb), op = SelectObject(h, pen);
+                Polygon(h, tri, 3);
+                SelectObject(h, ob); SelectObject(h, op); DeleteObject(hb); DeleteObject(pen);
+            }
         }
 
         if (fineOn && (sel || editDrag == 1)) {
@@ -4707,7 +4731,7 @@ struct App {
         if (to == hwnd) return;
         scrubClipId = -1;
         if (editorActive()) {
-            if (mode == Mode::ViewerScrub) { mode = Mode::None; refresh(); return; }
+            if (mode == Mode::ViewerScrub || mode == Mode::EdRulerSeek) { mode = Mode::None; refresh(); return; }
             if (editDrag != 0) cancelDrag();
             return;
         }
@@ -4721,6 +4745,15 @@ struct App {
     bool cancelDrag() {
         scrubClipId = -1;
         if (editorActive()) {
+            // A scrub along the viewer's bar or the ruler just ends where it is (a seek
+            // has nothing to put back), rather than Esc closing the editor under a held
+            // button, which would leave the scrub running in the main window.
+            if (mode == Mode::ViewerScrub || mode == Mode::EdRulerSeek) {
+                mode = Mode::None;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                refresh();
+                return true;
+            }
             if (editDrag == 0) return false;    // main sweep, or either fine-tune strip
             editDrag = 0; mainEdgeDrag = false;
         } else {

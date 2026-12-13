@@ -71,8 +71,9 @@ and works the same way, with pictures.
   for a big viewer over the clip's pictures and waveform, with its own toolbar (play,
   play selection, crop, mute, delete, new clip, clear) and two **fine-tune strips** —
   zoomed lanes centred on the selection's start and end, with a tick at every frame —
-  for placing an edge exactly. Wheel over a strip to zoom it. `←`/`→` step a frame;
-  `Esc` closes the editor.
+  for placing an edge exactly. Wheel over a strip to zoom it. Click or drag along the
+  ruler above the clip to move its cursor (the ▼ there) without losing the selection.
+  `←`/`→` step a frame; `Esc` closes the editor.
 - **Tracks & timeline** along the bottom. Drag a clip down onto a track to place it at
   any time; drag placed clips to move them. **The top track is in front**: where it has
   pictures they cover the tracks below — so a clip on Track 1 above Track 2 is a
@@ -178,7 +179,7 @@ fps, HEVC, a sideways phone photo.
 | Add clips | **+ Add Media** (`Ctrl+O`), or right-click the empty library |
 | Play / pause a clip | the green button on its card, or `Space` on the active clip (plays the selection when there is one) |
 | Stop a clip and go back to its start | the ■ beside its play button |
-| Move a clip's cursor | click its pictures or waveform |
+| Move a clip's cursor | click its pictures or waveform; in the editor, click or drag along the ruler (keeps the selection) |
 | Select a section | drag across a clip; grab an edge (↔) to move just that side |
 | Crop / new clip from a selection | **Crop** / **New clip** on the card, or right-click |
 | Cut out / mute a selection | right-click → *Delete selection* / *Mute sound in selection* |
