@@ -370,6 +370,8 @@ struct App {
     int edHot = 0;                 // hovered editor button (see EB_* below)
     // editor layout rects (rebuilt in computeEditorLayout)
     RECT edMain{}, edRuler{}, edLeft{}, edRight{}, edViewer{};
+    // The ruler's ticks, along its foot, under its line of text (not through it).
+    int edTickH() const { return S(6); }
     enum { EB_NONE, EB_PLAY, EB_PLAYSEL, EB_FINE, EB_CROP, EB_MUTE, EB_DELSEL, EB_SAVE,
            EB_CLEAR, EB_DONE, EB_COUNT };
     RECT edBtn[EB_COUNT]{};
@@ -810,7 +812,7 @@ struct App {
 
         const int contentTop = edToolbarH + S(4);
         const int contentBot = rc.bottom - pad;
-        const int rulerH2 = S(18);
+        const int rulerH2 = S(18) + edTickH();   // a line of text, the ticks under it
         // The main lane spans the full width whatever else shows, so it is set first
         // and editFineNeeded() can measure its scale.
         edMain = { pad, contentTop, rc.right - pad, contentBot };
@@ -1377,7 +1379,7 @@ struct App {
                          tb::timecode(selEnd, num, den) +
                          L"  (" + fmtHMSms((double)(selEnd - selStart) / kRate) + L" s)";
         else info += L"drag across the clip to select";
-        RECT infoRc = { edRuler.left + S(6), edRuler.top, edRuler.right - S(6), edRuler.bottom };
+        RECT infoRc = { edRuler.left + S(6), edRuler.top, edRuler.right - S(6), edRuler.bottom - edTickH() };
         textOut(h, infoRc, info, col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // the main lane: the whole clip
@@ -1390,7 +1392,7 @@ struct App {
             while (step / durSec * w < S(60)) step *= 2;
             for (double t = 0; t <= durSec; t += step) {
                 int x = edMainX((int64_t)(t * kRate));
-                drawVLine(h, x, edRuler.bottom - S(6), edRuler.bottom, col::cardEdge);
+                drawVLine(h, x, edRuler.bottom - edTickH(), edRuler.bottom, col::cardEdge);
             }
         }
 
