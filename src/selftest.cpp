@@ -2048,6 +2048,46 @@ int runSelfTest() {
                   std::wstring(L"editor toolbar: every label fits its button at ") + (sc == 1.0f ? L"100%" : L"150%") + L" DPI",
                   L"tightest \"" + worst + L"\" with " + std::to_wstring(-worstOver) + L" px spare");
         }
+        // The editor under its toolbar: parts in order, none overlapping, none inside
+        // out; the ruler's ticks in a band of their own under its text; the lane keeping
+        // its floor before the viewer keeps its own.
+        {
+            auto rowsOk = [](const layout::EditorContent& e, bool strips) {
+                auto sane = [](const RECT& r) { return r.bottom >= r.top && r.right >= r.left; };
+                bool ok = sane(e.viewer) && sane(e.rulerText) && sane(e.ticks) && sane(e.lane) &&
+                          e.viewer.bottom <= e.rulerText.top && e.rulerText.bottom <= e.ticks.top &&
+                          e.ticks.bottom <= e.lane.top && e.ticks.bottom > e.ticks.top &&
+                          e.rulerText.bottom > e.rulerText.top;
+                if (strips) ok = ok && sane(e.left) && sane(e.right) && e.left.right <= e.right.left;
+                return ok;
+            };
+            auto h = [](const RECT& r) { return (int)(r.bottom - r.top); };
+            std::wstring bad;
+            for (float sc : { 1.0f, 1.5f })
+                for (bool strips : { false, true }) {
+                    auto S = [&](int v) { return (int)(v * sc + 0.5f); };
+                    const layout::EditorContent e = layout::editorContent(sc, S(14), S(60), 1586, 926, S(14), strips);
+                    if (!rowsOk(e, strips) || h(e.lane) < S(110) || h(e.viewer) < S(120) ||
+                        (strips && e.lane.bottom > e.left.top))
+                        bad += L" " + std::to_wstring((int)(sc * 100)) + (strips ? L"% strips" : L"%");
+                }
+            check(bad.empty(), L"editor layout: viewer, ruler text, its ticks under it, lane and strips, in order",
+                  bad.empty() ? L"" : L"wrong at" + bad);
+            // Room for the lane at its floor but not for the viewer at its own: the lane
+            // keeps it. (The viewer used to keep its floor and squeeze the lane.)
+            const layout::EditorContent mid = layout::editorContent(1.0f, 14, 150, 1586, 400, 14, false);
+            check(rowsOk(mid, false) && h(mid.lane) >= 110 && h(mid.viewer) < 120,
+                  L"editor layout: short of room, the lane keeps its floor and the viewer gives way",
+                  L"lane " + std::to_wstring(h(mid.lane)) + L", viewer " + std::to_wstring(h(mid.viewer)));
+            // The smallest window, its toolbar wrapped to six rows, the fine-tune strips
+            // showing: too small for everything, but nothing inside out.
+            const layout::EditorContent tiny = layout::editorContent(1.0f, 14, 268, 448, 546, 14, true);
+            check(rowsOk(tiny, true), L"editor layout: in the smallest window nothing is inside out",
+                  L"lane " + std::to_wstring(tiny.lane.top) + L".." + std::to_wstring(tiny.lane.bottom));
+            check(layout::tickSeconds(60, 60) == 1 && layout::tickSeconds(20, 60) == 4 &&
+                  layout::tickSeconds(0, 60) == 1 && layout::tickSeconds(1000, 60) == 1,
+                  L"ruler ticks: whole doublings of a second, at least the gap apart");
+        }
         for (float sc : { 1.0f, 1.5f }) {
             auto S = [&](int v) { return (int)(v * sc + 0.5f); };
             const layout::CardMetrics cm = layout::cardMetrics(sc);

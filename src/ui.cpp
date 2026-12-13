@@ -369,9 +369,8 @@ struct App {
     bool mainEdgeDrag = false;     // true when an editor main-view drag grabbed an existing selection edge
     int edHot = 0;                 // hovered editor button (see EB_* below)
     // editor layout rects (rebuilt in computeEditorLayout)
-    RECT edMain{}, edRuler{}, edLeft{}, edRight{}, edViewer{};
-    // The ruler's ticks, along its foot, under its line of text (not through it).
-    int edTickH() const { return S(6); }
+    // The ruler is a line of text, edRulerText, over the band of its ticks, edTicks.
+    RECT edMain{}, edRulerText{}, edTicks{}, edLeft{}, edRight{}, edViewer{};
     enum { EB_NONE, EB_PLAY, EB_PLAYSEL, EB_FINE, EB_CROP, EB_MUTE, EB_DELSEL, EB_SAVE,
            EB_CLEAR, EB_DONE, EB_COUNT };
     RECT edBtn[EB_COUNT]{};
@@ -812,26 +811,13 @@ struct App {
 
         const int contentTop = edToolbarH + S(4);
         const int contentBot = rc.bottom - pad;
-        const int rulerH2 = S(18) + edTickH();   // a line of text, the ticks under it
         // The main lane spans the full width whatever else shows, so it is set first
         // and editFineNeeded() can measure its scale.
         edMain = { pad, contentTop, rc.right - pad, contentBot };
-        const bool strips = editFineNeeded();
-        const int stripH = strips ? S(150) : 0;
-        const int below = (strips ? stripH + pad : 0);
-        const int room = contentBot - contentTop - below;
-        // The picture takes most of the height; the lane keeps enough to work on.
-        const int laneH = std::max(S(110), room * 32 / 100);
-        const int viewerH = std::max(S(120), room - laneH - rulerH2 - pad);
-        edViewer = { pad, contentTop, rc.right - pad, contentTop + viewerH };
-        const int rulerTop = edViewer.bottom + pad;
-        edRuler = { pad, rulerTop, rc.right - pad, rulerTop + rulerH2 };
-        edMain  = { pad, edRuler.bottom, rc.right - pad, contentBot - below };
-        if (strips) {
-            int mid = rc.right / 2;
-            edLeft  = { pad, contentBot - stripH, mid - S(8), contentBot };
-            edRight = { mid + S(8), contentBot - stripH, rc.right - pad, contentBot };
-        } else { edLeft = edRight = RECT{}; }
+        const layout::EditorContent e =
+            layout::editorContent(sc, pad, contentTop, rc.right - pad, contentBot, pad, editFineNeeded());
+        edViewer = e.viewer; edRulerText = e.rulerText; edTicks = e.ticks; edMain = e.lane;
+        edLeft = e.left; edRight = e.right;
         layoutViewer(edViewer);
     }
 
@@ -1371,7 +1357,8 @@ struct App {
         paintViewer(h, edViewer);
 
         // ruler + selection read-out
-        fill(h, edRuler, col::ruler);
+        fill(h, edRulerText, col::ruler);
+        fill(h, edTicks, col::ruler);
         int num = 0, den = 0;
         { const ViewerTarget v = viewerTarget(); viewerRate(v, num, den); }
         std::wstring info = L"Editing: " + c->name + L"    ";
@@ -1379,21 +1366,27 @@ struct App {
                          tb::timecode(selEnd, num, den) +
                          L"  (" + fmtHMSms((double)(selEnd - selStart) / kRate) + L" s)";
         else info += L"drag across the clip to select";
-        RECT infoRc = { edRuler.left + S(6), edRuler.top, edRuler.right - S(6), edRuler.bottom - edTickH() };
+        RECT infoRc = { edRulerText.left + S(6), edRulerText.top, edRulerText.right - S(6), edRulerText.bottom };
         textOut(h, infoRc, info, col::dim, fSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // the main lane: the whole clip
         paintMedia(h, edMain, *c, 0, cf, col::wave);
         if (sel) paintSelection(h, edMain, 0, (double)cf / std::max(1, (int)(edMain.right - edMain.left)), selStart, selEnd);
         if (previewClipId == editClipId) drawVLine(h, edMainX(previewCursor), edMain.top, edMain.bottom, col::playhead);
-        {
-            double durSec = (double)cf / kRate;
-            double step = 1.0; int w = (int)(edMain.right - edMain.left);
-            while (step / durSec * w < S(60)) step *= 2;
+        if (RectVisible(h, &edTicks)) {
+            // The clip's seconds. Filled, not drawn with a pen: a pen wider than a pixel
+            // (high DPI) has round caps, which reach out of the band into the text and
+            // the lane. One brush for them all; the last kept inside the band.
+            const double durSec = (double)cf / kRate;
+            const int w = std::max(1, (int)(edMain.right - edMain.left)), tw = S(1);
+            const double step = layout::tickSeconds(w / std::max(0.001, durSec), S(60));
+            HBRUSH b = CreateSolidBrush(col::cardEdge);
             for (double t = 0; t <= durSec; t += step) {
-                int x = edMainX((int64_t)(t * kRate));
-                drawVLine(h, x, edRuler.bottom - edTickH(), edRuler.bottom, col::cardEdge);
+                const int x = std::min(edMainX((int64_t)(t * kRate)), (int)edTicks.right - tw);
+                const RECT tk = { x, edTicks.top, x + tw, edTicks.bottom };
+                FillRect(h, &tk, b);
             }
+            DeleteObject(b);
         }
 
         if (fineOn && (sel || editDrag == 1)) {
@@ -1638,8 +1631,7 @@ struct App {
     }
 
     void paintRulerTicks(HDC h, const RECT& rr) {
-        double secPerTick = 1.0;
-        while (secPerTick * pxPerSec < S(60)) secPerTick *= 2;
+        const double secPerTick = layout::tickSeconds(pxPerSec, S(60));
         int laneLeft = rcTimeline.left + trackHeaderW;
         double startSec = tlScrollX / pxPerSec;
         double t = std::floor(startSec / secPerTick) * secPerTick;

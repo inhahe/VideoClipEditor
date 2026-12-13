@@ -31,7 +31,7 @@ no longer audio held in memory but a list of stretches of files on disk.
 | `document.{h,cpp}` | Owns the `Project`, the source registry (outside the undo tree), the undo tree and `ViewState`; every edit commits a step; the `.vcep` file |
 | `waveform.{h,cpp}` | GDI oscilloscope: per-column min/max envelope zoomed out, sample trace zoomed in |
 | `dialogs.{h,cpp}` | Built-in-code modal dialogs: text prompt, sound export, video export, the project's picture, progress with Cancel, volume, history, project open/save, the hand-off's waiting window |
-| `volume.h`, `layout.h`, `transport.h`, `selhistory.h`, `snap.h`, `placement.h`, `launch.h`, `handoff.{h,cpp}`, `assoc.{h,cpp}`, `folders.h`, `exepath.h`, `appicon.h` | As in the audio editor (pure geometry, decisions and state machines kept out of `ui.cpp` for the selftest; the launch, hand-off and association machinery). `layout.h` gained `editorToolbarWidths` and the toolbar's Export button |
+| `volume.h`, `layout.h`, `transport.h`, `selhistory.h`, `snap.h`, `placement.h`, `launch.h`, `handoff.{h,cpp}`, `assoc.{h,cpp}`, `folders.h`, `exepath.h`, `appicon.h` | As in the audio editor (pure geometry, decisions and state machines kept out of `ui.cpp` for the selftest; the launch, hand-off and association machinery). `layout.h` gained `editorToolbarWidths`, `editorContent` (the editor under its toolbar: viewer, the ruler's line of text and its tick band under it, the lane, the fine-tune strips — the lane keeps its floor before the viewer keeps its own, and nothing turns inside out in the smallest window), `tickSeconds` (both rulers' tick step) and the toolbar's Export button |
 | `ui.cpp` | The main window: `App`, layout (library, viewer, timeline), painting, hit-testing, menus, drags, the full-window clip editor, playback and viewer wiring, exports |
 | `main.cpp` | `wWinMain`: `--selftest`, `--dialogtest N`, or `runApp(args)` |
 | `selftest.cpp` | Headless `--selftest`; writes `bin/selftest.log` |
@@ -1995,7 +1995,9 @@ Carried over from the audio editor, adapted where the code changed: writing to e
 device format; the heard-position arithmetic; an engine that isn't running; the engine
 on the real output device (a −80 dBFS tone read back from this process's session meter,
 and a device reopen); both toolbars' wrapping and label fit (the editor's widths now from
-`layout::editorToolbarWidths`, shared with `ui.cpp`); `transport::decide`; scrollbars,
+`layout::editorToolbarWidths`, shared with `ui.cpp`); the editor's content layout
+(`layout::editorContent`: order, no overlap, the lane's floor, the smallest window) and
+the rulers' tick step; `transport::decide`; scrollbars,
 reveal, zoom and follow; sticky snapping; ripple; selection history; waveform drawing;
 the volume slider's scale, a card's layout, volumes as text; live volume changes; launch
 parsing, the hand-off ticket, the remembered folder, the association (against a scratch

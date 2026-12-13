@@ -96,6 +96,53 @@ inline std::vector<int> editorToolbarWidths(float sc) {
     return { S(96), S(140), S(150), -S(16), S(150), S(176), S(140), S(176), S(130) };
 }
 
+// The full-window editor under its toolbar, top to bottom between `top` and
+// `bottom`, `left` to `right`, `pad` apart: the viewer; the ruler -- a line of text
+// (`rulerText`) with a band of its own under it for the clip's second ticks
+// (`ticks`), so they never cross the text; the main lane, the whole clip; and with
+// `strips`, the two fine-tune strips side by side at the foot.
+//
+// The picture takes most of the height and the lane about a third. Short of room for
+// both at their floors (viewer S(120), lane S(110)), the lane keeps its floor and the
+// viewer gives way, down to nothing; in a window too small even for the lane, it gets
+// what is left. None of them is ever inside out.
+struct EditorContent { RECT viewer{}, rulerText{}, ticks{}, lane{}, left{}, right{}; };
+inline EditorContent editorContent(float sc, int left, int top, int right, int bottom, int pad,
+                                   bool strips) {
+    auto S = [sc](int v) { return (int)(v * sc + 0.5f); };
+    const int textH = S(18), tickH = S(6), stripH = strips ? S(150) : 0;
+    const int below = strips ? stripH + pad : 0;
+    const int room = std::max(0, bottom - top - below);
+    const int fixed = pad + textH + tickH;   // the ruler, and the gap above it
+    int laneH = std::max(S(110), room * 32 / 100);
+    int viewerH = room - fixed - laneH;
+    if (viewerH < S(120)) {   // the lane gives down to its floor first
+        const int give = std::min(S(120) - viewerH, std::max(0, laneH - S(110)));
+        viewerH += give;
+    }
+    viewerH = std::max(0, viewerH);
+    EditorContent e;
+    e.viewer = { left, top, right, top + viewerH };
+    e.rulerText = { left, e.viewer.bottom + pad, right, e.viewer.bottom + pad + textH };
+    e.ticks = { left, e.rulerText.bottom, right, e.rulerText.bottom + tickH };
+    e.lane = { left, e.ticks.bottom, right, std::max((int)e.ticks.bottom, bottom - below) };
+    if (strips) {
+        const int mid = (left + right) / 2;
+        e.left = { left, bottom - stripH, mid - S(8), bottom };
+        e.right = { mid + S(8), bottom - stripH, right, bottom };
+    }
+    return e;
+}
+
+// Seconds between ruler ticks at `pxPerSec`: 1, 2, 4, ... -- the first that puts them
+// at least `minGapPx` apart. The timeline's ruler and the editor's.
+inline double tickSeconds(double pxPerSec, int minGapPx) {
+    double s = 1.0;
+    if (!(pxPerSec > 0)) return s;
+    while (s * pxPerSec < minGapPx) s *= 2;
+    return s;
+}
+
 // The main transport bar is not a plain flow: it is four groups -- the buttons
 // (Add Media, Add Track, Export, Play All, Stop), the mix volume, the position/length
 // readout, and the history group (Scale slider, Undo, Redo, History) -- and the
