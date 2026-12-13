@@ -3,6 +3,19 @@
 Video Clip Editor itself is under the MIT License (`LICENSE`). It includes the
 following work by others.
 
+## Big Buck Bunny (in the screenshots)
+
+The README's screenshots, `docs/screenshot-main.png` and `docs/screenshot-editor.png`,
+show frames from the film Big Buck Bunny, cut into short scenes for the purpose. They
+are not part of the app.
+
+- Source: https://peach.blender.org/ (the copy used:
+  https://archive.org/details/BigBuckBunny_124).
+- Copyright 2008 Blender Foundation.
+- Licence: Creative Commons Attribution 3.0
+  (https://creativecommons.org/licenses/by/3.0/).
+- Changes: scenes cut from the film and shown, scaled, inside the app's window.
+
 ## Noto Emoji: "clapper board" (U+1F3AC)
 
 The app's icon, and the icon of its `.vcep` project files, are made from this image.

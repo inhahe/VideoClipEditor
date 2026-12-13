@@ -6,8 +6,15 @@ playback. No external libraries — everything it uses ships with Windows.
 
 It is aimed at the simple workflow that big editors make fiddly: load a bunch of
 clips, watch them, cut out the parts you want, arrange them on tracks, and export the
-result as an MP4. It grew out of [Audio Clip Editor](../audio%20editor) and works the
-same way, with pictures.
+result as an MP4. It grew out of [Audio Clip Editor](https://github.com/inhahe/AudioClipEditor)
+and works the same way, with pictures.
+
+![The main window: the clip library, with part of a clip selected; the viewer; and two tracks of the timeline](docs/screenshot-main.png)
+
+![The full-window clip editor: a selection, and the strips that fine-tune its start and end to the frame](docs/screenshot-editor.png)
+
+<sub>The screenshots show scenes from [Big Buck Bunny](https://peach.blender.org/)
+(© 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)).</sub>
 
 ## Features
 
