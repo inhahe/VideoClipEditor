@@ -721,9 +721,10 @@ Without either rule the picture stays on one frame while the sound plays on. How
 forward through the frames skipped (`known-issues.md`).
 
 The selftest plays at 1000 times the video's speed, where every frame is late, two
-ways, 1.5 s each, wanting 5 pictures — a frozen picture shows none, a moving one dozens,
-and still over a dozen on a machine busy enough to slow the asking too: each picture
-slowed by `slowDecodingForTest(20)`
+ways, 1.5 s each. A frozen picture shows none; a moving one as many as there were to
+show, which depends on how busy the machine is, so each run is measured against what
+there was — at least a third of the pictures the worker produced
+(`producedForTest`), or of the asks: each picture slowed by `slowDecodingForTest(20)`
 and asked for every millisecond — about 48, none without the worker's rule — and the
 decoder at its own speed asked every 15 ms as the window does — about 95, none without
 `frameFor`'s. A picture is a frame pointer other than the last, as the window tells.
@@ -1866,8 +1867,16 @@ under a held button would leave the scrub running in the main window.
 **The editor's ruler seeks** (`Mode::EdRulerSeek`, `rulerSeekTo`): a press or drag
 along it moves the clip's cursor to the frame under the pointer, as the timeline's
 ruler moves the playhead, and leaves the selection alone — a plain click on the lane
-seeks too but clears it. The cursor has a ▼ handle in the ruler's tick band, like
-the timeline playhead's.
+seeks too but clears it. The cursor has a ▼ handle in the ruler's tick band
+(`paintHandle`, shared with the timeline's playhead), clipped to the band. Both seeks
+go to `editorSeekFrame`: snapped to a picture's start, and never the clip's very end,
+which a playing preview takes as "start again" — the last frame's start instead. A
+drag move landing on the same frame seeks nothing, and a drag begun while the
+selection played plays it again once back inside it (`seekClip`'s `backToSel`; a frame
+outside it plays the whole clip from there). While playing, `seekClip` moves the source
+already armed (`engine.seek`) when the frame is inside its range, instead of arming a
+new one on every mouse move. `closeClipEditor` ends any gesture still under way in the
+editor, however it closes — an undo can take its clip away mid-drag.
 
 
 ## Selection undo — `selhist::History` (`selhistory.h`)

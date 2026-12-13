@@ -1492,15 +1492,16 @@ int runSelfTest() {
         // Frames whose time passed before they were shown: with the clock at 1000 times
         // the video's speed, every frame is late. A late frame still shows, so the
         // pictures move on -- frames dropped -- rather than freezing on one. Two ways a
-        // frame gets late, each watched for 1.5 s. A frozen picture shows none; a moving
-        // one dozens, and still over a dozen with the machine busy enough to slow the
-        // asking too -- so 5 is wanted, well clear of both:
+        // frame gets late, each watched for 1.5 s. A frozen picture shows none. A moving
+        // one shows as many as there are to show -- how many depends on how busy the
+        // machine is, so it is measured against what there was: at least a third.
         //  - Each picture slow to produce (slowDecodingForTest: 20 ms, ~31 with Sleep's
         //    tick) and asked for every millisecond: the clock has moved on before each
         //    is out, and the worker makes it the picture shown without queueing it.
-        //    About 48 pictures.
+        //    Every picture the worker produced should show (about 48).
         //  - The decoder quick and asked every 15 ms, as the window does: frames pass
-        //    while queued, and frameFor finds them gone by. About 95.
+        //    while queued, and frameFor finds them gone by. Every ask should show a new
+        //    one (about 95).
         // The pace must be the test's own, not the machine's, whose decodes of the small
         // test video run from well under a millisecond to several. So the asks are paced
         // by a high-resolution timer -- Sleep(1) waits a whole 15.6 ms tick -- and
@@ -1518,13 +1519,15 @@ int runSelfTest() {
             if (tick && SetWaitableTimer(tick, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tick, 1000);
             else Sleep(ms);
         };
-        // The pictures shown in 1.5 s of playing at 1000x, and how often it was asked. A
-        // picture is a frame other than the last, as the window tells (paintedFrame), not
-        // one of another index: 15 ms at 1000x is five times round the 3 s loop, so
-        // asks 15 ms apart land on the same frame of it but for the timer's overshoot.
-        auto pictures = [&](int slowMs, int askEveryMs, int& calls) {
+        // The pictures shown in 1.5 s of playing at 1000x; how often it was asked, and how
+        // many the worker produced meanwhile. A picture is a frame other than the last,
+        // as the window tells (paintedFrame), not one of another index: 15 ms at 1000x is
+        // five times round the 3 s loop, so asks 15 ms apart land on the same frame of it
+        // but for the timer's overshoot.
+        auto pictures = [&](int slowMs, int askEveryMs, int& calls, int& produced) {
             vp.slowDecodingForTest(slowMs);
             vp.show(loop, 0, true);
+            const int produced0 = vp.producedForTest();
             const auto t0 = std::chrono::steady_clock::now();
             media::FramePtr prev = vp.frameFor(0);
             int changes = 0;
@@ -1537,16 +1540,18 @@ int runSelfTest() {
                 if (f && f != prev) { ++changes; prev = f; }
                 pause(askEveryMs);
             }
+            produced = vp.producedForTest() - produced0;
             vp.slowDecodingForTest(0);
             return changes;
         };
-        const int kWanted = 5;
-        int asks = 0;
-        const int slow = pictures(20, 1, asks);
-        check(slow >= kWanted, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
-              std::to_wstring(slow) + L" pictures in 1.5 s at 1000x, 20 ms more a picture, " + std::to_wstring(asks) + L" asks");
-        const int passed = pictures(0, 15, asks);
-        check(passed >= kWanted, L"player: frames that pass while queued still show; the picture doesn't freeze",
+        // What there was to show must be something (the run ran), and a third of it shown.
+        int asks = 0, made = 0;
+        const int slow = pictures(20, 1, asks, made);
+        check(made >= 5 && slow * 3 >= made, L"player: a decoder slower than the video drops frames; the picture doesn't freeze",
+              std::to_wstring(slow) + L" pictures of " + std::to_wstring(made) + L" produced in 1.5 s at 1000x, "
+              L"20 ms more each, " + std::to_wstring(asks) + L" asks");
+        const int passed = pictures(0, 15, asks, made);
+        check(asks >= 5 && passed * 3 >= asks, L"player: frames that pass while queued still show; the picture doesn't freeze",
               std::to_wstring(passed) + L" pictures in 1.5 s at 1000x, " + std::to_wstring(asks) + L" asks");
         vp.stop();
         if (tick) CloseHandle(tick);

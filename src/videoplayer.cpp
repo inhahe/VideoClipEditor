@@ -273,6 +273,7 @@ void VideoPlayer::run() {
         }
         Out o = produce(*pic, cursor, false);
         if (const int ms = slowMs_; ms > 0) Sleep((DWORD)ms);
+        ++produced_;
         o.start = cursor;                          // the queue stays contiguous
         if (o.end <= cursor) o.end = cursor + 1;
         bool tell;

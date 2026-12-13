@@ -74,6 +74,9 @@ public:
     // each picture, not each frame decoded: the frames decoded forward through on the
     // way to one cost nothing extra (see known-issues.md). 0 or less: no slowing.
     void slowDecodingForTest(int ms) { slowMs_ = ms; }
+    // For the selftest: how many pictures the worker has produced while playing, so far
+    // -- what a playing picture could have shown, however busy the machine was.
+    int producedForTest() const { return produced_; }
 
 private:
     struct Out {
@@ -113,6 +116,7 @@ private:
     std::set<int> forget_;              // source ids whose readers are to be closed (reload)
     bool forgetAll_ = false;            // every reader is to be closed (forgetAll)
     std::atomic<int> slowMs_{ 0 };      // slowDecodingForTest
+    std::atomic<int> produced_{ 0 };    // producedForTest
     std::thread thread_;
 
     // The worker's own: open files, least recently used first. A source id names a
